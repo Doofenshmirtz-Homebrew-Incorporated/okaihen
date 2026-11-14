@@ -32,6 +32,7 @@ enum RoCmd : u32 {
     RoCmd_FsPatch = KaihenRoCommand_FsPatch,
     RoCmd_FsStatus = KaihenRoCommand_FsStatus,
     RoCmd_ReleaseNros = KaihenRoCommand_ReleaseNros,
+    RoCmd_MapJitImage = KaihenRoCommand_MapJitImage,
 };
 
 /// A decoded ldr:ro request.
@@ -43,7 +44,7 @@ struct RoRequest {
     u64 args[4];        ///< Arguments after the PID placeholder.
     const void* input;  ///< Send buffer of PublishJitAlias, first buffer of PublishJitRanges and FsPatch, else null.
     u64 input_size;
-    const void* ranges; ///< Second send buffer of PublishJitRanges and FsPatch, else null.
+    const void* ranges; ///< Range buffer of PublishJitRanges, MapJitImage and FsPatch, else null.
     u64 ranges_size;
     void* recv;         ///< Receive buffer of FsRead, else null.
     u64 recv_size;

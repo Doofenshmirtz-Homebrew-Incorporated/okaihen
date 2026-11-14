@@ -45,21 +45,26 @@ typedef enum {
     /// Publishes several ranges in one request. Input: destination and range
     /// count; send buffers contain KaihenJitRange[] and concatenated bytes.
     KaihenRoCommand_PublishJitRanges = 65015,
-    /// Queries one mapping of the FS process RO adopted at startup: input
-    /// the FS process ID and an address, reply RoProcessQueryResult.
-    KaihenRoCommand_FsQuery = 65016,
-    /// Reads FS process memory: input RoProcessMemoryRequest, one receive
-    /// buffer of the bytes read.
-    KaihenRoCommand_FsRead = 65017,
-    /// Patches FS code memory: input RoProcessMemoryRequest, send buffers
-    /// with the expected and replacement bytes, reply RoProcessPatchResult.
-    KaihenRoCommand_FsPatch = 65018,
-    /// Reports whether RO holds the adopted FS process: reply KaihenFsStatus.
-    KaihenRoCommand_FsStatus = 65019,
     /// Unloads all NROs of the session: the program and the shared libraries
     /// that the loader or the program loaded for it. hbloader sends it when
     /// a program returns. The reply value is the number of NROs unloaded.
-    KaihenRoCommand_ReleaseNros = 65020,
+    KaihenRoCommand_ReleaseNros = 65016,
+    /// Maps an image whose code and data must stay together. Input:
+    /// destination, source, size and range count; a send buffer contains
+    /// KaihenJitImageRange[]. The pages that no range covers are R.
+    /// KaihenRoCommand_UnmapJitCode unmaps the image.
+    KaihenRoCommand_MapJitImage = 65017,
+    /// Queries one mapping of the FS process RO adopted at startup: input
+    /// the FS process ID and an address, reply RoProcessQueryResult.
+    KaihenRoCommand_FsQuery = 65030,
+    /// Reads FS process memory: input RoProcessMemoryRequest, one receive
+    /// buffer of the bytes read.
+    KaihenRoCommand_FsRead = 65031,
+    /// Patches FS code memory: input RoProcessMemoryRequest, send buffers
+    /// with the expected and replacement bytes, reply RoProcessPatchResult.
+    KaihenRoCommand_FsPatch = 65032,
+    /// Reports whether RO holds the adopted FS process: reply KaihenFsStatus.
+    KaihenRoCommand_FsStatus = 65033,
 } KaihenRoCommand;
 
 /// The reply of KaihenRoCommand_FsStatus. process_id and program_id are
@@ -77,6 +82,15 @@ typedef struct {
     u64 size;
 } KaihenJitRange;
 
+/// Pages of an image and their permission: Perm_R, Perm_Rw or Perm_Rx.
+/// Ranges are page-aligned and in ascending order, and do not overlap.
+typedef struct {
+    u64 offset;
+    u64 size;
+    u32 permission;
+    u32 reserved;
+} KaihenJitImageRange;
+
 /// RO's local view of a persistent JIT alias, returned by MapJitAlias.
 typedef struct {
     u64 address;
@@ -88,8 +102,10 @@ typedef struct {
 
 #ifdef __cplusplus
 static_assert(sizeof(KaihenJitAliasInfo) == 24, "JIT alias info layout");
+static_assert(sizeof(KaihenJitImageRange) == 24, "JIT image range layout");
 #else
 _Static_assert(sizeof(KaihenJitAliasInfo) == 24, "JIT alias info layout");
+_Static_assert(sizeof(KaihenJitImageRange) == 24, "JIT image range layout");
 #endif
 
 /// HEN's commands on a homebrew session.
