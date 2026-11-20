@@ -56,6 +56,10 @@ typedef enum {
     KaihenRoCommand_FsPatch = 65018,
     /// Reports whether RO holds the adopted FS process: reply KaihenFsStatus.
     KaihenRoCommand_FsStatus = 65019,
+    /// Unloads all NROs of the session: the program and the shared libraries
+    /// that the loader or the program loaded for it. hbloader sends it when
+    /// a program returns. The reply value is the number of NROs unloaded.
+    KaihenRoCommand_ReleaseNros = 65020,
 } KaihenRoCommand;
 
 /// The reply of KaihenRoCommand_FsStatus. process_id and program_id are

@@ -31,6 +31,7 @@ enum RoCmd : u32 {
     RoCmd_FsRead = KaihenRoCommand_FsRead,
     RoCmd_FsPatch = KaihenRoCommand_FsPatch,
     RoCmd_FsStatus = KaihenRoCommand_FsStatus,
+    RoCmd_ReleaseNros = KaihenRoCommand_ReleaseNros,
 };
 
 /// A decoded ldr:ro request.
