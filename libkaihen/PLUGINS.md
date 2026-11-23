@@ -120,3 +120,46 @@ static Result handler(u32 command_id, const void* input, size_t input_size,
 The UI displays `Bool` as On/Off and `Int` as a number between `min` and
 `max`. Use `step = 1` for a plain integer. A plugin without this table simply
 does not appear in the Plugins page; its own service commands are unchanged.
+
+## Hot-reloading plugin code (`kaihen/plugin_payload.h`)
+
+A plugin process cannot be replaced without a reboot (see
+`docs/REPORT-plugin-hot-reload-feasibility.md`), but its *code* can: this
+library loads a payload `.nro` into the running plugin with `ldr:ro`.
+
+Design: a thin permanent host `.nso` owns the handoff sessions and the
+settings service; the actual logic lives in a payload `.nro` next to it on
+the SD card.
+
+```c
+KaihenPayload payload;
+R_TRY(kaihenPayloadLoad(&payload, "/switch/myplugin/payload.nro"));
+R_TRY(kaihenPayloadCall(&payload, &my_host_api));   // hbloader entry convention
+/* later, from a host thread: */
+my_registered_teardown(teardown_ctx);              // payload must stop its threads
+kaihenPayloadUnload(&payload);                     // unmap + free the buffers
+```
+
+The payload is entered exactly like a homebrew NRO: `main(argc, argv)` with
+`argv[0]` pointing to the host API. **The payload must never return from
+`main`** -- the NRO crt0 would call `exit()` and kill the whole process.
+Instead the payload spawns its worker threads, registers a teardown
+callback through `host->register_teardown(...)`, parks on an event, and
+ends with `svcExitThread()` when the host signals that event.
+
+Safety rules:
+
+1. The host code that calls `kaihenPayloadUnload` must live in the `.nso`,
+   never in the payload: the return from `UnloadNro` would fault on
+   freshly unmapped pages.
+2. The registered teardown must join every payload thread and stop every
+   service the payload initialized before it returns; the host waits for
+   the payload's parked entry thread to exit before unloading.
+3. `kaihenPayloadLoad` keeps the `.nro` and `.bss` buffers page-aligned on
+   the heap and alive until `kaihenPayloadUnload`, because the fork's RO
+   maps the client's backing pages directly into executable space.
+
+`ldr:ro` resolves through HEN's SM proxy for a plugin (the proxy forwards
+`GetServiceHandle` verbatim), with one hardware check outstanding; if the
+token ever denies the name, the fallback is a cloned session handed over a
+HEN control command (see the report).
