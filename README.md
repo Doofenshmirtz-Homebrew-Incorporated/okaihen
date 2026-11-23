@@ -19,7 +19,9 @@ homebrew might write to your Switch 2 and brick it forever, so be warned.
 - `hen/`: HEN service. It starts the homebrew loader when a
   native game is opened with R held, gives each program its own session on
   an SM proxy, and serves the homebrew interface. See `hen/README.md`.
-- `libkaihen/`: kaiHEN's homebrew API, with added JIT support.
+- `libkaihen/`: kaiHEN's homebrew API, with added JIT support, the plugin
+  runtime (`pluginRuntimeInitialize*`), the plugin settings service and the
+  in-process `.nro` payload loader. See `libkaihen/PLUGINS.md`.
 - `common/`: code and protocol definitions.
 
 ## Starting it
@@ -27,6 +29,38 @@ homebrew might write to your Switch 2 and brick it forever, so be warned.
 HEN is started from various acquisition tools available for Switch 2. Run a
 native game by holding R. The second launch and onwards will launch into
 hbmenu.
+
+## How the plugin system works
+
+Each `.nso` dropped into `/kaihen/plugins/` on the SD card becomes a plugin:
+a separate OS process that the **bootstrap** starts at boot, before hbmenu.
+Starting a plugin is deliberately a boot-time-only trick: the bootstrap
+captures one real Loader request, briefly "parks" the Loader session, replays
+that captured request once per plugin, and starts the produced pid with
+`pmdmntStartProcess`. Because of that, a plugin **process** cannot be
+replaced without a reboot -- the captured request, the parked gate and the
+boot-granted sessions all cease to exist after startup.
+
+What makes a process a *plugin* is the handoff, not the binary: through
+`mig:usr` the bootstrap hands it an SM session (a private line on HEN's SM
+proxy) and a clone of HEN's FS root; the plugin publishes a control session
+back, which HEN adopts and lists. hbmenu enumerates the listed plugins, so
+any plugin that serves the reserved settings commands
+(`kaihenPluginSettingsHandle`, `libkaihen`) shows up in hbmenu's
+Settings -> Plugins tab with live On/Off toggles -- changes apply instantly,
+no reboot.
+
+For **no-reboot code updates**, split a plugin in two: a thin permanent host
+`.nso` (owns the handoff sessions and the settings service) plus a
+reloadable payload `.nro` with the actual logic. The host loads the payload
+with `ldr:ro` -- `LoadNro` maps the host's own heap pages as executable
+code -- calls it the way hbloader calls a homebrew NRO, and unloads it after
+the payload's registered teardown returned. The process, its pid, its HEN
+table entry and every boot-granted session survive; only the payload code
+is swapped. The loader ships as `kaihen/plugin_payload.h`
+(`-lkaihen_plugin`). The full analysis, including why *process*-level
+respawn is impossible and the safety rules for the swap, is in
+`docs/REPORT-plugin-hot-reload-feasibility.md`.
 
 ## Settings and notifications
 
