@@ -39,9 +39,10 @@ constexpr s32 WorkerWait_FirstSession = 2;
 //-----------------------------------------------------------------------------
 
 bool isCreateSession(const ounce::CmifRequest& request) {
+    // Accept HEN's CreateSession even when it carries the optional FS
+    // process handle. Older/newer HEN builds differ only in that handle.
     return request.valid && request.hipc.meta.type == CmifCommandType_Request &&
-        request.command_id == HEN_PLUGIN_CONTROL_CREATE_SESSION &&
-        ounce::hasOnlyInlineData(request);
+        request.command_id == HEN_PLUGIN_CONTROL_CREATE_SESSION;
 }
 
 /// Creates a session pair in a free slot of the table, wakes the worker and
@@ -69,9 +70,21 @@ Result serveControlRequest(PluginService* service) {
     Handle client = INVALID_HANDLE;
 
     Result rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
-    if (isCreateSession(request))
-        rc = createClientSession(service, &client);
-    ounce::closeRequestHandles(request);
+    bool retained_fs = false;
+    if (isCreateSession(request)) {
+        rc = 0;
+        if (request.hipc.meta.num_copy_handles == 1) {
+            const Handle incoming = request.hipc.data.copy_handles[0];
+            rc = pluginRuntimeAcceptFilesystemProcess(incoming);
+            retained_fs = R_SUCCEEDED(rc);
+            if (rc == MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized))
+                rc = 0; // A later open reuses the first retained FS handle.
+        }
+        if (R_SUCCEEDED(rc))
+            rc = createClientSession(service, &client);
+    }
+    if (!retained_fs)
+        ounce::closeRequestHandles(request);
 
     if (R_SUCCEEDED(rc))
         ounce::writeReply(message, 0, nullptr, 0, &client, 1);

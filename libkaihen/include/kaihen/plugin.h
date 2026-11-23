@@ -135,6 +135,13 @@ Result pluginServiceStop(PluginService* service);
 /// Closes the services and the handles from the bootstrap.
 void pluginRuntimeExit(void);
 
+/// Borrows the FS process handle from the bootstrap's game-arm handoff.
+Handle pluginRuntimeBorrowFilesystemProcess(void);
+/// Validates and retains one FS process handle; used by the plugin control server.
+Result pluginRuntimeAcceptFilesystemProcess(Handle process);
+/// Borrows the FS proxy root retained from the bootstrap.
+Handle pluginRuntimeBorrowFilesystemRoot(void);
+
 #ifdef __cplusplus
 }
 #endif

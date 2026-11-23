@@ -43,7 +43,10 @@ $(OUT)/plugin_%.o: source/plugin_%.cpp | $(OUT)
 $(OUT)/plugin_settings.o: source/plugin_settings.c | $(OUT)
 	$(TOOLS)gcc $(CFLAGS) -c $< -o $@
 
-$(OUT)/libkaihen_plugin.a: $(OUT)/plugin_runtime.o $(OUT)/plugin_server.o $(OUT)/plugin_settings.o
+$(OUT)/plugin_payload.o: source/plugin_payload.c | $(OUT)
+	$(TOOLS)gcc $(CFLAGS) -c $< -o $@
+
+$(OUT)/libkaihen_plugin.a: $(OUT)/plugin_runtime.o $(OUT)/plugin_server.o $(OUT)/plugin_settings.o $(OUT)/plugin_payload.o
 	rm -f $@
 	$(TOOLS)ar rcs $@ $^
 

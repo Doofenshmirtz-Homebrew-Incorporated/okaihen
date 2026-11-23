@@ -166,6 +166,27 @@ NX_INLINE Result henGetPluginName(Service* s, u32 index, HenPluginName* out_name
     return serviceDispatchInOut(s, HenHomebrewCommand_GetPluginName, index, *out_name);
 }
 
+/// Posts a notification to the home menu's overlay queue. See
+/// HenNotification for why text is fixed by the operation number.
+NX_INLINE Result henSendNotification(Service* s, const HenNotification* notification) {
+    return serviceDispatchIn(s, HenHomebrewCommand_SendNotification, *notification);
+}
+
+/// Reads HEN's notification setting. The value is 0 or 1.
+NX_INLINE Result henGetNotificationSetting(Service* s, u8* out_enabled) {
+    return serviceDispatchOut(s, HenHomebrewCommand_GetNotificationSetting, *out_enabled);
+}
+
+/// Writes and persists HEN's notification setting.
+NX_INLINE Result henSetNotificationSetting(Service* s, u8 enabled) {
+    return serviceDispatchIn(s, HenHomebrewCommand_SetNotificationSetting, enabled);
+}
+
+/// Asks HEN to open adraw:a and create its applet sessions.
+NX_INLINE Result henProbeAdraw(Service* s, HenAdrawProbeResult* out) {
+    return serviceDispatchOut(s, HenHomebrewCommand_ProbeAdraw, *out);
+}
+
 /// Opens a fresh session to a published plugin. The caller closes it.
 NX_INLINE Result henOpenPlugin(Service* s, const HenPluginName* name, Service* out) {
     Handle session = INVALID_HANDLE;

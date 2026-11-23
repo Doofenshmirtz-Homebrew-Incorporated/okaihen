@@ -45,7 +45,27 @@ typedef enum {
     /// Publishes several ranges in one request. Input: destination and range
     /// count; send buffers contain KaihenJitRange[] and concatenated bytes.
     KaihenRoCommand_PublishJitRanges = 65015,
+    /// Queries one mapping of the FS process RO adopted at startup: input
+    /// the FS process ID and an address, reply RoProcessQueryResult.
+    KaihenRoCommand_FsQuery = 65016,
+    /// Reads FS process memory: input RoProcessMemoryRequest, one receive
+    /// buffer of the bytes read.
+    KaihenRoCommand_FsRead = 65017,
+    /// Patches FS code memory: input RoProcessMemoryRequest, send buffers
+    /// with the expected and replacement bytes, reply RoProcessPatchResult.
+    KaihenRoCommand_FsPatch = 65018,
+    /// Reports whether RO holds the adopted FS process: reply KaihenFsStatus.
+    KaihenRoCommand_FsStatus = 65019,
 } KaihenRoCommand;
+
+/// The reply of KaihenRoCommand_FsStatus. process_id and program_id are
+/// zero until the bootstrap has copied the FS process handle to RO.
+typedef struct {
+    u64 process_id;       ///< The adopted FS process, or 0.
+    u64 program_id;      ///< The program ID read from that handle.
+    u32 adopted;          ///< 1 when RO holds the FS process handle.
+    u32 program_verified; ///< 1 when program_id is the FS program ID.
+} KaihenFsStatus;
 
 /// A byte range within a JIT mapping. Payload bytes follow range order.
 typedef struct {
@@ -90,7 +110,52 @@ typedef enum {
     /// it to Switch 2 programs as their fsp-ldr override. Every clone shares
     /// the root's object: a client must not send SetCurrentProcess on it.
     HenHomebrewCommand_GetLoaderRoot = 23,
+    /// Takes HenNotification and posts it to the home menu's overlay queue.
+    HenHomebrewCommand_SendNotification = 24,
+    /// Returns the notification setting as one byte (0 or 1).
+    HenHomebrewCommand_GetNotificationSetting = 25,
+    /// Takes the notification setting as one byte and persists it.
+    HenHomebrewCommand_SetNotificationSetting = 26,
+    /// Opens adraw:a and asks for its applet sessions. Returns
+    /// HenAdrawProbeResult. Read-only capability probe.
+    HenHomebrewCommand_ProbeAdraw = 27,
 } HenHomebrewCommand;
+
+typedef struct {
+    u32 open_result;
+    u32 root1;
+    u32 root2;
+} HenAdrawProbeResult;
+
+/// Verified OVLN operation numbers that render a home-menu toast. The text is
+/// a fixed localized system message; the body supplies numeric arguments.
+/// Others are not enumerated until their message text is recovered.
+typedef enum {
+    /// "Play-time limit" notice; body is a u32 count of minutes.
+    HenNotificationOperation_PlayTimeNotice = 19000,
+    /// "Play time extended!"; no body.
+    HenNotificationOperation_PlayTimeExtended = 18001,
+    /// "Ready to play!"; no body. Used as the launch/welcome toast.
+    HenNotificationOperation_ReadyToPlay = 5002,
+} HenNotificationOperation;
+
+/// A notification for the home menu's overlay queue (nn::psc OVLN).
+///
+/// The queue renders fixed system notifications chosen by @ref operation.
+/// The firmware does not expose an operation that carries arbitrary text:
+/// the operation selects a localized message and @ref body supplies its
+/// numeric or identity arguments. @ref body_size must not exceed 120.
+typedef struct {
+    u32 operation; ///< OVLN operation number.
+    u32 body_size; ///< Used bytes in body.
+    u8 body[120];  ///< Operation-specific arguments.
+} HenNotification;
+
+#ifdef __cplusplus
+static_assert(sizeof(HenNotification) == 128, "HenNotification layout");
+#else
+_Static_assert(sizeof(HenNotification) == 128, "HenNotification layout");
+#endif
 
 /// The reply of HenHomebrewCommand_GetStatus.
 typedef struct {

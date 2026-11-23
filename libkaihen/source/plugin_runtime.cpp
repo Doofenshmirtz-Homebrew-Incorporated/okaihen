@@ -34,6 +34,7 @@ constexpr u64 ReleaseTimeoutNs = 5000000000ull;
 struct ReceivedHandles {
     Handle sm_session = INVALID_HANDLE;
     Handle fs_root = INVALID_HANDLE;
+    Handle fs_process = INVALID_HANDLE; ///< FS process, retained only for ouncethemer-color.
     Handle ready_event = INVALID_HANDLE;     ///< Writable end; the plugin signals it.
     Handle control_session = INVALID_HANDLE; ///< Server end, when the plugin publishes a service.
 };
@@ -60,6 +61,7 @@ void closeReceivedHandles() {
     closeHandle(&g_received.control_session);
     closeHandle(&g_received.ready_event);
     closeHandle(&g_received.fs_root);
+    closeHandle(&g_received.fs_process);
     closeHandle(&g_received.sm_session);
 }
 
@@ -241,6 +243,28 @@ Result pluginRuntimeInitializeWithService(Handle* out_ready_event,
     else
         g_publish_service = false;
     return rc;
+}
+
+extern "C" Handle pluginRuntimeBorrowFilesystemProcess(void) {
+    return g_initialized ? __atomic_load_n(&g_received.fs_process, __ATOMIC_ACQUIRE)
+                         : INVALID_HANDLE;
+}
+
+extern "C" Result pluginRuntimeAcceptFilesystemProcess(Handle process) {
+    if (!g_initialized || process == INVALID_HANDLE)
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    // HEN validates the process before lending it. A copied process handle
+    // may not retain the query capability, so retain it here without a
+    // second svcGetInfo; the RO bridge still verifies the FS program ID.
+    Handle expected = INVALID_HANDLE;
+    if (!__atomic_compare_exchange_n(&g_received.fs_process,&expected,process,
+                                     false,__ATOMIC_RELEASE,__ATOMIC_ACQUIRE))
+        return MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
+    return 0;
+}
+
+extern "C" Handle pluginRuntimeBorrowFilesystemRoot(void) {
+    return g_initialized ? g_received.fs_root : INVALID_HANDLE;
 }
 
 void pluginRuntimeExit(void) {
