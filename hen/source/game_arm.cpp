@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <cstring>
+#include <cstdio>
 #include <switch.h>
 #include "game_arm.hpp"
 #include "../../common/package.hpp"
 #include "../../common/result.hpp"
 #include "../../libkaihen/source/cmif_server.hpp"
 #include "../../common/policy_package.hpp"
+#include "../../common/sd_writer.hpp"
+#include "redirects.hpp"
 #include <switch/arm/counter.h>
 
 namespace {
@@ -19,8 +22,10 @@ constexpr Result PathNotFound = MAKERESULT(2, 1);
 /// OpenCodeFileSystem request and in readSignedPolicy.
 constexpr u32 GameAttributes = 1;
 // Native titles observed here use the 0x04 namespace. This is the Switch 2
-// analogue of Atmosphere's ncm::IsApplicationId range check; the exact native
-// endpoints still need live qualification against more than one game title.
+// analogue of Atmosphere's ncm::IsApplicationId range check. Live
+// observation: only cartridge launches of native titles traverse the
+// parked Loader session at all; digital and Switch 1 compat launches never
+// reach this gate, so the range only ever sees cartridge program ids.
 constexpr u64 ApplicationProgramIdMin = 0x0400000000010000ull;
 constexpr u64 ApplicationProgramIdMax = 0x04ffffffffffffffull;
 constexpr u32 NativeNpadRevision = 5;
@@ -32,8 +37,16 @@ constexpr char GamePackageFile[] = "/kaihen/bin/game/exefs.nsp";
 /// a second, while the game runs.
 constexpr u32 CaptureAttempts = 20;
 constexpr u64 CaptureIntervalNs = 1000000000;
-/// How long sampleR waits for each controller to post a new sample.
+/// How long sampleArm waits for each controller to post a new sample.
 constexpr u64 InputSampleIntervalNs = 50000000;
+/// How long a swapped launch may take to produce its process before the
+/// arm cycle resets. A failed launch never reports an exit; without this
+/// budget one bad package wedges every later launch.
+constexpr u64 LaunchTimeoutNs = 15000000000ull;
+/// How long an armed launch with no entry is observed with the gate parked
+/// and nothing swapped, so the full mount train of a real launch is
+/// recorded. The launch itself is served genuinely throughout.
+constexpr u64 ObserveWindowNs = 30000000000ull;
 
 bool isApplicationProgram(u64 program_id) {
     return program_id >= ApplicationProgramIdMin && program_id <= ApplicationProgramIdMax;
@@ -53,6 +66,48 @@ bool containsEntry(const ounce::DomainEntry entries[ounce::MaxDomainEntries], u3
         }
     }
     return false;
+}
+
+/// Rolling record of the requests observed during one launch train. The
+/// last lines are kept; the whole buffer is rewritten on every request.
+namespace {
+char g_train[2048] = {};
+u32 g_train_length = 0;
+} // namespace
+
+void appendTrain(const char* line) {
+    const u32 length = (u32)std::strlen(line);
+    if (g_train_length + length + 1 > sizeof(g_train)) {
+        // Drop the oldest half to make room.
+        u32 kept = g_train_length / 2;
+        kept -= kept % 64;
+        std::memmove(g_train, g_train + g_train_length - kept, kept);
+        g_train_length = kept;
+    }
+    std::memcpy(g_train + g_train_length, line, length);
+    g_train_length += length;
+    g_train[g_train_length] = '\0';
+}
+
+const char* trainBuffer() {
+    return g_train;
+}
+
+/// Writes one small record to the SD card so an armed launch's decision is
+/// readable after the fact. Each record overwrites the previous one; write
+/// failures are ignored, the in-memory trace stays the authority.
+void logRecord(Handle fs_root, const char* path, const char* text) {
+    if (fs_root == INVALID_HANDLE)
+        return;
+    const size_t length = std::strlen(text);
+    SdWriter writer;
+    if (R_FAILED(writer.begin(fs_root, path, length)))
+        return;
+    if (R_FAILED(writer.write(text, length))) {
+        writer.close();
+        return;
+    }
+    writer.finish();
 }
 
 } // namespace
@@ -269,6 +324,8 @@ Result GameArm::openPackage() {
     active_title_ = 0;
     active_storage_ = 0;
     capture_pending_ = false;
+    wait_process_tick_ = 0;
+    observing_ = false;
     gate_failure_step_ = 0;
     step_started_ = false;
     before_step_count_ = 0;
@@ -291,16 +348,28 @@ Result GameArm::openPackage() {
     }
     state_ = State::WaitForInput;
     status_.phase = HenGamePhase_WaitingForGame;
+    // Re-read the redirect config every arm cycle, so the manager
+    // homebrew's changes apply to the next armed launch without
+    // restarting HEN. A failed load keeps the previous table.
+    redirects_.load(filesystem_root_);
+    arm_redirect_ = false;
     return 0;
 }
 
 Result GameArm::waitForInput() {
-    if (sampleR() != InputChoice::Pressed) {
+    bool redirect_arm = false;
+    if (sampleArm(redirect_arm) != InputChoice::Pressed) {
         return 0;
     }
+    // R arms the hbmenu loader; L arms the title's redirect entry.
+    arm_redirect_ = redirect_arm;
+    char arm_record[16];
+    std::snprintf(arm_record, sizeof(arm_record), "arm=%s\n",
+                  redirect_arm ? "L" : "R");
+    logRecord(filesystem_root_, "/kaihen/redirect-arm.txt", arm_record);
 
     if (!policy_ready_) {
-        // The first R launch stays stock. PM identifies the running title,
+        // The first armed launch stays stock. PM identifies the running title,
         // then its live CodeFS supplies the signed policy for later launches.
         capture_pending_ = true;
         capture_attempts_ = 0;
@@ -329,25 +398,37 @@ Result GameArm::parkGate() {
 }
 
 Result GameArm::inspectGameRequest(const u8 request[ounce::LoaderRequestSize],
-                                   bool& game_mount, u64& title, u8& storage) const {
+                                   bool& game_mount, u64& title, u8& storage,
+                                   u8& attributes) const {
     game_mount = false;
     title = 0;
     storage = 0;
+    attributes = 0;
     ounce::CodeMountRequest decoded;
     const Result rc = ounce::decodeCodeMountRequest(request, mount_config_.root_id, decoded);
     if (R_FAILED(rc)) {
         return UnexpectedState;
     }
     // Any application from any storage: the R selection decides which launch
-    // is armed, not the title.
+    // is armed, not the title. The id, storage and attributes are filled for
+    // every OpenCodeFileSystem request so a launch that does not qualify can
+    // still be recorded.
     const ounce::CodeMountArguments& arguments = decoded.arguments;
-    if (!decoded.open_code || arguments.content_attributes != GameAttributes ||
-        !isApplicationProgram(arguments.program_id)) {
+    if (!decoded.open_code) {
         return 0;
     }
     title = arguments.program_id;
     storage = arguments.storage_id;
-    game_mount = true;
+    attributes = arguments.content_attributes;
+    // Probe state: any code mount with game attributes is armable. Live
+    // observation showed a digital compat launch presents its code mount
+    // under a program id in the system band (0400000000000837, attr 1,
+    // storage BuiltInSystem), outside the application range the cartridge
+    // path uses. Whether that id carries the game's code, and whether the
+    // two-mount pattern follows, is what this accepts so the records can
+    // answer. Unmatched requests still complete against their genuine
+    // object, so a launch this latches never stalls.
+    game_mount = attributes == GameAttributes;
     return 0;
 }
 
@@ -377,7 +458,7 @@ Result GameArm::initializeInput() {
     return rc;
 }
 
-GameArm::InputChoice GameArm::sampleR() {
+GameArm::InputChoice GameArm::sampleArm(bool& redirect_arm) {
     constexpr HidNpadIdType ids[] = {
         HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3,
         HidNpadIdType_No4, HidNpadIdType_No5, HidNpadIdType_No6,
@@ -413,8 +494,10 @@ GameArm::InputChoice GameArm::sampleR() {
             continue;
         }
         fresh = true;
-        if (state.buttons & HidNpadButton_R) {
+        if (state.buttons & (HidNpadButton_R | HidNpadButton_L)) {
             trace_.write(GameTracePoint_InputSample, 0, static_cast<u32>(index + 1));
+            // When both are held, R wins and keeps the hbmenu meaning.
+            redirect_arm = (state.buttons & HidNpadButton_R) == 0;
             return InputChoice::Pressed;
         }
     }
@@ -427,6 +510,15 @@ GameArm::InputChoice GameArm::sampleR() {
 
 Result GameArm::receiveGameMount() {
     Result rc = 0;
+    if (observing_ && armGetSystemTick() > observe_deadline_) {
+        // The observation window closed: every request in the train was
+        // completed against its genuine object; restore and follow the
+        // launched process normally.
+        observing_ = false;
+        logRecord(filesystem_root_, "/kaihen/redirect-last.txt", "observe end\n");
+        trace_.write(GameTracePoint_ObserveEnd);
+        return restoreGate(0, State::WaitProcess);
+    }
     if (!step_started_) {
         bool ready = false;
         rc = gate_->pending(ready);
@@ -474,12 +566,33 @@ Result GameArm::receiveGameMount() {
     bool matching = false;
     u64 title = 0;
     u8 storage = 0;
-    rc = inspectGameRequest(request_, matching, title, storage);
+    u8 attributes = 0;
+    rc = inspectGameRequest(request_, matching, title, storage, attributes);
     trace_.write(GameTracePoint_RequestInspected, rc, matching ? 1 : 0);
     if (R_FAILED(rc)) {
         return restoreGate(rc);
     }
+    if (observing_) {
+        // Observation: the request above already completed against its
+        // genuine object. Record it in the train and keep stepping; nothing
+        // is ever swapped in this mode.
+        char line[64];
+        std::snprintf(line, sizeof(line), "req title=%016llx attr=%u storage=%u\n",
+                      static_cast<unsigned long long>(title), attributes, storage);
+        appendTrain(line);
+        logRecord(filesystem_root_, "/kaihen/redirect-train.txt", trainBuffer());
+        return 0;
+    }
     if (!matching) {
+        // A CodeFS request that did not qualify as a game mount is still
+        // recorded: the live id, attributes and storage spell out why, so a
+        // title the range or attribute check rejects is visible.
+        if (title) {
+            char seen[64];
+            std::snprintf(seen, sizeof(seen), "seen title=%016llx attr=%u storage=%u\n",
+                          static_cast<unsigned long long>(title), attributes, storage);
+            logRecord(filesystem_root_, "/kaihen/redirect-last.txt", seen);
+        }
         return 0;
     }
     if (status_.mounts == 0) {
@@ -496,6 +609,13 @@ Result GameArm::receiveGameMount() {
     if (status_.mounts == 0) {
         first_ = added;
         status_.mounts = 1;
+        // The first qualifying CodeFS mount is latched here; a launch that
+        // never produces a second one is distinguishable from a launch that
+        // produced none at all.
+        char first[64];
+        std::snprintf(first, sizeof(first), "first title=%016llx storage=%u\n",
+                      static_cast<unsigned long long>(title), storage);
+        logRecord(filesystem_root_, "/kaihen/redirect-last.txt", first);
         return 0;
     }
     if (status_.mounts != 1 || !first_closed_ || added.object == first_.object) {
@@ -507,8 +627,36 @@ Result GameArm::receiveGameMount() {
     // Opening a game without R never parks Loader. Once R arms a request,
     // the selection stays latched through both CodeFS mounts.
     package_.emplace(*memory_, filesystem_root_);
-    rc = package_->open(GamePackagePath, current_mount_);
-    trace_.write(GameTracePoint_PackageOpened, rc);
+    char redirect_path[FS_MAX_PATH];
+    const bool redirected =
+        arm_redirect_ && redirects_.lookup(active_title_, redirect_path,
+                                          sizeof(redirect_path));
+    if (arm_redirect_ && !redirected) {
+        // L armed a launch whose title has no entry: observe it. The two
+        // mounts above completed against their genuine objects; the gate
+        // stays parked and every further request is completed genuinely and
+        // recorded, so the launch's full mount train is visible. The window
+        // closes by deadline or process exit.
+        char record[64];
+        std::snprintf(record, sizeof(record), "observe title=%016llx storage=%u\n",
+                      static_cast<unsigned long long>(active_title_), active_storage_);
+        logRecord(filesystem_root_, "/kaihen/redirect-last.txt", record);
+        observing_ = true;
+        observe_deadline_ = armGetSystemTick() + armNsToTicks(ObserveWindowNs);
+        trace_.write(GameTracePoint_ObserveStart, 0, status_.mounts);
+        return 0;
+    }
+    rc = package_->open(redirected ? redirect_path : GamePackagePath, current_mount_,
+                        attributes);
+    // The trace value names the served package: 0 the hbmenu loader, 1 the
+    // title's redirected dump image.
+    trace_.write(GameTracePoint_PackageOpened, rc, redirected ? 1 : 0);
+    char decision[FS_MAX_PATH + 64];
+    std::snprintf(decision, sizeof(decision), "%s title=%016llx rc=%08x path=%s\n",
+                  redirected ? "redirect" : "hbmenu",
+                  static_cast<unsigned long long>(active_title_), rc,
+                  redirected ? redirect_path : GamePackagePath);
+    logRecord(filesystem_root_, "/kaihen/redirect-last.txt", decision);
     if (R_FAILED(rc)) {
         // No CodeFS exchange was attempted. Once Loader's original wait is
         // restored, the pending title can continue on its stock CodeFS.
@@ -523,8 +671,23 @@ Result GameArm::waitForProcess() {
     Result rc = active_title_ ? pmdmntGetProcessId(&pid, active_title_)
                               : pmdmntGetApplicationProcessId(&pid);
     if (rc == ProcessNotFound) {
+        // A swapped launch whose process never starts ("Couldn't start
+        // software") never reports an exit either, so polling would hold
+        // this cycle forever and every later R or L press would be ignored.
+        // After a generous budget, reset to a fresh cycle; the gate was
+        // already restored when the exchange completed.
+        if (!wait_process_tick_) {
+            wait_process_tick_ = armGetSystemTick();
+        } else if (armGetSystemTick() - wait_process_tick_ >
+                   armNsToTicks(LaunchTimeoutNs)) {
+            trace_.write(GameTracePoint_LaunchTimeout);
+            wait_process_tick_ = 0;
+            status_.phase = HenGamePhase_WaitingForGame;
+            state_ = State::OpenPackage;
+        }
         return 0;
     }
+    wait_process_tick_ = 0;
     if (R_FAILED(rc) || !pid) {
         return R_FAILED(rc) ? rc : UnexpectedState;
     }

@@ -4,6 +4,8 @@
 #include <switch.h>
 #include "../../common/control.h"
 #include "game_arm.hpp"
+#include "notification.hpp"
+#include "settings.hpp"
 #include "sm_proxy.hpp"
 #include "../../libkaihen/source/cmif_server.hpp"
 
@@ -119,6 +121,8 @@ class HenServer {
     /// sessions (GetServiceManager).
     Handle sm_session_ = INVALID_HANDLE;
     SmProxy sm_proxy_;
+    NotificationSender notifications_;
+    HenSettings settings_;
     bool settings_ready_ = false;
     Handle sessions_[MaxSessions] = {};
     Handle homebrew_sessions_[MaxSessions] = {};

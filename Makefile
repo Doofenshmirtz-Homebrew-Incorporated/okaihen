@@ -4,6 +4,9 @@
 #   hen/build/main                HEN
 #   bootstrap/build/bootstrap.bin the native bootstrap
 #   libkaihen/build/            the homebrew API library the devkit ships
+#   programs/hen-settings/hen-settings.nro  the settings screen
+#   programs/redirect-manager/redirect-manager.nro  launch redirects
+#   programs/system-dumper/system-dumper.nro  read-only BIS dumper
 #
 #   make                     with an installed devkit ($DEVKITPRO/libounce)
 #   make LIBOUNCE=DIR     with a libounce build (a checkout's nx folder,
@@ -13,7 +16,7 @@ DEVKITPRO ?= /opt/devkitpro
 LIBOUNCE ?= $(DEVKITPRO)/libounce
 export DEVKITPRO LIBOUNCE
 
-COMPONENTS := libkaihen ro hen bootstrap
+COMPONENTS := libkaihen ro hen bootstrap programs/hen-settings programs/system-dumper programs/redirect-manager
 
 all: $(COMPONENTS)
 

@@ -10,6 +10,7 @@ extern "C" {
 #include "switch/sf/hipc.h"
 #include "switch/sf/cmif.h"
 #include "control.h"
+#include "fs_memory.h"
 #include "session.h"
 
 namespace {
@@ -26,6 +27,12 @@ struct CommandReply {
     Handle handle = INVALID_HANDLE; ///< Copied to the client; RO closes its own reference after sending.
     KaihenJitAliasInfo alias = {};
     bool has_alias = false;
+    /// Raw output data of the FS commands. The largest reply is
+    /// RoProcessPatchResult, sent whatever the result is.
+    bool has_data = false;
+    bool data_always = false;
+    u32 data_size = 0;
+    u8 data[sizeof(RoProcessPatchResult)] = {};
 };
 
 void recordRequest(const RoSession* session, void* base) {
@@ -331,6 +338,51 @@ Result releaseJitCode(RoSession* s, CommandReply* reply) {
 //-----------------------------------------------------------------------------
 
 /// Runs a command of an initialized client context.
+/// The ldr:ro FS commands: RO uses the FS process handle the bootstrap
+/// adopted, and the client names that process by its ID only.
+Result fsStatusCommand(CommandReply* reply) {
+    KaihenFsStatus status = {};
+    const Result rc = roFsStatus(&status);
+    std::memcpy(reply->data, &status, sizeof(status));
+    reply->has_data = true;
+    reply->data_always = true;
+    reply->data_size = sizeof(status);
+    return rc;
+}
+
+Result fsQueryCommand(const RoRequest& request, CommandReply* reply) {
+    const RoProcessMemoryRequest args = {request.args[0], request.args[1], 0, 0};
+    RoProcessQueryResult result = {};
+    const Result rc = roFsQuery(args, &result);
+    if (R_SUCCEEDED(rc)) {
+        std::memcpy(reply->data, &result, sizeof(result));
+        reply->has_data = true;
+        reply->data_size = sizeof(result);
+    }
+    return rc;
+}
+
+Result fsReadCommand(const RoRequest& request) {
+    if (!request.recv)
+        return RoResult_BadRequest;
+    const RoProcessMemoryRequest args = {request.args[0], request.args[1], request.args[2],
+                                         request.args[3]};
+    return roFsRead(args, request.recv, request.recv_size);
+}
+
+Result fsPatchCommand(const RoRequest& request, CommandReply* reply) {
+    const RoProcessMemoryRequest args = {request.args[0], request.args[1], request.args[2],
+                                         request.args[3]};
+    RoProcessPatchResult result = {};
+    const Result rc = roFsPatch(args, request.input, request.input_size, request.ranges,
+                                request.ranges_size, &result);
+    std::memcpy(reply->data, &result, sizeof(result));
+    reply->has_data = true;
+    reply->data_always = true;
+    reply->data_size = sizeof(result);
+    return rc;
+}
+
 Result runClientCommand(RoSession* s, const RoRequest& request, CommandReply* reply) {
     const u64* args = request.args;
     switch (request.cmd_id) {
@@ -356,6 +408,14 @@ Result runClientCommand(RoSession* s, const RoRequest& request, CommandReply* re
         return publishJitAlias(s, args[0], args[1], args[2], request);
     case RoCmd_PublishJitRanges:
         return publishJitRanges(s, args[0], args[1], request);
+    case RoCmd_FsStatus:
+        return fsStatusCommand(reply);
+    case RoCmd_FsQuery:
+        return fsQueryCommand(request, reply);
+    case RoCmd_FsRead:
+        return fsReadCommand(request);
+    case RoCmd_FsPatch:
+        return fsPatchCommand(request, reply);
     default:
         return RoResult_BadRequest;
     }
@@ -378,6 +438,8 @@ Result runCommand(RoSession* sessions, u32 num_sessions, u32 index, const RoRequ
 void writeCommandReply(void* base, Result rc, const CommandReply& reply) {
     if (reply.handle != INVALID_HANDLE)
         roWriteHandleReply(base, rc, reply.handle);
+    else if (reply.has_data && (reply.data_always || R_SUCCEEDED(rc)))
+        roWriteDataReplyAlways(base, rc, reply.data, reply.data_size);
     else if (reply.has_alias)
         roWriteJitAliasReply(base, rc, &reply.alias);
     else

@@ -24,6 +24,13 @@ enum RoCmd : u32 {
     RoCmd_MapJitAlias = KaihenRoCommand_MapJitAlias,
     RoCmd_PublishJitAlias = KaihenRoCommand_PublishJitAlias,
     RoCmd_PublishJitRanges = KaihenRoCommand_PublishJitRanges,
+    // The FS process commands (libkaihen/include/kaihen/protocol.h): RO
+    // uses the FS process handle the bootstrap adopted, so the client sends
+    // no handle, only the FS process ID for the match check.
+    RoCmd_FsQuery = KaihenRoCommand_FsQuery,
+    RoCmd_FsRead = KaihenRoCommand_FsRead,
+    RoCmd_FsPatch = KaihenRoCommand_FsPatch,
+    RoCmd_FsStatus = KaihenRoCommand_FsStatus,
 };
 
 /// A decoded ldr:ro request.
@@ -33,10 +40,12 @@ struct RoRequest {
     u64 pid;            ///< Sender PID, inserted by the kernel.
     Handle process;     ///< Copied handle for Initialize or ProvisionHenControl, else 0.
     u64 args[4];        ///< Arguments after the PID placeholder.
-    const void* input;  ///< Send buffer of PublishJitAlias and PublishJitRanges, else null.
+    const void* input;  ///< Send buffer of PublishJitAlias, first buffer of PublishJitRanges and FsPatch, else null.
     u64 input_size;
-    const void* ranges; ///< Range buffer of PublishJitRanges, else null.
+    const void* ranges; ///< Second send buffer of PublishJitRanges and FsPatch, else null.
     u64 ranges_size;
+    void* recv;         ///< Receive buffer of FsRead, else null.
+    u64 recv_size;
 };
 
 /**
@@ -64,3 +73,9 @@ void roWriteHandleReply(void* base, Result rc, Handle handle);
 
 /// Writes the MapJitAlias reply: RO's view of the mapping on success.
 void roWriteJitAliasReply(void* base, Result rc, const KaihenJitAliasInfo* info);
+
+/// Writes a reply with @p data_size bytes of raw output data on success.
+void roWriteDataReply(void* base, Result rc, const void* data, u32 data_size);
+
+/// Writes a reply with raw output data whatever @p rc is.
+void roWriteDataReplyAlways(void* base, Result rc, const void* data, u32 data_size);

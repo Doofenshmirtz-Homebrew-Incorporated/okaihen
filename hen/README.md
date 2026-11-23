@@ -34,6 +34,24 @@ version 7:
 | 20, 21 `GetPluginCount`, `GetPluginName` | the plugins that publish IPC |
 | 22 `OpenPlugin` | a new session with a plugin |
 | 23 `GetLoaderRoot` | a new clone of the fsp-ldr root |
+| 24 `SendNotification` | posts a `HenNotification` to the home menu's `ovln` queue |
+| 25, 26 `GetNotificationSetting`, `SetNotificationSetting` | reads or persists `/kaihen/hen-settings.json` |
+| 27 `ProbeAdraw` | opens `adraw:a` and returns its applet-session result |
+
+HEN does **not** run the display probe at startup. `hen/source/display_probe.cpp`
+is retained for a lookup-only diagnostic. The live lookup showed `disp:s` and
+`vi2:*` resolve, but `disp:s` is the display/accessibility **settings** service:
+its command 0 toggles system color inversion, not a layer. The layer experiment
+was removed; the overlay path is VI2/GSV, which HEN cannot initialize.
+
+HEN owns `/kaihen/hen-settings.json`: command 25 reads the notification
+setting and command 26 persists it. A missing file means compiled defaults;
+the first command 26 creates it. Startup does not write it.
+
+When notifications are enabled, HEN posts a launch toast at startup with the
+verified operation `19000` (play-time notice, one minute). Its text is the
+fixed system message; custom text still needs the Overlay applet path.
+Command 24 is refused while notifications are off.
 
 The FS root is already initialized. libounce installs it as the `fsp-srv`
 override and clones it without sending `SetCurrentProcess`, which would

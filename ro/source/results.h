@@ -25,3 +25,7 @@ constexpr Result RoResult_OsInvalidCurrentMemoryState = MAKERESULT(Module_Os, 51
 // not initialized for its process, or arguments that name nothing RO
 // mapped. The private homebrew commands and the NRR checks use it.
 constexpr Result RoResult_BadRequest = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+
+// The FS patch commands' failures.
+constexpr Result RoResult_PatchMismatch = MAKERESULT(Module_Ro, 1032);     // Expected bytes absent.
+constexpr Result RoResult_PatchVerifyFailed = MAKERESULT(Module_Ro, 1033); // Write did not stick.

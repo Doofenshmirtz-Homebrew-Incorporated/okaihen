@@ -9,6 +9,7 @@
 #include "../../libkaihen/source/plugin_startup.h"
 #include "startup.hpp"
 #include "../../common/policy_package.hpp"
+#include "../../common/ro_dmnt.h"
 #include "../../common/sd_writer.hpp"
 
 using BootstrapMemory = ounce::RetainedMemory<ounce::MemoryWriter::RetainedStorage>;
@@ -17,6 +18,7 @@ using BootstrapMount = ounce::DomainMount<ounce::MemoryWriter::RetainedStorage>;
 using BootstrapPackage = ounce::NativePackage<ounce::MemoryWriter::RetainedStorage>;
 
 constexpr u64 PluginReadyTimeoutNs = 5000000000ull;
+constexpr u8 GameContentAttributes = 1;
 
 /// What happened to one plugin at startup, for /kaihen/plugin-status.txt.
 enum PluginOutcome : u32 {
@@ -73,6 +75,9 @@ struct LaunchState {
         }
     }
 };
+
+// Bootstrap-only mode bit. It is stripped before pmshellLaunchProgram.
+constexpr u32 LaunchFlagAmWrapper = 0x100;
 
 static Result _launchOpenProcessReader(LaunchState* args) {
     TipcService sm = {};
@@ -254,6 +259,18 @@ static Result _launchArmGame(LaunchState* args, Service* hen) {
     args->mark(BootstrapOperation_GameStart);
 
     return henStartGameArm(hen, CUR_PROCESS_HANDLE);
+}
+
+/// Copies the FS process handle to RO, so RO can serve the ldr:ro FS
+/// commands without a per-request handle. Best effort: an older RO without
+/// the command must not stop the boot.
+static void _launchAdoptFilesystem(LaunchState* args) {
+    Service ro = {};
+    serviceCreate(&ro, args->reader_session);
+    (void)serviceDispatch(&ro, RoProcessAdoptCommand,
+        .in_num_handles = 1,
+        .in_handles = { args->input.fs_process },
+    );
 }
 
 static void _launchConnectRo(LaunchState* args, Handle hen_handle) {
@@ -439,7 +456,7 @@ static void _launchOne(LaunchState* args, ounce::CompilerTlsScope& tls,
     ounce::DomainMountConfig mount_config = args->input.mount;
     BootstrapPackage package(memory, args->input.fs_root_session);
     args->mark(BootstrapOperation_Package);
-    args->result = package.open(package_path, mount_config);
+    args->result = package.open(package_path, mount_config, GameContentAttributes);
     if (R_SUCCEEDED(args->result)) {
         BootstrapMount mount(memory, mount_config);
         _launchRequest(args, gate, mount, tls);
@@ -479,7 +496,9 @@ static void _launchOne(LaunchState* args, ounce::CompilerTlsScope& tls,
 
     _launchStartProcess(args);
     if (R_SUCCEEDED(args->result)) {
-        if (plugin && args->gate_restore_pending) {
+        if (args->input.flags & LaunchFlagAmWrapper) {
+            args->mark(BootstrapOperation_Complete);
+        } else if (plugin && args->gate_restore_pending) {
             args->mark(BootstrapOperation_Restore);
             args->result = KERNELRESULT(TimedOut);
         } else {
@@ -682,12 +701,14 @@ close_sd:
     fsFsClose(&sd);
 }
 
+
 static void _launchRun(LaunchState* args, ounce::CompilerTlsScope& tls) {
     args->mark(BootstrapOperation_Begin);
     args->result = _launchOpenProcessReader(args);
     if (R_FAILED(args->result)) {
         return;
     }
+    _launchAdoptFilesystem(args);
     SignedPolicy policy = {};
     args->mark(BootstrapOperation_ReadMigrationPolicy);
     args->result = readSignedPolicy(args->input.loader_root_session,
@@ -703,6 +724,11 @@ static void _launchRun(LaunchState* args, ounce::CompilerTlsScope& tls) {
     }
     _launchOne(args, tls, args->input.package_path, false);
     if (R_FAILED(args->result)) {
+        return;
+    }
+    if (args->input.flags & LaunchFlagAmWrapper) {
+        args->result = 0;
+        args->mark(BootstrapOperation_Complete);
         return;
     }
     // A plugin that fails to start stops the plugins after it (it may still
@@ -724,7 +750,7 @@ extern "C" __attribute__((section(".text.entry"))) void* bootstrapMain(void* arg
     state.pm.shell_session = input.shell_session;
     state.pm.monitor_session = input.monitor_session;
     state.pm.program_id = input.program_id;
-    state.pm.flags = input.flags;
+    state.pm.flags = input.flags & ~LaunchFlagAmWrapper;
     state.pm.storage_id = input.storage_id;
     {
         ounce::CompilerTlsScope tls;

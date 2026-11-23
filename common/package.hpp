@@ -16,18 +16,20 @@ class NativePackage {
         serviceCreate(&root_, fs_root);
     }
 
-    Result open(const char* path, DomainMountConfig& mount) {
+    Result open(const char* path, DomainMountConfig& mount, u8 content_attributes) {
         char package_path[FS_MAX_PATH] = {};
         __builtin_strncpy(package_path, path, sizeof(package_path) - 1);
 
         // The root was initialized before it was passed to bootstrap. Dispatch
         // on that same session so FS keeps its existing process identity.
-        // Switch 2 FS command 10.
+        // Switch 2 FS command 10. The content attributes match the launch's
+        // CodeFS request, so the served session carries the same attribute
+        // the genuine mount would have.
         const struct {
             u8 attributes;
             u32 filesystem_type;
             u64 program_id;
-        } request = {FsContentAttributes_None, FsFileSystemType_ApplicationPackage, 0};
+        } request = {content_attributes, FsFileSystemType_ApplicationPackage, 0};
 
         Result rc = serviceDispatchIn(&root_, 10, request,
             .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In},

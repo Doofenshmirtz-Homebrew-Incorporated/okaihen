@@ -38,6 +38,10 @@ class SmProxy {
     /// Sets the master session. HEN keeps ownership of it.
     void setMaster(Handle master);
 
+    /// Looks a service up on the master session. HEN uses it for its own
+    /// clients; programs use proxy sessions. The caller owns *out_handle.
+    Result openService(const char* name, Handle* out_handle);
+
     /// Creates a proxy session and the thread that serves it. *out_client is
     /// the client end, which the caller gives to the program (and closes).
     /// There is no fixed number of sessions: it fails only when HEN cannot

@@ -2,6 +2,7 @@
 // ldr:ro contexts and the homebrew services session against mocked kernel
 // calls and providers. Replies are checked word by word.
 #include "../source/session.h"
+#include "../../common/ro_dmnt.h"
 #include "switch/result.h"
 extern "C" {
 #include "switch/kernel/svc.h"
@@ -29,6 +30,32 @@ Result roControlCreateHomebrewSession(Handle process, Handle* out) {
     assert(g_controlHandle == 55);
     assert(process == 42);
     *out = 77;
+    return 0;
+}
+// The FS commands live in fs_memory.cpp, which the host build does not link.
+Result roFsStatus(KaihenFsStatus* out) {
+    memset(out, 0, sizeof(*out));
+    return 0;
+}
+Result roFsQuery(const RoProcessMemoryRequest& request, RoProcessQueryResult* out) {
+    (void)request;
+    memset(out, 0, sizeof(*out));
+    return 0;
+}
+Result roFsRead(const RoProcessMemoryRequest& request, void* output, u64 capacity) {
+    (void)request;
+    (void)output;
+    (void)capacity;
+    return 0;
+}
+Result roFsPatch(const RoProcessMemoryRequest& request, const void* expected, u64 expected_size,
+                 const void* replacement, u64 replacement_size, RoProcessPatchResult* out) {
+    (void)request;
+    (void)expected;
+    (void)expected_size;
+    (void)replacement;
+    (void)replacement_size;
+    memset(out, 0, sizeof(*out));
     return 0;
 }
 Result svcCloseHandle(Handle handle) {

@@ -18,41 +18,50 @@ constexpr u32 CmifControl_QueryPointerBufferSize = 3;
 
 /// What a command carries besides the CMIF header.
 struct CommandShape {
-    u32 payload_size; ///< Bytes after the CMIF header, the PID placeholder included.
+    u32 payload_size;   ///< Bytes after the CMIF header, the PID placeholder included.
     u32 num_copy_handles;
     u32 num_send_buffers;
+    u32 num_recv_buffers;
 };
 
 bool getCommandShape(u32 cmd_id, CommandShape* out) {
     switch (cmd_id) {
     case RoCmd_Initialize:
     case RoCmd_ProvisionHenControl:
-        *out = {8, 1, 0};
+        *out = {8, 1, 0, 0};
         return true;
     case RoCmd_GetHomebrewSession:
     case RoCmd_ReleaseJitCode:
-        *out = {8, 0, 0};
+    case RoCmd_FsStatus:
+        *out = {8, 0, 0, 0};
         return true;
     case RoCmd_LoadNro:
-        *out = {40, 0, 0};
+        *out = {40, 0, 0, 0};
         return true;
     case RoCmd_MapJitCode:
     case RoCmd_UnmapJitCode:
-        *out = {32, 0, 0};
+        *out = {32, 0, 0, 0};
         return true;
     case RoCmd_PublishJitAlias:
-        *out = {32, 0, 1};
+        *out = {32, 0, 1, 0};
         return true;
     case RoCmd_MapJitAlias:
     case RoCmd_LoadNrr:
-        *out = {24, 0, 0};
+    case RoCmd_FsQuery:
+        *out = {24, 0, 0, 0};
         return true;
     case RoCmd_PublishJitRanges:
-        *out = {24, 0, 2};
+        *out = {24, 0, 2, 0};
         return true;
     case RoCmd_UnloadNro:
     case RoCmd_UnloadNrr:
-        *out = {16, 0, 0};
+        *out = {16, 0, 0, 0};
+        return true;
+    case RoCmd_FsRead:
+        *out = {40, 0, 0, 1};
+        return true;
+    case RoCmd_FsPatch:
+        *out = {40, 0, 2, 0};
         return true;
     default:
         return false;
@@ -61,8 +70,7 @@ bool getCommandShape(u32 cmd_id, CommandShape* out) {
 
 bool isPlainRequest(const HipcParsedRequest& r) {
     return (r.meta.type == CmifCommandType_Request || r.meta.type == CmifCommandType_RequestWithContext) &&
-           !r.meta.num_send_statics && !r.meta.num_recv_buffers && !r.meta.num_exch_buffers &&
-           !r.meta.num_recv_statics;
+           !r.meta.num_send_statics && !r.meta.num_exch_buffers && !r.meta.num_recv_statics;
 }
 
 /// The CMIF header, or null when the raw data leaves the message buffer,
@@ -113,6 +121,15 @@ void writeReplyMessage(void* base, Result rc, const void* data, u32 data_size, u
 
 } // namespace
 
+void roWriteDataReply(void* base, Result rc, const void* data, u32 data_size) {
+    const bool send_data = R_SUCCEEDED(rc) && data;
+    writeReplyMessage(base, rc, send_data ? data : nullptr, send_data ? data_size : 0, 0, INVALID_HANDLE);
+}
+
+void roWriteDataReplyAlways(void* base, Result rc, const void* data, u32 data_size) {
+    writeReplyMessage(base, rc, data, data ? data_size : 0, 0, INVALID_HANDLE);
+}
+
 bool roParseRequest(const void* base, RoRequest* out) {
     const HipcParsedRequest r = hipcParseRequest(const_cast<void*>(base));
     if (!isPlainRequest(r) || !r.meta.send_pid || r.meta.num_move_handles)
@@ -127,6 +144,7 @@ bool roParseRequest(const void* base, RoRequest* out) {
     if (!getCommandShape(header->command_id, &shape) ||
         r.meta.num_copy_handles != shape.num_copy_handles ||
         r.meta.num_send_buffers != shape.num_send_buffers ||
+        r.meta.num_recv_buffers != shape.num_recv_buffers ||
         reinterpret_cast<const u8*>(header + 1) + shape.payload_size > end ||
         !r.pid || (shape.num_copy_handles && !r.data.copy_handles[0]))
         return false;
@@ -146,6 +164,15 @@ bool roParseRequest(const void* base, RoRequest* out) {
         request.ranges_size = sendBufferSize(r, 0);
         request.input = sendBufferAddress(r, 1);
         request.input_size = sendBufferSize(r, 1);
+    } else if (header->command_id == RoCmd_FsPatch) {
+        // FsPatch sends the expected bytes, then the replacement.
+        request.input = sendBufferAddress(r, 0);
+        request.input_size = sendBufferSize(r, 0);
+        request.ranges = sendBufferAddress(r, 1);
+        request.ranges_size = sendBufferSize(r, 1);
+    } else if (header->command_id == RoCmd_FsRead) {
+        request.recv = hipcGetBufferAddress(&r.data.recv_buffers[0]);
+        request.recv_size = hipcGetBufferSize(&r.data.recv_buffers[0]);
     }
 
     // The payload starts with the PID placeholder; the arguments follow.

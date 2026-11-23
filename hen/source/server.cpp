@@ -410,6 +410,66 @@ void HenServer::serveHomebrewCommand(const ReceivedRequest& request, u32 index,
         reply.setData(plugins_[plugin].name);
         break;
     }
+    case HenHomebrewCommand_GetNotificationSetting: {
+        const u8 enabled = settings_.notifications() ? 1 : 0;
+        reply.result = 0;
+        reply.setData(enabled);
+        break;
+    }
+    case HenHomebrewCommand_SetNotificationSetting: {
+        if (request.data_size < sizeof(u8)) {
+            break;
+        }
+        settings_.setNotifications(request.data[0] != 0);
+        reply.result = settings_.save(fs_root_);
+        break;
+    }
+    case HenHomebrewCommand_ProbeAdraw: {
+        HenAdrawProbeResult probe = {};
+        Handle handle = INVALID_HANDLE;
+        probe.open_result = sm_proxy_.openService("adraw:a", &handle);
+        if (R_SUCCEEDED(probe.open_result)) {
+            Service adraw = {};
+            serviceCreate(&adraw, handle);
+            u64 pid = 0;
+            const Result pid_rc = svcGetProcessId(&pid, CUR_PROCESS_HANDLE);
+            Service resource = {};
+            probe.root1 = R_SUCCEEDED(pid_rc)
+                ? serviceDispatchIn(&adraw, 1, pid,
+                      .in_send_pid = true,
+                      .out_num_objects = 1,
+                      .out_objects = &resource)
+                : pid_rc;
+            if (R_SUCCEEDED(probe.root1))
+                serviceClose(&resource);
+            Service applet = {};
+            probe.root2 = R_SUCCEEDED(pid_rc)
+                ? serviceDispatchIn(&adraw, 2, pid,
+                      .in_send_pid = true,
+                      .out_num_objects = 1,
+                      .out_objects = &applet)
+                : pid_rc;
+            if (R_SUCCEEDED(probe.root2))
+                serviceClose(&applet);
+            serviceClose(&adraw);
+        }
+        reply.result = 0;
+        reply.setData(probe);
+        break;
+    }
+    case HenHomebrewCommand_SendNotification: {
+        HenNotification notification = {};
+        if (request.data_size < sizeof(notification)) {
+            break;
+        }
+        if (!settings_.notifications()) {
+            reply.result = MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+            break;
+        }
+        std::memcpy(&notification, request.data, sizeof(notification));
+        reply.result = notifications_.send(sm_proxy_, notification);
+        break;
+    }
     case HenHomebrewCommand_OpenPlugin: {
         HenPluginName name;
         if (request.data_size < sizeof(name)) {
@@ -470,6 +530,10 @@ Result HenServer::adoptFilesystemRoot(Handle copied_root) {
         return MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
     }
     fs_root_ = copied_root;
+    // HEN owns the settings file. A missing file is created with defaults;
+    // a read or write failure keeps the compiled defaults and does not stop
+    // startup.
+    settings_.load(fs_root_);
     return 0;
 }
 
@@ -479,6 +543,17 @@ Result HenServer::adoptServiceManager(Handle copied_session) {
     }
     sm_session_ = copied_session;
     sm_proxy_.setMaster(sm_session_);
+    // Launch toast: post a native overlay notification as soon as HEN owns
+    // the FS SM session. The operation is a fixed system message; a failed
+    // send must not stop HEN startup.
+    if (fs_root_ != INVALID_HANDLE && settings_.notifications()) {
+        HenNotification welcome = {};
+        welcome.operation = HenNotificationOperation_PlayTimeNotice;
+        welcome.body_size = sizeof(u32);
+        const u32 minutes = 1;
+        std::memcpy(welcome.body, &minutes, sizeof(minutes));
+        notifications_.send(sm_proxy_, welcome);
+    }
     return 0;
 }
 
@@ -527,10 +602,27 @@ Result HenServer::openPlugin(const HenPluginName& name, Handle* out_session) {
         Service control = {};
         serviceCreate(&control, plugins_[index].control_session);
         control.own_handle = false;
-        const Result rc = serviceDispatch(&control, HEN_PLUGIN_CONTROL_CREATE_SESSION,
-            .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
-            .out_handles = out_session,
-        );
+        Result rc;
+        const Handle scoped = game_.borrowFilesystemProcess();
+        if (!std::strcmp(name.name, "ouncethemer-color")) {
+            u64 program = 0;
+            if (scoped == INVALID_HANDLE ||
+                R_FAILED(svcGetInfo(&program, InfoType_ProgramId, scoped, 0)) ||
+                program != 0x0400000000000000ull) {
+                return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+            }
+            rc = serviceDispatch(&control, HEN_PLUGIN_CONTROL_CREATE_SESSION,
+                .in_num_handles = 1,
+                .in_handles = {scoped},
+                .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
+                .out_handles = out_session,
+            );
+        } else {
+            rc = serviceDispatch(&control, HEN_PLUGIN_CONTROL_CREATE_SESSION,
+                .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
+                .out_handles = out_session,
+            );
+        }
         // The plugin closed its control session, so it no longer serves.
         if (rc == KERNELRESULT(ConnectionClosed)) {
             removePlugin(index);

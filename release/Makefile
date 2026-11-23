@@ -4,6 +4,8 @@
 #   bootstrap.bin, hbmenu.nro, ro/main, hen/main,
 #   game/main                    nx-hbloader
 #   programs/ounceshell.nro      OunceShell, the VitaShell port
+#   programs/hen-settings.nro    kaiHEN's settings screen
+#   programs/system-dumper.nro   read-only raw BIS dumper
 #   licenses/                    the licenses of everything above
 #
 # The Dockerfile runs this with RELEASE=1 and sets the sources and commits:
@@ -16,6 +18,8 @@ DEPS := build/release
 HBLOADER := $(DEPS)/nx-hbloader
 HBMENU := $(DEPS)/nx-hbmenu
 OUNCESHELL := $(DEPS)/ounceshell
+SETTINGS := $(CURDIR)/programs/hen-settings
+DUMPER := $(CURDIR)/programs/system-dumper
 STAGE := $(DEPS)/zip
 LICENSES := $(STAGE)/licenses
 # devkitPro's Switch portlibs that hbmenu and OunceShell link, that
@@ -45,6 +49,8 @@ define copy_licenses
 	cp $(HBMENU)/LICENSE.md $(LICENSES)/nx-hbmenu-ISC.md
 	cp $(HBMENU)/switch2/third_party/nanosvg/README.md $(LICENSES)/nanosvg-zlib.md
 	cp $(OUNCESHELL)/LICENSE $(LICENSES)/ounceshell-GPL-3.0.txt
+	cp $(SETTINGS)/LICENSE $(LICENSES)/hen-settings-MIT.txt
+	cp $(DUMPER)/LICENSE $(LICENSES)/system-dumper-MIT.txt
 	cp $(OUNCESHELL)/switch2/third_party/ftpd/LICENSE $(LICENSES)/ftpd-Unlicense.txt
 	cp $(OUNCESHELL)/switch2/resources/NotoSans-OFL.txt $(LICENSES)/notosans-OFL.txt
 	cp $(DEVKITPRO)/libounce/licenses/* $(LICENSES)/
@@ -73,8 +79,15 @@ $(OUNCESHELL)/build/switch2/ounceshell.nro:
 	$(call checkout,$(OUNCESHELL),$(OUNCESHELL_URL),$(OUNCESHELL_COMMIT))
 	$(MAKE) -C $(OUNCESHELL) -f switch2/Makefile
 
+$(SETTINGS)/hen-settings.nro:
+	$(MAKE) -C $(SETTINGS)
+
+$(DUMPER)/system-dumper.nro:
+	$(MAKE) -C $(DUMPER)
+
 $(RELEASE_ZIP): kaihen $(HBLOADER)/build/clean/main \
-        $(HBMENU)/build/nro/nro/hbmenu.nro $(OUNCESHELL)/build/switch2/ounceshell.nro
+        $(HBMENU)/build/nro/nro/hbmenu.nro $(OUNCESHELL)/build/switch2/ounceshell.nro \
+        $(SETTINGS)/hen-settings.nro $(DUMPER)/system-dumper.nro
 	rm -rf $(STAGE)
 	mkdir -p $(STAGE)/ro $(STAGE)/hen $(STAGE)/game $(STAGE)/programs
 	cp bootstrap/build/bootstrap.bin $(STAGE)/bootstrap.bin
@@ -83,6 +96,8 @@ $(RELEASE_ZIP): kaihen $(HBLOADER)/build/clean/main \
 	cp hen/build/main $(STAGE)/hen/main
 	cp $(HBLOADER)/build/clean/main $(STAGE)/game/main
 	cp $(OUNCESHELL)/build/switch2/ounceshell.nro $(STAGE)/programs/
+	cp $(SETTINGS)/hen-settings.nro $(STAGE)/programs/
+	cp $(DUMPER)/system-dumper.nro $(STAGE)/programs/
 	$(copy_licenses)
 	mkdir -p $(dir $(abspath $@))
 	rm -f $@
