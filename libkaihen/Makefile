@@ -40,7 +40,10 @@ $(OUT)/libkaihen.a: | $(OUT)
 $(OUT)/plugin_%.o: source/plugin_%.cpp | $(OUT)
 	$(TOOLS)g++ $(CXXFLAGS) -c $< -o $@
 
-$(OUT)/libkaihen_plugin.a: $(OUT)/plugin_runtime.o $(OUT)/plugin_server.o
+$(OUT)/plugin_settings.o: source/plugin_settings.c | $(OUT)
+	$(TOOLS)gcc $(CFLAGS) -c $< -o $@
+
+$(OUT)/libkaihen_plugin.a: $(OUT)/plugin_runtime.o $(OUT)/plugin_server.o $(OUT)/plugin_settings.o
 	rm -f $@
 	$(TOOLS)ar rcs $@ $^
 

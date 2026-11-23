@@ -74,3 +74,49 @@ its control-session copy at exit; the plugin owns its server end until
 
 Plugins link `-lounce_core`, libounce without mimalloc, and keep newlib's
 malloc.
+
+## Settings exposed to hbmenu
+
+`include/kaihen/plugin_settings.h` adds a small, optional settings table to a
+plugin service. hbmenu lists it under **Settings → Plugins**, one page per
+plugin. The plugin owns the values, applies changes immediately, and saves
+them however it wants.
+
+The commands are reserved (`0x4B530001`–`0x4B530003`) and all payloads fit the
+64-byte `PluginService` message. The client helpers are inline;
+`kaihenPluginSettingsHandle` is in `libkaihen_plugin.a`.
+
+```c
+static KaihenPluginSetting g_settings[] = {
+    {
+        .key = "enabled", .label = "Enable overlay",
+        .type = KaihenPluginSetting_Bool, .value = 1,
+        .min = 0, .max = 1, .step = 1,
+    },
+    {
+        .key = "scale", .label = "Scale",
+        .type = KaihenPluginSetting_Int, .value = 100,
+        .min = 50, .max = 200, .step = 10,
+    },
+};
+
+static KaihenPluginSettingsTable g_table = {
+    .name = "My Plugin",
+    .settings = g_settings,
+    .count = sizeof(g_settings) / sizeof(g_settings[0]),
+    .apply = NULL, /* or a callback that applies and saves the value */
+};
+
+static Result handler(u32 command_id, const void* input, size_t input_size,
+                      void* output, size_t* output_size, void* context) {
+    if (command_id >= KaihenPluginSettingsCommand_GetInfo &&
+        command_id <= KaihenPluginSettingsCommand_SetSetting)
+        return kaihenPluginSettingsHandle(&g_table, command_id, input,
+                                          input_size, output, output_size);
+    return MAKERESULT(Module_Libnx, LibnxError_BadInput); /* plugin's own commands */
+}
+```
+
+The UI displays `Bool` as On/Off and `Int` as a number between `min` and
+`max`. Use `step = 1` for a plain integer. A plugin without this table simply
+does not appear in the Plugins page; its own service commands are unchanged.
