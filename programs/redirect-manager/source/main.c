@@ -30,20 +30,30 @@
 #define LAST_ARMED_PATH "/kaihen/redirect-last.txt"
 #define MAX_ENTRIES 32
 #define MAX_UPDATES 64
+#define MAX_EXEFS_FILES 24
+#define MAX_EXEFS_NAME 64
 #define TITLE_LEN 16
 #define PACK_CHUNK 0x40000
 #define ALIGN 0x20
 #define CFG_MAX 0x20000
 
 typedef struct {
-    char name[0x40];    // /backups/<name>; empty for a pre-packed image
+    char name[MAX_EXEFS_NAME + 1];
+    u64 size;
+    u64 offset; // absolute byte offset inside a .nup archive (0 for dir files)
+    char path[0x400]; // full path for directory files (empty for .nup files)
+} PackFile;
+
+typedef struct {
+    char name[0x40];    // /backups/<name> or .nup filename; empty for pre-packed
     char title[TITLE_LEN + 1];
     // The ids this entry is enabled for: ids[0] is the NPDM application id,
     // the rest are native program ids bound with the Y action.
     char ids[4][TITLE_LEN + 1];
     int id_count;
-    char exefs[0x400];  // source ExeFS dir; empty for a pre-packed image
+    char exefs[0x400];  // source ExeFS dir, or SD path to .nup when is_nup
     char package[0x400];
+    bool is_nup;
     bool packed;
     bool can_pack;
     bool enabled;
@@ -189,8 +199,22 @@ static bool read_npdm_title(const char* exefs_dir, char* title_out) {
     return false;
 }
 
-/// Newest updates/<id>/program/0/exefs with a main, else base. Mirrors
-/// kaihen's pack_redirect.py: an installed title launches its update code.
+static bool has_exefs_main(const char* dir) {
+    char main_path[0x500];
+    const int written = snprintf(main_path, sizeof(main_path), "%s/main", dir);
+    return written > 0 && (size_t)written < sizeof(main_path) && file_exists(main_path);
+}
+
+static bool try_exefs_candidate(const char* candidate, char* out, size_t capacity) {
+    const size_t len = strlen(candidate);
+    if (len == 0 || len + 1 > capacity || !has_exefs_main(candidate))
+        return false;
+    memcpy(out, candidate, len + 1);
+    return true;
+}
+
+/// Newest updates/<id>/(program/0/)exefs with a main, else base/(program/0/)exefs,
+/// else direct exefs. Mirrors kaihen's pack_redirect.py.
 static bool find_exefs(const char* backup, char* out, size_t capacity) {
     char names[MAX_UPDATES][0x20];
     uint64_t ids[MAX_UPDATES] = {};
@@ -241,27 +265,23 @@ static bool find_exefs(const char* backup, char* out, size_t capacity) {
     }
     char candidate[0x500];
     for (int index = 0; index < count; index++) {
-        const int written = snprintf(candidate, sizeof(candidate),
-                                      "%s/updates/%s/program/0/exefs", backup,
-                                      names[index]);
-        if (written < 0 || (size_t)written >= sizeof(candidate) ||
-            (size_t)written >= capacity)
-            continue;
-        memcpy(out, candidate, (size_t)written + 1);
-        char main_path[0x500];
-        snprintf(main_path, sizeof(main_path), "%s/main", out);
-        if (file_exists(main_path))
+        snprintf(candidate, sizeof(candidate), "%s/updates/%s/program/0/exefs", backup, names[index]);
+        if (try_exefs_candidate(candidate, out, capacity))
+            return true;
+        snprintf(candidate, sizeof(candidate), "%s/updates/%s/exefs", backup, names[index]);
+        if (try_exefs_candidate(candidate, out, capacity))
             return true;
     }
-    const int written = snprintf(candidate, sizeof(candidate), "%s/base/program/0/exefs",
-                                 backup);
-    if (written < 0 || (size_t)written >= sizeof(candidate) ||
-        (size_t)written >= capacity)
-        return false;
-    memcpy(out, candidate, (size_t)written + 1);
-    char main_path[0x500];
-    snprintf(main_path, sizeof(main_path), "%s/main", out);
-    return file_exists(main_path);
+    snprintf(candidate, sizeof(candidate), "%s/base/program/0/exefs", backup);
+    if (try_exefs_candidate(candidate, out, capacity))
+        return true;
+    snprintf(candidate, sizeof(candidate), "%s/base/exefs", backup);
+    if (try_exefs_candidate(candidate, out, capacity))
+        return true;
+    snprintf(candidate, sizeof(candidate), "%s/exefs", backup);
+    if (try_exefs_candidate(candidate, out, capacity))
+        return true;
+    return try_exefs_candidate(backup, out, capacity);
 }
 
 // ----------------------------------------------------------------- the cfg
@@ -378,7 +398,7 @@ static int find_entry(const char* title) {
     return -1;
 }
 
-static void add_or_update(const char* title, const char* name, const char* exefs) {
+static void add_or_update(const char* title, const char* name, const char* exefs, bool is_nup) {
     int index = find_entry(title);
     Entry* entry;
     if (index < 0) {
@@ -405,8 +425,200 @@ static void add_or_update(const char* title, const char* name, const char* exefs
         snprintf(entry->name, sizeof(entry->name), "%s", name);
     if (exefs) {
         snprintf(entry->exefs, sizeof(entry->exefs), "%s", exefs);
+        entry->is_nup = is_nup;
         entry->can_pack = true;
     }
+}
+
+static bool has_nup_extension(const char* name) {
+    const size_t len = strlen(name);
+    if (len < 5)
+        return false;
+    const char* ext = name + len - 4;
+    return ext[0] == '.' &&
+           (ext[1] == 'n' || ext[1] == 'N') &&
+           (ext[2] == 'u' || ext[2] == 'U') &&
+           (ext[3] == 'p' || ext[3] == 'P');
+}
+
+static bool read_u32_le(const unsigned char* buf, size_t off, u32* out) {
+    memcpy(out, buf + off, sizeof(*out));
+    return true;
+}
+
+static bool read_u64_le(const unsigned char* buf, size_t off, u64* out) {
+    memcpy(out, buf + off, sizeof(*out));
+    return true;
+}
+
+static bool fs_read_exact(FsFile* file, u64 offset, void* out, u64 size) {
+    u64 got = 0;
+    const Result rc = fsFileRead(file, (s64)offset, out, size, FsReadOption_None, &got);
+    return R_SUCCEEDED(rc) && got == size;
+}
+
+static bool parse_npdm_buffer_title(const unsigned char* buffer, size_t length, char* title_out) {
+    for (size_t index = 0; index + 0x18 <= length; index++) {
+        if (memcmp(buffer + index, "ACI0", 4) != 0)
+            continue;
+        uint64_t id = 0;
+        memcpy(&id, buffer + index + 0x10, sizeof(id));
+        if (id) {
+            snprintf(title_out, TITLE_LEN + 1, "%016llx", (unsigned long long)id);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Parses a NUP\x01 archive's TOC\x01 via raw FsFile (native 64-bit offsets,
+/// safe for >4 GiB archives) and extracts its exefs/ file entries and title id.
+static bool nup_read_exefs(FsFileSystem* fs, const char* nup_path, char* title_out,
+                           PackFile* files_out, unsigned* count_out) {
+    if (count_out)
+        *count_out = 0;
+    FsFile file = {};
+    if (R_FAILED(fsFsOpenFile(fs, nup_path, FsOpenMode_Read, &file)))
+        return false;
+
+    bool ok = false;
+    unsigned char hdr[0x80];
+    unsigned char toc_hdr[0x68];
+    if (!fs_read_exact(&file, 0, hdr, sizeof(hdr)) || memcmp(hdr, "NUP\x01", 4) != 0)
+        goto done;
+
+    u64 toc_off = 0, toc_size = 0;
+    read_u64_le(hdr, 0x08, &toc_off);
+    read_u64_le(hdr, 0x10, &toc_size);
+    if (toc_size < sizeof(toc_hdr) + 24)
+        goto done;
+
+    if (!fs_read_exact(&file, toc_off, toc_hdr, sizeof(toc_hdr)) ||
+        memcmp(toc_hdr, "TOC\x01", 4) != 0)
+        goto done;
+
+    u64 dir_count = 0, file_count = 0, str_off = 0, str_size = 0, toc_title_id = 0;
+    read_u64_le(toc_hdr, 0x08, &dir_count);
+    read_u64_le(toc_hdr, 0x10, &file_count);
+    read_u64_le(toc_hdr, 0x18, &str_off);
+    read_u64_le(toc_hdr, 0x20, &str_size);
+    read_u64_le(toc_hdr, 0x30, &toc_title_id);
+    if (dir_count < 2 || file_count < 2 || str_off > toc_size || str_size > toc_size - str_off)
+        goto done;
+
+    const u64 dir_base = toc_off + 0x68;
+    const u64 file_base = dir_base + dir_count * 24;
+    const u64 total_children = dir_count + file_count - 1;
+    if (total_children * 4 > str_off)
+        goto done;
+    const u64 child_base = toc_off + str_off - total_children * 4;
+    const u64 str_base = toc_off + str_off;
+    if (child_base < file_base + file_count * 80)
+        goto done;
+
+    unsigned char root_dir[24];
+    if (!fs_read_exact(&file, dir_base, root_dir, sizeof(root_dir)))
+        goto done;
+    u32 root_first = 0, root_count = 0;
+    read_u32_le(root_dir, 16, &root_first);
+    read_u32_le(root_dir, 20, &root_count);
+
+    bool found_exefs = false;
+    u32 exefs_first = 0, exefs_count = 0;
+    const u32 max_root_scan = root_count < 64 ? root_count : 64;
+    for (u32 i = 0; i < max_root_scan; i++) {
+        u32 node_idx = 0;
+        if (!fs_read_exact(&file, child_base + (u64)(root_first + i) * 4, &node_idx, 4))
+            break;
+        if (node_idx >= dir_count)
+            continue;
+        unsigned char d[24];
+        if (!fs_read_exact(&file, dir_base + (u64)node_idx * 24, d, sizeof(d)))
+            continue;
+        u32 name_off = 0, name_len = 0;
+        read_u32_le(d, 8, &name_off);
+        read_u32_le(d, 12, &name_len);
+        if (name_len != 5 || (u64)name_off + 5 > str_size)
+            continue;
+        char dname[6] = {};
+        if (!fs_read_exact(&file, str_base + name_off, dname, 5))
+            continue;
+        if (memcmp(dname, "exefs", 5) == 0) {
+            read_u32_le(d, 16, &exefs_first);
+            read_u32_le(d, 20, &exefs_count);
+            found_exefs = true;
+            break;
+        }
+    }
+    if (!found_exefs || exefs_count < 2)
+        goto done;
+
+    unsigned count = 0;
+    bool has_main = false, has_npdm = false;
+    u64 npdm_off = 0, npdm_size = 0;
+    for (u32 i = 0; i < exefs_count && count < MAX_EXEFS_FILES; i++) {
+        u32 node_idx = 0;
+        if (!fs_read_exact(&file, child_base + (u64)(exefs_first + i) * 4, &node_idx, 4))
+            break;
+        if (node_idx < dir_count || node_idx >= dir_count + file_count)
+            continue;
+        const u64 fidx = node_idx - dir_count;
+        unsigned char fentry[32];
+        if (!fs_read_exact(&file, file_base + fidx * 80, fentry, sizeof(fentry)))
+            continue;
+        u32 name_off = 0, name_len = 0;
+        u64 fsize = 0, foff = 0;
+        read_u32_le(fentry, 8, &name_off);
+        read_u32_le(fentry, 12, &name_len);
+        read_u64_le(fentry, 16, &fsize);
+        read_u64_le(fentry, 24, &foff);
+        if (name_len == 0 || name_len > MAX_EXEFS_NAME || (u64)name_off + name_len > str_size)
+            continue;
+        char fname[MAX_EXEFS_NAME + 1] = {};
+        if (!fs_read_exact(&file, str_base + name_off, fname, name_len))
+            continue;
+        fname[name_len] = '\0';
+        if (strcmp(fname, "main") == 0)
+            has_main = true;
+        if (strcmp(fname, "main.npdm") == 0) {
+            has_npdm = true;
+            npdm_off = foff;
+            npdm_size = fsize;
+        }
+        if (files_out) {
+            memset(&files_out[count], 0, sizeof(files_out[count]));
+            memcpy(files_out[count].name, fname, name_len + 1);
+            files_out[count].size = fsize;
+            files_out[count].offset = foff;
+        }
+        count++;
+    }
+    if (!has_main || !has_npdm)
+        goto done;
+
+    if (title_out) {
+        bool got_title = false;
+        if (npdm_size > 0) {
+            unsigned char npdm_buf[0x1000];
+            const u64 to_read = npdm_size < sizeof(npdm_buf) ? npdm_size : sizeof(npdm_buf);
+            if (fs_read_exact(&file, npdm_off, npdm_buf, to_read))
+                got_title = parse_npdm_buffer_title(npdm_buf, (size_t)to_read, title_out);
+        }
+        if (!got_title && toc_title_id != 0) {
+            snprintf(title_out, TITLE_LEN + 1, "%016llx", (unsigned long long)toc_title_id);
+            got_title = true;
+        }
+        if (!got_title)
+            goto done;
+        to_lowercase(title_out);
+    }
+    if (count_out)
+        *count_out = count;
+    ok = true;
+
+done:
+    fsFileClose(&file);
+    return ok;
 }
 
 static void scan_prepacked(void) {
@@ -424,7 +636,7 @@ static void scan_prepacked(void) {
         snprintf(package, sizeof(package), "%s/%s/" PACKAGE_NAME, REDIRECTS_DIR,
                   item->d_name);
         if (file_exists(package))
-            add_or_update(title, nullptr, nullptr);
+            add_or_update(title, nullptr, nullptr, false);
     }
     closedir(directory);
 }
@@ -449,15 +661,47 @@ static void scan_backups(void) {
         if (!read_npdm_title(exefs, title))
             continue;
         to_lowercase(title);
-        add_or_update(title, item->d_name, exefs);
+        add_or_update(title, item->d_name, exefs, false);
     }
     closedir(directory);
+}
+
+static void scan_nup_dir(const char* dir_path) {
+    if (!sd_begin())
+        return;
+    DIR* directory = opendir(dir_path);
+    if (!directory)
+        return;
+    struct dirent* item;
+    while ((item = readdir(directory))) {
+        if (!has_nup_extension(item->d_name))
+            continue;
+        char full[0x400];
+        if (strcmp(dir_path, "/") == 0)
+            snprintf(full, sizeof(full), "/%s", item->d_name);
+        else
+            snprintf(full, sizeof(full), "%s/%s", dir_path, item->d_name);
+        char title[TITLE_LEN + 1];
+        if (!nup_read_exefs(&g_sd_fs, full, title, nullptr, nullptr))
+            continue;
+        char label[0x40];
+        snprintf(label, sizeof(label), "%.38s", item->d_name);
+        add_or_update(title, label, full, true);
+    }
+    closedir(directory);
+}
+
+static void scan_nups(void) {
+    static const char* const dirs[] = {"/nup", "/NUX", "/backups", "/backups/nup", "/backups/NUX", "/"};
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+        scan_nup_dir(dirs[i]);
 }
 
 static void scan_all(void) {
     g_entry_count = 0;
     scan_prepacked();
     scan_backups();
+    scan_nups();
     load_config();
     if (g_cursor >= g_entry_count)
         g_cursor = 0;
@@ -465,68 +709,151 @@ static void scan_all(void) {
 
 // --------------------------------------------------------------------- pack
 
-/// Packs the ExeFS as a PFS0 image, aligned to 0x20 like HEN's own package
-/// writer, written through the raw fs layer with a commit at the end.
-static Result pack_entry(Entry* entry) {
-    static const char* const names[] = {"main", "main.npdm", "rtld", "sdk"};
-    const unsigned file_count_max = 4;
-    char paths[file_count_max][0x400];
-    u64 sizes[file_count_max] = {};
-    unsigned count = 0;
-    for (unsigned index = 0; index < file_count_max; index++) {
-        snprintf(paths[count], sizeof(paths[count]), "%s/%s", entry->exefs, names[index]);
-        struct stat info = {};
-        if (stat(paths[count], &info) != 0 || !S_ISREG(info.st_mode))
-            continue;
-        sizes[count] = (u64)info.st_size;
-        count++;
+static unsigned exefs_rank(const char* name) {
+    if (strcmp(name, "rtld") == 0)
+        return 0;
+    if (strcmp(name, "main") == 0)
+        return 1;
+    if (strncmp(name, "subsdk", 6) == 0 && name[6] != '\0') {
+        bool digits = true;
+        for (const char* p = name + 6; *p; p++)
+            if (*p < '0' || *p > '9')
+                digits = false;
+        if (digits)
+            return 2;
     }
+    if (strcmp(name, "sdk") == 0)
+        return 3;
+    if (strcmp(name, "main.npdm") == 0)
+        return 5;
+    return 4;
+}
+
+static bool exefs_before(const char* a, const char* b) {
+    const unsigned ra = exefs_rank(a);
+    const unsigned rb = exefs_rank(b);
+    if (ra != rb)
+        return ra < rb;
+    if (ra == 2) {
+        unsigned long na = 0, nb = 0;
+        for (const char* p = a + 6; *p; p++)
+            na = na * 10 + (unsigned long)(*p - '0');
+        for (const char* p = b + 6; *p; p++)
+            nb = nb * 10 + (unsigned long)(*p - '0');
+        if (na != nb)
+            return na < nb;
+    }
+    return strcmp(a, b) < 0;
+}
+
+/// Packs all ExeFS files (from a dump dir or directly from a .nup archive) as
+/// a PFS0 image aligned to 0x20, written through raw fsFs with a commit.
+static Result pack_entry(Entry* entry) {
+    if (!sd_begin())
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+
+    static PackFile files[MAX_EXEFS_FILES];
+    unsigned count = 0;
+
+    if (entry->is_nup) {
+        if (!nup_read_exefs(&g_sd_fs, entry->exefs, nullptr, files, &count))
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    } else {
+        DIR* dir = opendir(entry->exefs);
+        if (!dir)
+            return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+        struct dirent* item;
+        while ((item = readdir(dir)) && count < MAX_EXEFS_FILES) {
+            if (item->d_name[0] == '.')
+                continue;
+            const size_t nlen = strlen(item->d_name);
+            if (nlen == 0 || nlen > MAX_EXEFS_NAME)
+                continue;
+            char full[0x400];
+            snprintf(full, sizeof(full), "%s/%s", entry->exefs, item->d_name);
+            struct stat info = {};
+            if (stat(full, &info) != 0 || !S_ISREG(info.st_mode))
+                continue;
+            memset(&files[count], 0, sizeof(files[count]));
+            memcpy(files[count].name, item->d_name, nlen + 1);
+            files[count].size = (u64)info.st_size;
+            snprintf(files[count].path, sizeof(files[count].path), "%s", full);
+            count++;
+        }
+        closedir(dir);
+    }
+
     if (count < 2)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
 
-    if (!sd_begin())
-        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    // Insertion sort into Loader's canonical order: rtld, main, subsdk*, sdk, ..., main.npdm.
+    for (unsigned i = 1; i < count; i++) {
+        PackFile key = files[i];
+        unsigned j = i;
+        while (j > 0 && exefs_before(key.name, files[j - 1].name)) {
+            files[j] = files[j - 1];
+            j--;
+        }
+        files[j] = key;
+    }
+
     sd_make_parents(&g_sd_fs, entry->package);
 
-    unsigned char name_table[0x40];
-    unsigned name_size = 0;
+    static unsigned char name_table[MAX_EXEFS_FILES * (MAX_EXEFS_NAME + 1)];
+    u32 name_size = 0;
     for (unsigned index = 0; index < count; index++) {
-        const size_t length = strlen(names[index]) + 1;
-        memcpy(name_table + name_size, names[index], length);
-        name_size += (unsigned)length;
+        const size_t length = strlen(files[index].name) + 1;
+        memcpy(name_table + name_size, files[index].name, length);
+        name_size += (u32)length;
     }
-    const unsigned header_size = 16 + 24 * count;
+    const u32 header_size = 16 + 24 * count;
     const u64 data_base = header_size + name_size;
     const u64 first_offset = ((data_base + ALIGN - 1) & ~(u64)(ALIGN - 1)) - data_base;
 
-    unsigned char header[16 + 24 * file_count_max];
-    memset(header, 0, sizeof(header));
+    static unsigned char header[16 + 24 * MAX_EXEFS_FILES];
+    memset(header, 0, header_size);
     memcpy(header, "PFS0", 4);
-    header[4] = (unsigned char)count;
-    header[8] = (unsigned char)name_size;
+    const u32 count_u32 = count;
+    memcpy(header + 4, &count_u32, sizeof(count_u32));
+    memcpy(header + 8, &name_size, sizeof(name_size));
+
     u64 offset = first_offset;
-    unsigned name_offset = 0;
+    u32 name_offset = 0;
     for (unsigned index = 0; index < count; index++) {
         unsigned char* slot = header + 16 + 24 * index;
         memcpy(slot + 0, &offset, sizeof(offset));
-        memcpy(slot + 8, &sizes[index], sizeof(sizes[index]));
+        memcpy(slot + 8, &files[index].size, sizeof(files[index].size));
         memcpy(slot + 16, &name_offset, sizeof(name_offset));
-        const unsigned length = (unsigned)strlen(names[index]) + 1;
-        name_offset += length;
-        offset += (sizes[index] + ALIGN - 1) & ~(u64)(ALIGN - 1);
+        name_offset += (u32)strlen(files[index].name) + 1;
+        offset += (files[index].size + ALIGN - 1) & ~(u64)(ALIGN - 1);
     }
-    u64 total = ((data_base + ALIGN - 1) & ~(u64)(ALIGN - 1)) - data_base;
+    u64 total = data_base + first_offset;
     for (unsigned index = 0; index < count; index++)
-        total += (sizes[index] + ALIGN - 1) & ~(u64)(ALIGN - 1);
+        total += (files[index].size + ALIGN - 1) & ~(u64)(ALIGN - 1);
+
+    FsFile nup_src = {};
+    bool nup_open = false;
+    if (entry->is_nup) {
+        const Result open_rc = fsFsOpenFile(&g_sd_fs, entry->exefs, FsOpenMode_Read, &nup_src);
+        if (R_FAILED(open_rc))
+            return open_rc;
+        nup_open = true;
+    }
 
     FsFile file = {};
     fsFsDeleteFile(&g_sd_fs, entry->package);
     Result rc = fsFsCreateFile(&g_sd_fs, entry->package, (s64)total, 0);
-    if (R_FAILED(rc))
+    if (R_FAILED(rc)) {
+        if (nup_open)
+            fsFileClose(&nup_src);
         return rc;
+    }
     rc = fsFsOpenFile(&g_sd_fs, entry->package, FsOpenMode_Write, &file);
-    if (R_FAILED(rc))
+    if (R_FAILED(rc)) {
+        if (nup_open)
+            fsFileClose(&nup_src);
         return rc;
+    }
 
     u64 done = 0;
     static const unsigned char padding[ALIGN] = {};
@@ -545,35 +872,48 @@ static Result pack_entry(Entry* entry) {
 
     static unsigned char buffer[PACK_CHUNK];
     for (unsigned index = 0; R_SUCCEEDED(rc) && index < count; index++) {
-        FILE* source = fopen(paths[index], "rb");
-        if (!source) {
-            rc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
-            break;
-        }
-        u64 copied = 0;
-        while (R_SUCCEEDED(rc) && copied < sizes[index]) {
-            const u64 wanted = sizes[index] - copied < sizeof(buffer)
-                                   ? sizes[index] - copied
-                                   : sizeof(buffer);
-            const size_t got = fread(buffer, 1, wanted, source);
-            if (got != wanted) {
+        FILE* source = nullptr;
+        if (!entry->is_nup) {
+            source = fopen(files[index].path, "rb");
+            if (!source) {
                 rc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
                 break;
             }
-            rc = fsFileWrite(&file, (s64)(done + copied), buffer, wanted,
-                             FsWriteOption_None);
+        }
+        u64 copied = 0;
+        while (R_SUCCEEDED(rc) && copied < files[index].size) {
+            const u64 wanted = files[index].size - copied < sizeof(buffer)
+                                   ? files[index].size - copied
+                                   : sizeof(buffer);
+            if (entry->is_nup) {
+                u64 got = 0;
+                rc = fsFileRead(&nup_src, (s64)(files[index].offset + copied), buffer, wanted,
+                                FsReadOption_None, &got);
+                if (R_SUCCEEDED(rc) && got != wanted)
+                    rc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+            } else {
+                const size_t got = fread(buffer, 1, wanted, source);
+                if (got != wanted)
+                    rc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+            }
+            if (R_SUCCEEDED(rc))
+                rc = fsFileWrite(&file, (s64)(done + copied), buffer, wanted,
+                                 FsWriteOption_None);
             if (R_SUCCEEDED(rc))
                 copied += wanted;
         }
-        fclose(source);
-        if (R_SUCCEEDED(rc) && copied == sizes[index]) {
-            const u64 pad = ((sizes[index] + ALIGN - 1) & ~(u64)(ALIGN - 1)) - sizes[index];
+        if (source)
+            fclose(source);
+        if (R_SUCCEEDED(rc) && copied == files[index].size) {
+            const u64 pad = ((files[index].size + ALIGN - 1) & ~(u64)(ALIGN - 1)) - files[index].size;
             if (pad)
-                rc = fsFileWrite(&file, (s64)(done + sizes[index]), padding, pad,
+                rc = fsFileWrite(&file, (s64)(done + files[index].size), padding, pad,
                                  FsWriteOption_None);
-            done += (sizes[index] + ALIGN - 1) & ~(u64)(ALIGN - 1);
+            done += (files[index].size + ALIGN - 1) & ~(u64)(ALIGN - 1);
         }
     }
+    if (nup_open)
+        fsFileClose(&nup_src);
     if (R_SUCCEEDED(rc))
         rc = fsFileFlush(&file);
     fsFileClose(&file);
@@ -589,15 +929,16 @@ static void draw(const char* status) {
     printf("  kaiHEN Redirect Manager\n");
     printf("  =======================\n\n");
     if (g_entry_count == 0) {
-        printf("  No images or backups found.\n\n");
-        printf("  Put a game dump in " BACKUPS_DIR "/<name> (with\n");
-        printf("  base/program/0/exefs or updates/<id>/program/0/exefs),\n");
+        printf("  No images, .nup files, or backups found.\n\n");
+        printf("  Put a .nup file in /nup, /NUX, /backups, or /,\n");
+        printf("  a dump in " BACKUPS_DIR "/<name> (base/program/0/exefs),\n");
         printf("  or a packed image in " REDIRECTS_DIR "/<title id>/.\n\n");
     } else {
         for (int index = 0; index < g_entry_count; index++) {
             const Entry* entry = &g_entries[index];
-            printf("  %s %s %-10s %s", index == g_cursor ? ">" : " ",
+            printf("  %s %s %s%-10s %s", index == g_cursor ? ">" : " ",
                    entry->enabled ? "[x]" : "[ ]",
+                   entry->is_nup ? "[NUP] " : "",
                    entry->name[0] ? entry->name : "image", entry->title);
             for (int id = 1; id < entry->id_count; id++)
                 printf(" +%s", entry->ids[id]);

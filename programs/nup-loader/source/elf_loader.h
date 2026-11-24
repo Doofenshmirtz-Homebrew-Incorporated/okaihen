@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <switch.h>
+
+#include "nup.h"
+
+#define MAX_LOADED_MODULES 6
+
+typedef struct {
+    char name[32];
+    u64 nro_base;
+    u64 nso_base;
+    void* src_buf;
+    void* bss_buf;
+    u64 data_mem_off;
+    u64 total_size;
+
+    const char* strtab;
+    u64 strsz;
+    const void* symtab;
+    u32 sym_count;
+    const void* rela;
+    u64 relasz;
+    const u64* relr;
+    u64 relrsz;
+    const void* jmprel;
+    u64 pltrelsz;
+    u64 init_fn;
+    const u64* init_array;
+    u64 init_arraysz;
+} LoadedModule;
+
+typedef struct {
+    LoadedModule mods[MAX_LOADED_MODULES];
+    u32 count;
+} ModuleSet;
+
+typedef u64 (*SymbolHookFn)(const char* name, u64 real_addr);
+
+Result elfLoadNupModules(ModuleSet* set, NupArchive* nup,
+                         const NupFileInfo* exefs, u32 exefs_count);
+Result elfRelocateAll(ModuleSet* set, SymbolHookFn hook_fn, u32* out_unresolved);
+u64 elfFindSymbol(const ModuleSet* set, const char* name);
+void elfRunInitArrays(const ModuleSet* set);

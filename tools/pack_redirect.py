@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Pack a dumped title's ExeFS as the PFS0 image HEN serves as CodeFS.
+"""Pack a dumped title's ExeFS (or .nup archive) as the PFS0 image HEN serves as CodeFS.
 
-Usage: pack_redirect.py DUMP_ROOT OUT.nsp [--update ID] [--base]
+Usage: pack_redirect.py DUMP_OR_NUP OUT.nsp [--update ID] [--base]
 
-DUMP_ROOT is a game dump with base/program/0/exefs and optionally
-updates/<id>/program/0/exefs. The newest update ExeFS is preferred when
-present, because an installed title launches its update code; --base or
---update ID picks explicitly. The image contains main, main.npdm, rtld and
-sdk from the chosen ExeFS: the NPDM is the title's own genuine signed
-policy, so the launched process keeps the installed title's entitlement.
+DUMP_OR_NUP is either:
+- a .nup archive (NUP\x01 / TOC\x01), from which all exefs/* files are packed, or
+- a game dump directory with base/program/0/exefs (and optionally
+  updates/<id>/program/0/exefs), or a direct ExeFS directory containing main
+  and main.npdm.
+
+All ExeFS files (rtld, main, subsdk*, sdk, main.npdm, etc.) are included in
+canonical Loader order. The NPDM is the title's own genuine signed policy, so
+the launched process keeps the installed title's entitlement.
 
 Copy OUT.nsp to the SD card as /kaihen/redirects/<title id>/exefs.nsp and
 enable the entry with the redirect-manager homebrew (or a line in
-/kaihen/redirects.cfg). The dump's RomFS is NOT served in this milestone:
+/kaihen/redirects.cfg). The dump's RomFS is NOT served by HEN's CodeFS swap:
 the game still reads RomFS from its installed content, so the dump should
 match the installed version.
 """
@@ -21,11 +24,26 @@ import os
 import struct
 import sys
 
-NAMES = ["main", "main.npdm", "rtld", "sdk"]
 ALIGN = 0x20
 
 
+def exefs_sort_key(name):
+    if name == "rtld":
+        return (0, 0, name)
+    if name == "main":
+        return (1, 0, name)
+    if name.startswith("subsdk") and name[6:].isdigit():
+        return (2, int(name[6:]), name)
+    if name == "sdk":
+        return (3, 0, name)
+    if name == "main.npdm":
+        return (5, 0, name)
+    return (4, 0, name)
+
+
 def pick_exefs(root, update_id, use_base):
+    if os.path.isfile(os.path.join(root, "main")) and os.path.isfile(os.path.join(root, "main.npdm")):
+        return root
     if not use_base:
         updates = os.path.join(root, "updates")
         ids = []
@@ -36,55 +54,143 @@ def pick_exefs(root, update_id, use_base):
         for _, name in sorted(ids, reverse=True):
             if update_id is not None and name != str(update_id):
                 continue
-            candidate = os.path.join(updates, name, "program", "0", "exefs")
-            if os.path.isfile(os.path.join(candidate, "main")):
-                return candidate
-    base = os.path.join(root, "base", "program", "0", "exefs")
-    if os.path.isfile(os.path.join(base, "main")):
-        return base
+            for rel in (("program", "0", "exefs"), ("exefs",)):
+                candidate = os.path.join(updates, name, *rel)
+                if os.path.isfile(os.path.join(candidate, "main")):
+                    return candidate
+    for rel in (("base", "program", "0", "exefs"), ("base", "exefs"), ("exefs",)):
+        candidate = os.path.join(root, *rel)
+        if os.path.isfile(os.path.join(candidate, "main")):
+            return candidate
     return None
 
 
-def pack(exefs, out):
-    files = []
-    for name in NAMES:
-        path = os.path.join(exefs, name)
-        if os.path.isfile(path):
-            files.append((name, path))
-    if "main" not in [name for name, _ in files] or \
-       "main.npdm" not in [name for name, _ in files]:
-        raise SystemExit(f"error: {exefs} has no main + main.npdm")
+def read_nup_exefs(nup_path):
+    """Return list of (name, size, data_offset) for all files in a NUP's exefs/."""
+    with open(nup_path, "rb") as f:
+        hdr = f.read(0x80)
+        if len(hdr) < 0x80 or hdr[:4] != b"NUP\x01":
+            raise SystemExit(f"error: {nup_path} is not a NUP\\x01 archive")
+        toc_off, toc_size = struct.unpack_from("<QQ", hdr, 0x08)
+        f.seek(toc_off)
+        toc_hdr = f.read(0x68)
+        if len(toc_hdr) < 0x68 or toc_hdr[:4] != b"TOC\x01":
+            raise SystemExit(f"error: {nup_path} has invalid TOC\\x01 header")
+        dir_count, file_count, str_off, str_size = struct.unpack_from("<QQQQ", toc_hdr, 0x08)
+        dir_base = toc_off + 0x68
+        file_base = dir_base + dir_count * 24
+        total_children = dir_count + file_count - 1
+        child_base = toc_off + str_off - total_children * 4
+        str_base = toc_off + str_off
 
-    names = b"".join(name.encode() + b"\0" for name, _ in files)
-    header_size = 16 + 24 * len(files)
+        f.seek(dir_base)
+        root = struct.unpack("<6I", f.read(24))
+        exefs_dir = None
+        for i in range(root[5]):
+            f.seek(child_base + (root[4] + i) * 4)
+            node_idx = struct.unpack("<I", f.read(4))[0]
+            if node_idx >= dir_count:
+                continue
+            f.seek(dir_base + node_idx * 24)
+            d = struct.unpack("<6I", f.read(24))
+            if d[3] == 5:
+                f.seek(str_base + d[2])
+                if f.read(5) == b"exefs":
+                    exefs_dir = d
+                    break
+        if exefs_dir is None:
+            raise SystemExit(f"error: {nup_path} has no exefs directory")
+
+        files = []
+        for i in range(exefs_dir[5]):
+            f.seek(child_base + (exefs_dir[4] + i) * 4)
+            node_idx = struct.unpack("<I", f.read(4))[0]
+            if node_idx < dir_count or node_idx >= dir_count + file_count:
+                continue
+            fidx = node_idx - dir_count
+            f.seek(file_base + fidx * 80)
+            _, _, name_off, name_len, size, data_off = struct.unpack_from("<IIIIQQ", f.read(32), 0)
+            f.seek(str_base + name_off)
+            name = f.read(name_len).decode("utf-8")
+            files.append((name, size, data_off))
+
+    files.sort(key=lambda item: exefs_sort_key(item[0]))
+    names = {n for n, _, _ in files}
+    if "main" not in names or "main.npdm" not in names:
+        raise SystemExit(f"error: {nup_path} exefs has no main + main.npdm")
+    return files
+
+
+def write_pfs0(entries, out, reader_fn):
+    """Write a PFS0 from entries=[(name, size, ctx), ...] using reader_fn(ctx, size, dst_file)."""
+    names = b"".join(name.encode() + b"\0" for name, _, _ in entries)
+    header_size = 16 + 24 * len(entries)
     data_base = header_size + len(names)
-    offset = ((data_base + ALIGN - 1) & ~(ALIGN - 1)) - data_base
+    first_pad = ((data_base + ALIGN - 1) & ~(ALIGN - 1)) - data_base
+    offset = first_pad
 
     header = bytearray(header_size)
     header[0:4] = b"PFS0"
-    struct.pack_into("<I", header, 4, len(files))
+    struct.pack_into("<I", header, 4, len(entries))
     struct.pack_into("<I", header, 8, len(names))
-    # reserved word at 12 stays zero
-    for index, (name, path) in enumerate(files):
+    name_offset = 0
+    for index, (name, size, _) in enumerate(entries):
         entry = 16 + 24 * index
-        size = os.path.getsize(path)
-        struct.pack_into("<QQII", header, entry, offset, size,
-                         sum(len(n) + 1 for n, _ in files[:index]), 0)
+        struct.pack_into("<QQII", header, entry, offset, size, name_offset, 0)
+        name_offset += len(name.encode()) + 1
         offset += (size + ALIGN - 1) & ~(ALIGN - 1)
 
     with open(out, "wb") as image:
         image.write(header)
         image.write(names)
-        image.write(b"\0" * (((data_base + ALIGN - 1) & ~(ALIGN - 1)) - data_base))
-        for _, path in files:
-            with open(path, "rb") as source:
-                while True:
-                    chunk = source.read(0x100000)
-                    if not chunk:
-                        break
-                    image.write(chunk)
-            pad = (-os.path.getsize(path)) % ALIGN
-            image.write(b"\0" * pad)
+        if first_pad:
+            image.write(b"\0" * first_pad)
+        for _, size, ctx in entries:
+            reader_fn(ctx, size, image)
+            pad = (-size) % ALIGN
+            if pad:
+                image.write(b"\0" * pad)
+
+
+def pack_dir(exefs, out):
+    names = sorted(
+        (n for n in os.listdir(exefs) if os.path.isfile(os.path.join(exefs, n))),
+        key=exefs_sort_key,
+    )
+    if "main" not in names or "main.npdm" not in names:
+        raise SystemExit(f"error: {exefs} has no main + main.npdm")
+    entries = [(n, os.path.getsize(os.path.join(exefs, n)), os.path.join(exefs, n)) for n in names]
+
+    def copy_file(path, size, dst):
+        with open(path, "rb") as src:
+            remaining = size
+            while remaining > 0:
+                chunk = src.read(min(0x100000, remaining))
+                if not chunk:
+                    raise SystemExit(f"error: short read on {path}")
+                dst.write(chunk)
+                remaining -= len(chunk)
+
+    write_pfs0(entries, out, copy_file)
+
+
+def pack_nup(nup_path, out):
+    files = read_nup_exefs(nup_path)
+    entries = [(name, size, (nup_path, data_off)) for name, size, data_off in files]
+
+    with open(nup_path, "rb") as src:
+        def copy_slice(ctx, size, dst):
+            _, data_off = ctx
+            src.seek(data_off)
+            remaining = size
+            while remaining > 0:
+                chunk = src.read(min(0x100000, remaining))
+                if not chunk:
+                    raise SystemExit(f"error: short read on {nup_path} at {data_off:#x}")
+                dst.write(chunk)
+                remaining -= len(chunk)
+
+        write_pfs0(entries, out, copy_slice)
 
 
 def verify(out):
@@ -94,31 +200,41 @@ def verify(out):
             raise SystemExit("verify: bad magic")
         count, names_size = struct.unpack_from("<II", header, 4)
         entries = [struct.unpack("<QQII", image.read(24)) for _ in range(count)]
-        image.read(names_size)
+        name_bytes = image.read(names_size)
         data_base = 16 + 24 * count + names_size
+        result = []
         for offset, size, name_offset, _ in entries:
+            end = name_bytes.index(b"\0", name_offset)
+            name = name_bytes[name_offset:end].decode("utf-8")
             image.seek(data_base + offset)
             if len(image.read(size)) != size:
-                raise SystemExit("verify: short read")
-        return [(offset, size) for offset, size, _, _ in entries]
+                raise SystemExit(f"verify: short read on {name}")
+            result.append((name, offset, size))
+        return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("dump_root")
-    parser.add_argument("out")
+    parser.add_argument("dump_root", help="path to .nup archive, dump root, or ExeFS directory")
+    parser.add_argument("out", help="output PFS0 .nsp path")
     parser.add_argument("--update", help="use this update id instead of the newest")
     parser.add_argument("--base", action="store_true", help="use the base ExeFS")
     args = parser.parse_args()
 
-    exefs = pick_exefs(os.path.abspath(args.dump_root), args.update, args.base)
-    if not exefs:
-        raise SystemExit("error: no ExeFS with main found in the dump")
-    pack(exefs, args.out)
+    src = os.path.abspath(args.dump_root)
+    if os.path.isfile(src):
+        pack_nup(src, args.out)
+        print(f"NUP: {src}")
+    else:
+        exefs = pick_exefs(src, args.update, args.base)
+        if not exefs:
+            raise SystemExit("error: no ExeFS with main found in the dump")
+        pack_dir(exefs, args.out)
+        print(f"ExeFS: {exefs}")
     entries = verify(args.out)
-    print(f"ExeFS: {exefs}")
+    names = ", ".join(f"{n} ({s}B)" for n, _, s in entries)
     print(f"Wrote {args.out} ({os.path.getsize(args.out)} bytes, "
-          f"{len(entries)} files, verified)")
+          f"{len(entries)} files: {names}, verified)")
 
 
 if __name__ == "__main__":
