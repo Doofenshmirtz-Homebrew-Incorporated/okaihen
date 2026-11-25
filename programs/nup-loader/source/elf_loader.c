@@ -47,6 +47,29 @@ typedef struct {
 #define R_AARCH64_GLOB_DAT  1025
 #define R_AARCH64_JUMP_SLOT 1026
 #define R_AARCH64_RELATIVE  1027
+#define R_AARCH64_TLSDESC   1031
+
+// Per-thread AArch64 TLSDESC resolver: slot[1] holds base of a 64-slot (64 * 64B = 4KB)
+// region; selects a private 64-byte slot per thread by mixing bits of tpidr_el0
+// (handles 512B, 4KB, or larger thread-block alignments), preserving all regs except x0.
+extern void tlsdesc_resolver(void);
+__asm__(
+    ".text\n"
+    ".align 2\n"
+    "tlsdesc_resolver:\n"
+    "  stp x1, x2, [sp, #-16]!\n"
+    "  ldr x0, [x0, #8]\n"
+    "  mrs x1, tpidr_el0\n"
+    "  eor x2, x1, x1, lsr #12\n"
+    "  ubfx x2, x2, #9, #6\n"
+    "  add x0, x0, x2, lsl #6\n"
+    "  sub x0, x0, x1\n"
+    "  ldp x1, x2, [sp], #16\n"
+    "  ret\n"
+);
+
+static u8 g_tls_fallback[0x20000] __attribute__((aligned(64)));
+static u32 g_tls_cursor = 0;
 
 #define ELF64_R_SYM(i)   ((u32)((i) >> 32))
 #define ELF64_R_TYPE(i)  ((u32)((i) & 0xffffffffu))
@@ -170,7 +193,7 @@ static Result load_one_nso(NupArchive* nup, const NupFileInfo* fi, u32 index, Lo
     snprintf(out->name, sizeof(out->name), "%.31s", fi->name);
 
     u8 hdr[0x100];
-    Result rc = nupReadRaw(nup, fi->offset, hdr, sizeof(hdr));
+    Result rc = nupReadExefs(nup, fi, 0, hdr, sizeof(hdr));
     if (R_FAILED(rc))
         return rc;
     if (memcmp(hdr, "NSO0", 4) != 0)
@@ -238,7 +261,7 @@ static Result load_one_nso(NupArchive* nup, const NupFileInfo* fi, u32 index, Lo
                 free(buf);
                 return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
             }
-            rc = nupReadRaw(nup, fi->offset + foffs[s], tmp, csizes[s]);
+            rc = nupReadExefs(nup, fi, foffs[s], tmp, csizes[s]);
             if (R_SUCCEEDED(rc)) {
                 const bool dec_ok = is_zbic
                     ? zbicDecompress(dst, dsizes[s], tmp, csizes[s])
@@ -256,7 +279,7 @@ static Result load_one_nso(NupArchive* nup, const NupFileInfo* fi, u32 index, Lo
                 return rc;
             }
         } else {
-            rc = nupReadRaw(nup, fi->offset + foffs[s], dst, dsizes[s]);
+            rc = nupReadExefs(nup, fi, foffs[s], dst, dsizes[s]);
             if (R_FAILED(rc)) {
                 free(buf);
                 return rc;
@@ -401,9 +424,28 @@ static void apply_rela_table(const ModuleSet* set, const LoadedModule* mod,
             *slot = mod->nso_base + (u64)table[i].r_addend;
             continue;
         }
-        if (type != R_AARCH64_ABS64 && type != R_AARCH64_GLOB_DAT &&
-            type != R_AARCH64_JUMP_SLOT)
+        if (type == R_AARCH64_TLSDESC) {
+            if (off + 16 <= mod->total_size) {
+                u64 tls_addr = 0;
+                if (g_tls_cursor + 0x1000 <= sizeof(g_tls_fallback)) {
+                    tls_addr = (u64)(uintptr_t)&g_tls_fallback[g_tls_cursor];
+                    g_tls_cursor += 0x1000;
+                } else {
+                    tls_addr = (u64)(uintptr_t)&g_tls_fallback[0];
+                }
+                slot[0] = (u64)(uintptr_t)tlsdesc_resolver;
+                slot[1] = tls_addr + (u64)table[i].r_addend;
+                nupLogf("  reloc TLSDESC in %s @ +0x%llx -> buf=%016llx\n",
+                        mod->name, (unsigned long long)off, (unsigned long long)slot[1]);
+            }
             continue;
+        }
+        if (type != R_AARCH64_ABS64 && type != R_AARCH64_GLOB_DAT &&
+            type != R_AARCH64_JUMP_SLOT) {
+            nupLogf("  WARN unhandled reloc type=%u in %s @ +0x%llx\n",
+                    type, mod->name, (unsigned long long)off);
+            continue;
+        }
 
         if (sym_idx >= mod->sym_count)
             continue;
@@ -459,25 +501,28 @@ Result elfRelocateAll(ModuleSet* set, SymbolHookFn hook_fn, u32* out_unresolved)
     return 0;
 }
 
-void elfRunInitArrays(const ModuleSet* set) {
+void elfRunInitArrays(const ModuleSet* set, void (*after_sdk_cb)(void)) {
     for (s32 m = (s32)set->count - 1; m >= 0; m--) {
         const LoadedModule* mod = &set->mods[m];
         if (mod->init_fn) {
             nupLogf("init %s DT_INIT @ %016llx\n", mod->name, (unsigned long long)mod->init_fn);
             ((void (*)(void))(uintptr_t)mod->init_fn)();
         }
-        if (!mod->init_array || mod->init_arraysz == 0)
-            continue;
-        const u64 count = mod->init_arraysz / sizeof(u64);
-        nupLogf("init %s DT_INIT_ARRAY (%llu entries, first=%016llx)\n",
-                mod->name, (unsigned long long)count,
-                (unsigned long long)(count ? mod->init_array[0] : 0));
-        for (u64 i = 0; i < count; i++) {
-            const u64 fn_addr = mod->init_array[i];
-            if (fn_addr && fn_addr != ~(u64)0) {
-                ((void (*)(void))(uintptr_t)fn_addr)();
+        if (mod->init_array && mod->init_arraysz > 0) {
+            const u64 count = mod->init_arraysz / sizeof(u64);
+            nupLogf("init %s DT_INIT_ARRAY (%llu entries, first=%016llx)\n",
+                    mod->name, (unsigned long long)count,
+                    (unsigned long long)(count ? mod->init_array[0] : 0));
+            for (u64 i = 0; i < count; i++) {
+                const u64 fn_addr = mod->init_array[i];
+                if (fn_addr && fn_addr != ~(u64)0) {
+                    ((void (*)(void))(uintptr_t)fn_addr)();
+                }
             }
+            nupLogf("init %s done\n", mod->name);
         }
-        nupLogf("init %s done\n", mod->name);
+        if (after_sdk_cb && strcmp(mod->name, "sdk") == 0) {
+            after_sdk_cb();
+        }
     }
 }

@@ -152,45 +152,68 @@ def write_pfs0(entries, out, reader_fn):
                 image.write(b"\0" * pad)
 
 
-def pack_dir(exefs, out):
+def next_subsdk_name(existing_names):
+    for i in range(10):
+        name = f"subsdk{i}"
+        if name not in existing_names:
+            return name
+    raise SystemExit("error: no free subsdk0..subsdk9 slot")
+
+
+def apply_overrides(entries, inject_subsdk, override_npdm):
+    """entries = [(name, size, (kind, payload)), ...] where kind is 'file' or 'nup'."""
+    if override_npdm:
+        npdm_size = os.path.getsize(override_npdm)
+        entries = [e for e in entries if e[0] != "main.npdm"]
+        entries.append(("main.npdm", npdm_size, ("file", override_npdm)))
+    if inject_subsdk:
+        slot = next_subsdk_name({e[0] for e in entries})
+        entries.append((slot, os.path.getsize(inject_subsdk), ("file", inject_subsdk)))
+    entries.sort(key=lambda item: exefs_sort_key(item[0]))
+    return entries
+
+
+def copy_entry(ctx, size, dst, nup_fh=None):
+    kind, payload = ctx
+    if kind == "file":
+        with open(payload, "rb") as src:
+            remaining = size
+            while remaining > 0:
+                chunk = src.read(min(0x100000, remaining))
+                if not chunk:
+                    raise SystemExit(f"error: short read on {payload}")
+                dst.write(chunk)
+                remaining -= len(chunk)
+    else:
+        data_off = payload
+        nup_fh.seek(data_off)
+        remaining = size
+        while remaining > 0:
+            chunk = nup_fh.read(min(0x100000, remaining))
+            if not chunk:
+                raise SystemExit(f"error: short read on NUP at {data_off:#x}")
+            dst.write(chunk)
+            remaining -= len(chunk)
+
+
+def pack_dir(exefs, out, inject_subsdk=None, override_npdm=None):
     names = sorted(
         (n for n in os.listdir(exefs) if os.path.isfile(os.path.join(exefs, n))),
         key=exefs_sort_key,
     )
     if "main" not in names or "main.npdm" not in names:
         raise SystemExit(f"error: {exefs} has no main + main.npdm")
-    entries = [(n, os.path.getsize(os.path.join(exefs, n)), os.path.join(exefs, n)) for n in names]
-
-    def copy_file(path, size, dst):
-        with open(path, "rb") as src:
-            remaining = size
-            while remaining > 0:
-                chunk = src.read(min(0x100000, remaining))
-                if not chunk:
-                    raise SystemExit(f"error: short read on {path}")
-                dst.write(chunk)
-                remaining -= len(chunk)
-
-    write_pfs0(entries, out, copy_file)
+    entries = [(n, os.path.getsize(os.path.join(exefs, n)), ("file", os.path.join(exefs, n))) for n in names]
+    entries = apply_overrides(entries, inject_subsdk, override_npdm)
+    write_pfs0(entries, out, lambda ctx, sz, dst: copy_entry(ctx, sz, dst))
 
 
-def pack_nup(nup_path, out):
+def pack_nup(nup_path, out, inject_subsdk=None, override_npdm=None):
     files = read_nup_exefs(nup_path)
-    entries = [(name, size, (nup_path, data_off)) for name, size, data_off in files]
-
+    entries = [(name, size, ("nup", data_off)) for name, size, data_off in files]
+    entries = apply_overrides(entries, inject_subsdk, override_npdm)
     with open(nup_path, "rb") as src:
-        def copy_slice(ctx, size, dst):
-            _, data_off = ctx
-            src.seek(data_off)
-            remaining = size
-            while remaining > 0:
-                chunk = src.read(min(0x100000, remaining))
-                if not chunk:
-                    raise SystemExit(f"error: short read on {nup_path} at {data_off:#x}")
-                dst.write(chunk)
-                remaining -= len(chunk)
-
-        write_pfs0(entries, out, copy_slice)
+        write_pfs0(entries, out, lambda ctx, sz, dst: copy_entry(ctx, sz, dst, src))
 
 
 def verify(out):
@@ -219,17 +242,19 @@ def main():
     parser.add_argument("out", help="output PFS0 .nsp path")
     parser.add_argument("--update", help="use this update id instead of the newest")
     parser.add_argument("--base", action="store_true", help="use the base ExeFS")
+    parser.add_argument("--inject-subsdk", help="inject an extra NSO as the next free subsdkN (e.g. romfs-subsdk.nso)")
+    parser.add_argument("--npdm", help="replace main.npdm with a donor title's signed main.npdm")
     args = parser.parse_args()
 
     src = os.path.abspath(args.dump_root)
     if os.path.isfile(src):
-        pack_nup(src, args.out)
+        pack_nup(src, args.out, args.inject_subsdk, args.npdm)
         print(f"NUP: {src}")
     else:
         exefs = pick_exefs(src, args.update, args.base)
         if not exefs:
             raise SystemExit("error: no ExeFS with main found in the dump")
-        pack_dir(exefs, args.out)
+        pack_dir(exefs, args.out, args.inject_subsdk, args.npdm)
         print(f"ExeFS: {exefs}")
     entries = verify(args.out)
     names = ", ".join(f"{n} ({s}B)" for n, _, s in entries)

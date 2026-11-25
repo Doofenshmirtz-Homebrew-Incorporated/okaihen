@@ -185,7 +185,8 @@ log.o: \
  /opt/devkitpro/libounce/include/switch/crypto/cmac.h \
  /opt/devkitpro/libounce/include/switch/crypto/sha1.h \
  /opt/devkitpro/libounce/include/switch/crypto/hmac.h \
- /opt/devkitpro/libounce/include/switch/crypto/crc.h
+ /opt/devkitpro/libounce/include/switch/crypto/crc.h \
+ /home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/programs/nup-loader/source/nup.h
 /home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/programs/nup-loader/source/log.h:
 /opt/devkitpro/libounce/include/switch.h:
 /opt/devkitpro/libounce/include/switch/types.h:
@@ -372,3 +373,4 @@ log.o: \
 /opt/devkitpro/libounce/include/switch/crypto/sha1.h:
 /opt/devkitpro/libounce/include/switch/crypto/hmac.h:
 /opt/devkitpro/libounce/include/switch/crypto/crc.h:
+/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/programs/nup-loader/source/nup.h:

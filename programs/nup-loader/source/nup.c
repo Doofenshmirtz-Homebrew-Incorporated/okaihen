@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "nup.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -9,8 +10,8 @@ static bool read_exact(FsFile* file, u64 offset, void* out, size_t size) {
     while (done < size) {
         const size_t chunk = (size - done) > 0x400000 ? 0x400000 : (size - done);
         u64 got = 0;
-        const Result rc = fsFileRead(file, (s64)(offset + done),
-                                     (u8*)out + done, chunk, FsReadOption_None, &got);
+        const Result rc = nupRawFileRead(file, (s64)(offset + done),
+                                         (u8*)out + done, chunk, &got);
         if (R_FAILED(rc) || got != chunk)
             return false;
         done += got;
@@ -162,7 +163,7 @@ done:
 
 Result nupOpenFull(NupArchive* nup, FsFileSystem* sd, const char* path) {
     memset(nup, 0, sizeof(*nup));
-    mutexInit(&nup->io_lock);
+    nupSpinInit(&nup->io_lock);
 
     Result rc = fsFsOpenFile(sd, path, FsOpenMode_Read, &nup->file);
     if (R_FAILED(rc))
@@ -319,7 +320,7 @@ Result nupReadFile(NupArchive* nup, u32 file_idx, s64 offset, void* dst,
     u64 avail = fe->size - (u64)offset;
     u64 wanted = (u64)size < avail ? (u64)size : avail;
 
-    mutexLock(&nup->io_lock);
+    nupSpinLock(&nup->io_lock);
     u64 total = 0;
     Result rc = 0;
     while (total < wanted) {
@@ -327,15 +328,15 @@ Result nupReadFile(NupArchive* nup, u32 file_idx, s64 offset, void* dst,
         if (chunk > 0x400000)
             chunk = 0x400000;
         u64 got = 0;
-        rc = fsFileRead(&nup->file, (s64)(fe->data_off + (u64)offset + total),
-                        (u8*)dst + total, chunk, FsReadOption_None, &got);
+        rc = nupRawFileRead(&nup->file, (s64)(fe->data_off + (u64)offset + total),
+                            (u8*)dst + total, chunk, &got);
         if (R_FAILED(rc))
             break;
         total += got;
         if (got < chunk)
             break;
     }
-    mutexUnlock(&nup->io_lock);
+    nupSpinUnlock(&nup->io_lock);
 
     if (out_read)
         *out_read = (size_t)total;
@@ -345,8 +346,114 @@ Result nupReadFile(NupArchive* nup, u32 file_idx, s64 offset, void* dst,
 Result nupReadRaw(NupArchive* nup, u64 offset, void* dst, size_t size) {
     if (!nup || !nup->open)
         return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
-    mutexLock(&nup->io_lock);
+    nupSpinLock(&nup->io_lock);
     const bool ok = read_exact(&nup->file, offset, dst, size);
-    mutexUnlock(&nup->io_lock);
+    nupSpinUnlock(&nup->io_lock);
     return ok ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
+}
+
+bool nupProbeRaw(FsFileSystem* sd, const char* dir_path, u64* out_title_id,
+                 NupFileInfo* out_exefs, u32* out_exefs_count) {
+    if (out_exefs_count)
+        *out_exefs_count = 0;
+    if (!sd || !dir_path || !dir_path[0])
+        return false;
+
+    char exefs_dir[FS_MAX_PATH];
+    snprintf(exefs_dir, sizeof(exefs_dir), "%s/exefs", dir_path);
+
+    FsDir dir = {};
+    if (R_FAILED(nupRawFsOpenDir(sd, exefs_dir, FsDirOpenMode_ReadFiles, &dir)))
+        return false;
+
+    bool has_main = false;
+    u32 count = 0;
+    u64 tid = 0;
+    FsDirectoryEntry entries[32];
+    while (count < NUP_MAX_EXEFS_FILES) {
+        s64 got = 0;
+        if (R_FAILED(nupRawDirRead(&dir, &got, entries, 32)) || got <= 0)
+            break;
+        for (s64 i = 0; i < got && count < NUP_MAX_EXEFS_FILES; i++) {
+            const char* name = entries[i].name;
+            if (!name[0] || strlen(name) > NUP_MAX_NAME)
+                continue;
+            if (strcmp(name, "main") == 0)
+                has_main = true;
+            if (strcmp(name, "main.npdm") == 0 && out_title_id) {
+                char npdm_path[FS_MAX_PATH];
+                snprintf(npdm_path, sizeof(npdm_path), "%s/exefs/main.npdm", dir_path);
+                FsFile nf = {};
+                if (R_SUCCEEDED(nupRawFsOpenFile(sd, npdm_path, FsOpenMode_Read, &nf))) {
+                    u8 npdm[0x1000];
+                    u64 rd = 0;
+                    if (R_SUCCEEDED(nupRawFileRead(&nf, 0, npdm, sizeof(npdm), &rd)) && rd > 0)
+                        parse_npdm_title(npdm, (size_t)rd, &tid);
+                    serviceClose(&nf.s);
+                }
+            }
+            if (out_exefs) {
+                memset(&out_exefs[count], 0, sizeof(out_exefs[count]));
+                snprintf(out_exefs[count].name, sizeof(out_exefs[count].name), "%s", name);
+                out_exefs[count].size = (u64)entries[i].file_size;
+                out_exefs[count].offset = 0;
+            }
+            count++;
+        }
+    }
+    serviceClose(&dir.s);
+
+    if (!has_main)
+        return false;
+    if (out_title_id)
+        *out_title_id = tid;
+    if (out_exefs_count)
+        *out_exefs_count = count;
+    return true;
+}
+
+Result nupOpenRaw(NupArchive* nup, FsFileSystem* sd, const char* dir_path) {
+    memset(nup, 0, sizeof(*nup));
+    nupSpinInit(&nup->io_lock);
+    nup->is_raw = true;
+    nup->raw_sd = sd;
+    nup->open = true;
+    snprintf(nup->raw_root, sizeof(nup->raw_root), "%s", dir_path);
+
+    char romfs_dir[FS_MAX_PATH];
+    snprintf(romfs_dir, sizeof(romfs_dir), "%s/romfs", dir_path);
+    u32 etype = 0;
+    nup->has_romfs = R_SUCCEEDED(nupRawFsGetEntryType(sd, romfs_dir, &etype)) && etype == 0;
+    return 0;
+}
+
+Result nupReadExefs(NupArchive* nup, const NupFileInfo* fi, u64 offset, void* dst, size_t size) {
+    if (!nup || !fi)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    if (!nup->is_raw)
+        return nupReadRaw(nup, fi->offset + offset, dst, size);
+
+    char fpath[FS_MAX_PATH];
+    snprintf(fpath, sizeof(fpath), "%s/exefs/%s", nup->raw_root, fi->name);
+    FsFile f = {};
+    Result rc = nupRawFsOpenFile(nup->raw_sd, fpath, FsOpenMode_Read, &f);
+    if (R_FAILED(rc))
+        return rc;
+    const bool ok = read_exact(&f, offset, dst, size);
+    serviceClose(&f.s);
+    return ok ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
+}
+
+void nupFormatRawRomPath(const NupArchive* nup, const char* rel_path, char* out, size_t out_sz) {
+    const char* p = rel_path ? rel_path : "";
+    while (*p == '/')
+        p++;
+    if (*p)
+        snprintf(out, out_sz, "%s/romfs/%s", nup->raw_root, p);
+    else
+        snprintf(out, out_sz, "%s/romfs", nup->raw_root);
+    // Strip trailing slashes (Switch FS rejects trailing '/' on non-root paths).
+    size_t len = strlen(out);
+    while (len > 1 && out[len - 1] == '/')
+        out[--len] = '\0';
 }

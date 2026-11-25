@@ -45,4 +45,4 @@ Result elfLoadNupModules(ModuleSet* set, NupArchive* nup,
                          const NupFileInfo* exefs, u32 exefs_count);
 Result elfRelocateAll(ModuleSet* set, SymbolHookFn hook_fn, u32* out_unresolved);
 u64 elfFindSymbol(const ModuleSet* set, const char* name);
-void elfRunInitArrays(const ModuleSet* set);
+void elfRunInitArrays(const ModuleSet* set, void (*after_sdk_cb)(void));
