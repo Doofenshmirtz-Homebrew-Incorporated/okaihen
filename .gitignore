@@ -2,3 +2,17 @@
 /hen/build/
 /bootstrap/build/
 /libkaihen/build/
+/programs/*/build/
+**/build/
+*.o
+*.d
+*.lst
+*.map
+*.elf
+*.nacp
+*.nro
+*.nso
+*.nsp
+*.tar.gz
+__pycache__/
+/.cache/
