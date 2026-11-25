@@ -42,14 +42,16 @@ static NupArchive g_nup = {};
 static ModuleSet g_mods = {};
 
 static void fmt_addr_mod(u64 addr, char* out, size_t sz) {
+    // Strip Switch 2 PAC signature bits from return addresses
+    addr &= (1ULL << 39) - 1;
     for (u32 i = 0; i < g_mods.count; i++) {
         const LoadedModule* m = &g_mods.mods[i];
         if (addr >= m->nso_base && addr < m->nso_base + m->total_size) {
-            snprintf(out, sz, "%s+0x%llx", m->name, (unsigned long long)(addr - m->nso_base));
+            _snprintf_r(_impure_ptr, out, sz, "%s+0x%llx", m->name, (unsigned long long)(addr - m->nso_base));
             return;
         }
     }
-    snprintf(out, sz, "0x%llx", (unsigned long long)addr);
+    _snprintf_r(_impure_ptr, out, sz, "0x%llx", (unsigned long long)addr);
 }
 
 void __libnx_exception_handler(ThreadExceptionDump* ctx) {
@@ -92,6 +94,8 @@ static bool already_listed(const char* path) {
     return false;
 }
 
+static char g_skip_note[256] = {};
+
 static void scan_dir(const char* dir_path) {
     DIR* dir = opendir(dir_path);
     if (!dir)
@@ -112,8 +116,11 @@ static void scan_dir(const char* dir_path) {
         u32 exefs_cnt = 0;
         bool is_raw = false;
         if (has_nup_ext(item->d_name)) {
-            if (!nupProbe(&g_sd, full, &tid, NULL, &exefs_cnt))
+            if (!nupProbe(&g_sd, full, &tid, NULL, &exefs_cnt)) {
+                snprintf(g_skip_note, sizeof(g_skip_note), "Skipped %.40s: %s",
+                         item->d_name, nupLastProbeError());
                 continue;
+            }
         } else {
             if (!nupProbeRaw(&g_sd, full, &tid, NULL, &exefs_cnt))
                 continue;
@@ -132,8 +139,9 @@ static void scan_dir(const char* dir_path) {
 
 static void scan_all(void) {
     g_entry_count = 0;
+    g_skip_note[0] = '\0';
     static const char* const dirs[] = {
-        "/nup", "/NUX", "/backups", "/backups/nup", "/backups/NUX", "/games", "/"
+        "/switch/KaiDump/dumps", "/backups", "/games", "/nup", "/NUX", "/backups/nup", "/backups/NUX", "/"
     };
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
         scan_dir(dirs[i]);
@@ -147,7 +155,7 @@ static void draw(const char* status) {
     printf("  =========================================\n\n");
     if (g_entry_count == 0) {
         printf("  No .nup archives or unpacked game folders found.\n");
-        printf("  Place .nup or <folder>/exefs+romfs in /backups, /games, /nup, /NUX, or /.\n\n");
+        printf("  Place .nup or <App Name>/game/exefs+romfs in /backups, /games, /nup, /NUX, or /.\n\n");
     } else {
         for (int i = 0; i < g_entry_count; i++) {
             const NupEntry* e = &g_entries[i];
@@ -161,6 +169,8 @@ static void draw(const char* status) {
     printf("  Up/Down select   A Launch   X rescan   B/+ exit\n\n");
     if (status && status[0])
         printf("  %s\n", status);
+    if (g_skip_note[0])
+        printf("  [!] %s\n", g_skip_note);
     consoleUpdate(NULL);
 }
 
@@ -169,78 +179,443 @@ static u64 g_sdk_abort_holder[8] = {};
 static alignas(16) u8 g_sdk_ex_stack[0x4000];
 static alignas(16) u8 g_sdk_ex_info[0x400];
 
+static bool is_readable_addr(u64 addr, size_t len);
+
 static void on_sdk_user_exception(void* info) {
-    const ThreadExceptionDump* ctx = (const ThreadExceptionDump*)info;
-    if (!ctx) {
+    if (!info) {
         nupLogf("!!! SDK USER EXCEPTION: info=NULL\n");
+        nupLogFlush();
         return;
     }
+    // Dump raw header + registers defensively (nn::os::UserExceptionInfo layout
+    // starts with u32 type, u32 pad, u64 r[29], fp, lr, sp, pc, pstate, afsr0, afsr1, esr, far).
+    const u32* w = (const u32*)info;
+    const u64* q = (const u64*)info;
+    const u32 exc_type = w[0];
+    const u64 fp = q[30];
+    const u64 lr = q[31];
+    const u64 sp = q[32];
+    const u64 pc = q[33];
+    const u32 esr = w[69];
+    const u64 far = q[36];
     char pc_s[64], lr_s[64];
-    fmt_addr_mod(ctx->pc.x, pc_s, sizeof(pc_s));
-    fmt_addr_mod(ctx->lr.x, lr_s, sizeof(lr_s));
-    nupLogf("!!! SDK USER EXCEPTION: desc=0x%x pc=%s lr=%s sp=0x%llx far=0x%llx esr=0x%x\n",
-            ctx->error_desc, pc_s, lr_s,
-            (unsigned long long)ctx->sp.x,
-            (unsigned long long)ctx->far.x,
-            ctx->esr);
+    fmt_addr_mod(pc, pc_s, sizeof(pc_s));
+    fmt_addr_mod(lr, lr_s, sizeof(lr_s));
+    u64 tid = 0;
+    svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+    nupLogf("!!! SDK USER EXCEPTION: tid=%llu type=0x%x pc=%s lr=%s sp=0x%llx fp=0x%llx far=0x%llx esr=0x%x\n",
+            (unsigned long long)tid, exc_type, pc_s, lr_s,
+            (unsigned long long)sp, (unsigned long long)fp,
+            (unsigned long long)far, esr);
     nupLogf("  x0=%016llx x1=%016llx x2=%016llx x3=%016llx\n",
-            (unsigned long long)ctx->cpu_gprs[0].x,
-            (unsigned long long)ctx->cpu_gprs[1].x,
-            (unsigned long long)ctx->cpu_gprs[2].x,
-            (unsigned long long)ctx->cpu_gprs[3].x);
+            (unsigned long long)q[1], (unsigned long long)q[2],
+            (unsigned long long)q[3], (unsigned long long)q[4]);
     nupLogf("  x4=%016llx x5=%016llx x6=%016llx x7=%016llx\n",
-            (unsigned long long)ctx->cpu_gprs[4].x,
-            (unsigned long long)ctx->cpu_gprs[5].x,
-            (unsigned long long)ctx->cpu_gprs[6].x,
-            (unsigned long long)ctx->cpu_gprs[7].x);
-    nupLogClose();
+            (unsigned long long)q[5], (unsigned long long)q[6],
+            (unsigned long long)q[7], (unsigned long long)q[8]);
+    // Walk FP chain from faulting thread
+    u64 fp_addr = fp;
+    for (int i = 0; i < 16 && fp_addr && (fp_addr & 7ULL) == 0; i++) {
+        if (!is_readable_addr(fp_addr, 16)) break;
+        const u64* fpp = (const u64*)(uintptr_t)fp_addr;
+        u64 next_fp = fpp[0];
+        u64 ret_lr = fpp[1];
+        char bt_s[64];
+        fmt_addr_mod(ret_lr, bt_s, sizeof(bt_s));
+        u64 soff = 0;
+        const char* sym = elfAddrToSymbol(&g_mods, ret_lr, &soff);
+        if (sym)
+            nupLogf("  ex_bt[%d] %016llx (%s) %s+0x%llx\n", i, (unsigned long long)ret_lr, bt_s, sym, (unsigned long long)soff);
+        else
+            nupLogf("  ex_bt[%d] %016llx (%s)\n", i, (unsigned long long)ret_lr, bt_s);
+        if (!next_fp || next_fp <= fp_addr || (next_fp - fp_addr) > 0x100000ULL) break;
+        fp_addr = next_fp;
+    }
+    nupLogFlush();
 }
 
 extern volatile u32 g_open_file_count;
+extern volatile u32 g_post_aov_active;
+extern volatile u64 g_aov_tid;
+extern volatile u64 g_bad_reent_callers[8];
+extern volatile u32 g_bad_reent_count;
 static Thread g_hb_thread;
 static alignas(0x1000) u8 g_hb_stack[0x4000];
+static Handle g_main_thread_handle = INVALID_HANDLE;
 
-static void heartbeat_thread_fn(void* arg) {
-    (void)arg;
-    u32 ticks = 0;
-    while (ticks < 16) {
-        svcSleepThread(500000000ULL);
-        if (g_open_file_count >= 30) {
-            ticks++;
-            nupLogf("[hb] alive #%u (open_files=%u)\n", ticks, g_open_file_count);
+#define MAX_TRACKED_WORKERS 64
+typedef struct {
+    void* thread_type;
+    Handle handle;
+    u64 tid;
+    void* fn;
+    char name[32];
+} TrackedWorker;
+static TrackedWorker g_workers[MAX_TRACKED_WORKERS] = {};
+static volatile u32 g_worker_count = 0;
+
+static bool is_readable_addr(u64 addr, size_t len);
+
+void nupRecordWorkerThread(void* thread_type, void* fn) {
+    if (!thread_type || g_worker_count >= MAX_TRACKED_WORKERS)
+        return;
+    const u32* words = (const u32*)thread_type;
+    // sizeof(nn::os::ThreadType) in FE SDK is <= 0x1f8 (0x230401e218 - 0x230401e020)
+    for (u32 i = 0; i < 0x1f0 / 4; i++) {
+        u32 cand = words[i];
+        if (cand == 0 || cand == INVALID_HANDLE)
+            continue;
+        u64 tid = 0;
+        if (R_SUCCEEDED(svcGetThreadId(&tid, (Handle)cand)) && tid != 0) {
+            u32 cur = __atomic_load_n(&g_worker_count, __ATOMIC_ACQUIRE);
+            if (cur > MAX_TRACKED_WORKERS) cur = MAX_TRACKED_WORKERS;
+            for (u32 j = 0; j < cur; j++) {
+                if (g_workers[j].handle == (Handle)cand || g_workers[j].tid == tid)
+                    return;
+            }
+            u32 idx = __atomic_fetch_add(&g_worker_count, 1, __ATOMIC_ACQ_REL);
+            if (idx < MAX_TRACKED_WORKERS) {
+                g_workers[idx].thread_type = thread_type;
+                g_workers[idx].handle = (Handle)cand;
+                g_workers[idx].tid = tid;
+                g_workers[idx].fn = fn;
+                g_workers[idx].name[0] = '\0';
+            }
+            return;
         }
     }
 }
 
+void nupRecordWorkerThreadName(void* thread_type, const char* name) {
+    if (!thread_type || !name)
+        return;
+    u32 cnt = __atomic_load_n(&g_worker_count, __ATOMIC_ACQUIRE);
+    if (cnt > MAX_TRACKED_WORKERS) cnt = MAX_TRACKED_WORKERS;
+    for (u32 i = 0; i < cnt; i++) {
+        if (g_workers[i].thread_type == thread_type) {
+            size_t n = strlen(name);
+            if (n >= sizeof(g_workers[i].name)) n = sizeof(g_workers[i].name) - 1;
+            memcpy(g_workers[i].name, name, n);
+            g_workers[i].name[n] = '\0';
+            return;
+        }
+    }
+}
+
+typedef struct {
+    Result pause_rc;
+    Result ctx_rc;
+    u64 pc;
+    u64 lr;
+    u64 bt[16];
+    int bt_count;
+} ThreadSample;
+
+// Lock-free capture: pauses thread, copies registers + FP chain into local struct,
+// resumes thread on every path. Never calls nupLogf while paused.
+static void capture_thread_sample(Handle h, int max_frames, ThreadSample* out) {
+    memset(out, 0, sizeof(*out));
+    out->pause_rc = svcSetThreadActivity(h, ThreadActivity_Paused);
+    if (R_FAILED(out->pause_rc))
+        return;
+    ThreadContext ctx = {};
+    out->ctx_rc = svcGetThreadContext3(&ctx, h);
+    if (R_SUCCEEDED(out->ctx_rc)) {
+        out->pc = ctx.pc.x;
+        out->lr = ctx.lr;
+        u64 fp_addr = ctx.fp;
+        int n = 0;
+        if (max_frames > 16) max_frames = 16;
+        while (n < max_frames && fp_addr && (fp_addr & 7ULL) == 0) {
+            if (!is_readable_addr(fp_addr, 16))
+                break;
+            const u64* fp = (const u64*)(uintptr_t)fp_addr;
+            u64 next_fp = fp[0];
+            out->bt[n++] = fp[1];
+            if (!next_fp || next_fp <= fp_addr || (next_fp - fp_addr) > 0x100000ULL)
+                break;
+            fp_addr = next_fp;
+        }
+        out->bt_count = n;
+    }
+    svcSetThreadActivity(h, ThreadActivity_Runnable);
+}
+
+static void log_thread_sample(const char* label, const ThreadSample* s) {
+    if (R_FAILED(s->pause_rc)) {
+        nupLogf("  %s pause failed: 0x%x\n", label, s->pause_rc);
+        return;
+    }
+    if (R_FAILED(s->ctx_rc)) {
+        nupLogf("  %s getCtx3 failed: 0x%x\n", label, s->ctx_rc);
+        return;
+    }
+    char pc_s[64], lr_s[64];
+    fmt_addr_mod(s->pc, pc_s, sizeof(pc_s));
+    fmt_addr_mod(s->lr, lr_s, sizeof(lr_s));
+    u64 pc_off = 0, lr_off = 0;
+    const char* pc_sym = elfAddrToSymbol(&g_mods, s->pc, &pc_off);
+    const char* lr_sym = elfAddrToSymbol(&g_mods, s->lr, &lr_off);
+    nupLogf("  %s pc=%s (%s+0x%llx) lr=%s (%s+0x%llx)\n",
+            label, pc_s, pc_sym ? pc_sym : "?", (unsigned long long)pc_off,
+            lr_s, lr_sym ? lr_sym : "?", (unsigned long long)lr_off);
+    for (int i = 0; i < s->bt_count; i++) {
+        char bt_s[64];
+        fmt_addr_mod(s->bt[i], bt_s, sizeof(bt_s));
+        u64 soff = 0;
+        const char* sym = elfAddrToSymbol(&g_mods, s->bt[i], &soff);
+        if (sym)
+            nupLogf("    bt[%d] %016llx (%s) %s+0x%llx\n", i, (unsigned long long)s->bt[i], bt_s, sym, (unsigned long long)soff);
+        else
+            nupLogf("    bt[%d] %016llx (%s)\n", i, (unsigned long long)s->bt[i], bt_s);
+    }
+}
+
+static void sample_main_burst(u32 tick) {
+    if (g_main_thread_handle == INVALID_HANDLE)
+        return;
+    nupLogf("[hb] #%u MAIN 4-sample burst (200ms apart):\n", tick);
+    u64 prev_pc = 0, prev_lr = 0;
+    for (int k = 0; k < 4; k++) {
+        ThreadSample s;
+        capture_thread_sample(g_main_thread_handle, (k == 0) ? 16 : 4, &s);
+        if (k > 0 && R_SUCCEEDED(s.pause_rc) && R_SUCCEEDED(s.ctx_rc) &&
+            s.pc == prev_pc && s.lr == prev_lr) {
+            nupLogf("  main[%d] SAME pc=0x%llx lr=0x%llx (blocked)\n",
+                    k, (unsigned long long)s.pc, (unsigned long long)s.lr);
+        } else {
+            char lbl[16];
+            snprintf(lbl, sizeof(lbl), "main[%d]", k);
+            log_thread_sample(lbl, &s);
+            prev_pc = s.pc;
+            prev_lr = s.lr;
+        }
+        if (k < 3) svcSleepThread(200000000ULL);
+    }
+}
+
+static ThreadSample g_worker_samples[MAX_TRACKED_WORKERS];
+
+static void sample_workers_once(u32 tick) {
+    u32 cnt = g_worker_count;
+    if (cnt > MAX_TRACKED_WORKERS) cnt = MAX_TRACKED_WORKERS;
+    nupLogf("[hb] #%u WORKER sample (tracked=%u):\n", tick, cnt);
+    for (u32 i = 0; i < cnt; i++) {
+        capture_thread_sample(g_workers[i].handle, 6, &g_worker_samples[i]);
+    }
+    bool printed[MAX_TRACKED_WORKERS] = {};
+    for (u32 i = 0; i < cnt; i++) {
+        if (printed[i]) continue;
+        u32 group_cnt = 1;
+        for (u32 j = i + 1; j < cnt; j++) {
+            if (!printed[j] && g_worker_samples[j].pause_rc == g_worker_samples[i].pause_rc &&
+                g_worker_samples[j].ctx_rc == g_worker_samples[i].ctx_rc &&
+                g_worker_samples[j].pc == g_worker_samples[i].pc && g_worker_samples[j].lr == g_worker_samples[i].lr) {
+                printed[j] = true;
+                group_cnt++;
+            }
+        }
+        char lbl[80];
+        const char* nm = g_workers[i].name[0] ? g_workers[i].name : "?";
+        snprintf(lbl, sizeof(lbl), "worker#%u(%s x%u tid=%llu)",
+                 i, nm, group_cnt, (unsigned long long)g_workers[i].tid);
+        log_thread_sample(lbl, &g_worker_samples[i]);
+    }
+}
+
+static void sample_aov_tid_once(u32 tick) {
+    const u64 target_tid = g_aov_tid;
+    if (!target_tid) return;
+    u32 cnt = __atomic_load_n(&g_worker_count, __ATOMIC_ACQUIRE);
+    if (cnt > MAX_TRACKED_WORKERS) cnt = MAX_TRACKED_WORKERS;
+    for (u32 i = 0; i < cnt; i++) {
+        if (g_workers[i].tid == target_tid) {
+            ThreadSample s;
+            capture_thread_sample(g_workers[i].handle, 12, &s);
+            char lbl[80];
+            snprintf(lbl, sizeof(lbl), "[post-aov #%u] %s(tid=%llu)",
+                     tick, g_workers[i].name[0] ? g_workers[i].name : "?",
+                     (unsigned long long)target_tid);
+            log_thread_sample(lbl, &s);
+            return;
+        }
+    }
+}
+
+static void heartbeat_thread_fn(void* arg) {
+    (void)arg;
+    u32 post_aov_samples = 0;
+    for (u32 t = 1; t <= 120; t++) {
+        svcSleepThread(100000000ULL);
+        nupLogFlush();
+        u64 used = 0, sys_used = 0, sys_tot = 0, ns_used = 0, ns_tot = 0;
+        Result urc = svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&sys_used, InfoType_SystemResourceSizeUsed, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&sys_tot, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&ns_used, InfoType_UsedNonSystemMemorySize, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&ns_tot, InfoType_TotalNonSystemMemorySize, CUR_PROCESS_HANDLE, 0);
+        if (t <= 40 || (t % 10) == 0) {
+            ThreadSample ms;
+            capture_thread_sample(g_main_thread_handle, 4, &ms);
+            char pc_s[48], lr_s[48];
+            if (R_SUCCEEDED(ms.pause_rc) && R_SUCCEEDED(ms.ctx_rc)) {
+                fmt_addr_mod(ms.pc, pc_s, sizeof(pc_s));
+                fmt_addr_mod(ms.lr, lr_s, sizeof(lr_s));
+            } else {
+                snprintf(pc_s, sizeof(pc_s), "err");
+                snprintf(lr_s, sizeof(lr_s), "err");
+            }
+            nupLogf("[hb] #%u used=0x%llx(rc=0x%x) ns=0x%llx/0x%llx sysres=0x%llx/0x%llx files=%u workers=%u reent=%u main_pc=%s lr=%s\n",
+                    t, (unsigned long long)used, urc,
+                    (unsigned long long)ns_used, (unsigned long long)ns_tot,
+                    (unsigned long long)sys_used, (unsigned long long)sys_tot,
+                    g_open_file_count, g_worker_count, g_bad_reent_count, pc_s, lr_s);
+            static u32 logged_reents = 0;
+            u32 rc_now = g_bad_reent_count;
+            if (rc_now > 8) rc_now = 8;
+            while (logged_reents < rc_now) {
+                nupLogf("[reent] #%u caller=0x%llx\n", logged_reents,
+                        (unsigned long long)g_bad_reent_callers[logged_reents]);
+                logged_reents++;
+            }
+        }
+        if (__atomic_load_n(&g_post_aov_active, __ATOMIC_ACQUIRE) && post_aov_samples < 5) {
+            post_aov_samples++;
+            sample_aov_tid_once(t);
+            if (post_aov_samples == 1 || post_aov_samples == 3)
+                sample_workers_once(t);
+        } else if ((t == 15 || t == 30) && g_worker_count > 0) {
+            sample_workers_once(t);
+        }
+        if (t == 50) sample_main_burst(t);
+    }
+}
+
+static bool g_sdk_ex_registered = false;
+
 static void register_sdk_exception_handler(void) {
+    if (g_sdk_ex_registered)
+        return;
     typedef void (*SetUserExFn)(void (*)(void*), void*, size_t, void*);
     const u64 fn = elfFindSymbol(&g_mods, "_ZN2nn2os23SetUserExceptionHandlerEPFvPNS0_17UserExceptionInfoEEPvmS2_");
     if (fn) {
         ((SetUserExFn)(uintptr_t)fn)(on_sdk_user_exception, g_sdk_ex_stack, sizeof(g_sdk_ex_stack), g_sdk_ex_info);
+        g_sdk_ex_registered = true;
         nupLogf("[6/6] registered nn::os::SetUserExceptionHandler\n");
+    } else {
+        nupLogf("[6/6] SetUserExceptionHandler not found; scanning...\n");
+        elfLogMatchingSymbols(&g_mods, "SetUserExceptionHandler");
     }
 }
 
-static bool looks_like_ptr(u64 v) {
-    return v >= 0x8000000ULL && v < 0x8000000000ULL;
+static bool is_readable_addr(u64 addr, size_t len) {
+    if (addr < 0x10000ULL)
+        return false;
+    MemoryInfo mi = {};
+    u32 pi = 0;
+    if (R_FAILED(svcQueryMemory(&mi, &pi, addr)))
+        return false;
+    return (mi.perm & Perm_R) != 0 && (addr + len) <= (mi.addr + mi.size);
+}
+
+static void dump_hex_bytes(const char* label, u64 addr, size_t len) {
+    if (!is_readable_addr(addr, len)) {
+        nupLogf("  %s @ 0x%llx: <unreadable>\n", label, (unsigned long long)addr);
+        return;
+    }
+    const u8* p = (const u8*)(uintptr_t)addr;
+    for (size_t off = 0; off < len; off += 16) {
+        char line[96];
+        int pos = 0;
+        for (size_t j = 0; j < 16 && off + j < len; j++) {
+            static const char hx[] = "0123456789abcdef";
+            line[pos++] = hx[p[off + j] >> 4];
+            line[pos++] = hx[p[off + j] & 0xf];
+            line[pos++] = ' ';
+        }
+        line[pos++] = '|';
+        for (size_t j = 0; j < 16 && off + j < len; j++) {
+            u8 c = p[off + j];
+            line[pos++] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+        }
+        line[pos] = '\0';
+        nupLogf("  %s+0x%02zx: %s\n", label, off, line);
+    }
 }
 
 static void dump_abort_info(const char* tag, const void* info) {
-    nupLogf("!!! %s(info=%p) lr=%p\n", tag, info, __builtin_return_address(0));
-    if (!info) return;
-    const u64* q = (const u64*)info;
-    for (int i = 0; i < 10; i++) {
-        nupLogf("  [%d] = 0x%016llx\n", i, (unsigned long long)q[i]);
-    }
-    // Check if any of the first 6 pointers look like C strings (condition/func/file/msg)
-    for (int i = 0; i < 8; i++) {
-        if (looks_like_ptr(q[i])) {
-            const char* s = (const char*)(uintptr_t)q[i];
-            if (s[0] >= 0x20 && s[0] < 0x7f && s[1] >= 0x20 && s[1] < 0x7f) {
-                nupLogf("  str[%d] = '%.120s'\n", i, s);
+    char lr_s[64];
+    fmt_addr_mod((u64)(uintptr_t)__builtin_return_address(0), lr_s, sizeof(lr_s));
+    nupLogf("!!! %s(info=%p) lr=%s\n", tag, info, lr_s);
+    if (info) {
+        const u64* q = (const u64*)info;
+        for (int i = 0; i < 10; i++) {
+            char sym_s[64];
+            fmt_addr_mod(q[i], sym_s, sizeof(sym_s));
+            nupLogf("  [%d] = 0x%016llx (%s)\n", i, (unsigned long long)q[i], sym_s);
+        }
+        for (int i = 0; i < 8; i++) {
+            if (is_readable_addr(q[i], 4)) {
+                const char* s = (const char*)(uintptr_t)q[i];
+                if (s[0] >= 0x20 && s[0] < 0x7f && s[1] >= 0x20 && s[1] < 0x7f) {
+                    nupLogf("  str[%d] = '%.120s'\n", i, s);
+                }
             }
         }
+        dump_hex_bytes("info[1]", q[1], 0x40);
+        if (q[2] != q[1])
+            dump_hex_bytes("info[2]", q[2], 0x20);
     }
+    // Walk AArch64 frame pointer chain
+    u64* fp = (u64*)__builtin_frame_address(0);
+    for (int i = 0; i < 24 && fp; i++) {
+        if (!is_readable_addr((u64)(uintptr_t)fp, 16))
+            break;
+        u64 lr = fp[1];
+        u64* nx = (u64*)(uintptr_t)fp[0];
+        char bt_s[64];
+        fmt_addr_mod(lr, bt_s, sizeof(bt_s));
+        u64 sym_off = 0;
+        const char* sym = elfAddrToSymbol(&g_mods, lr, &sym_off);
+        if (sym)
+            nupLogf("  bt[%d] %016llx (%s) %s+0x%llx\n", i, (unsigned long long)lr, bt_s, sym, (unsigned long long)sym_off);
+        else
+            nupLogf("  bt[%d] %016llx (%s)\n", i, (unsigned long long)lr, bt_s);
+        if (!nx || nx <= fp || (u64)(uintptr_t)nx - (u64)(uintptr_t)fp > 0x100000ULL)
+            break;
+        fp = nx;
+    }
+}
+
+void nupLogBacktrace(const char* tag, u64 caller, u64 arg0, u64 arg1) {
+    u64 tid = 0;
+    svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+    char lr_s[64];
+    fmt_addr_mod(caller, lr_s, sizeof(lr_s));
+    u64 lr_off = 0;
+    const char* lr_sym = elfAddrToSymbol(&g_mods, caller, &lr_off);
+    nupLogf("!!! HOOKED %s tid=%llu caller=%s (%s+0x%llx) arg0=0x%llx arg1=0x%llx\n",
+            tag, (unsigned long long)tid, lr_s, lr_sym ? lr_sym : "?",
+            (unsigned long long)lr_off, (unsigned long long)arg0, (unsigned long long)arg1);
+    u64* fp = (u64*)__builtin_frame_address(0);
+    for (int i = 0; i < 20 && fp; i++) {
+        if (!is_readable_addr((u64)(uintptr_t)fp, 16))
+            break;
+        u64 lr = fp[1];
+        u64* nx = (u64*)(uintptr_t)fp[0];
+        char bt_s[64];
+        fmt_addr_mod(lr, bt_s, sizeof(bt_s));
+        u64 sym_off = 0;
+        const char* sym = elfAddrToSymbol(&g_mods, lr, &sym_off);
+        if (sym)
+            nupLogf("  bt[%d] %016llx (%s) %s+0x%llx\n", i, (unsigned long long)lr, bt_s, sym, (unsigned long long)sym_off);
+        else
+            nupLogf("  bt[%d] %016llx (%s)\n", i, (unsigned long long)lr, bt_s);
+        if (!nx || nx <= fp || (u64)(uintptr_t)nx - (u64)(uintptr_t)fp > 0x100000ULL)
+            break;
+        fp = nx;
+    }
+    nupLogFlush();
 }
 
 static void on_abort_observer(const void* info) {
@@ -251,23 +626,46 @@ static void on_sdk_abort_observer(const void* info) {
     dump_abort_info("SdkAbortObserver", info);
 }
 
+static bool g_abort_observers_registered = false;
+
 static void register_sdk_abort_observers(void) {
+    if (g_abort_observers_registered)
+        return;
+    g_abort_observers_registered = true;
     typedef void (*InitObsFn)(void*, void (*)(const void*));
     typedef void (*RegObsFn)(void*);
     const u64 init_app = elfFindSymbol(&g_mods, "_ZN2nn4diag29InitializeAbortObserverHolderEPNS0_19AbortObserverHolderEPFvRKNS0_9AbortInfoEE");
     const u64 reg_app = elfFindSymbol(&g_mods, "_ZN2nn4diag21RegisterAbortObserverEPNS0_19AbortObserverHolderE");
     const u64 init_sdk = elfFindSymbol(&g_mods, "_ZN2nn4diag32InitializeSdkAbortObserverHolderEPNS0_22SdkAbortObserverHolderEPFvRKNS0_12SdkAbortInfoEE");
     const u64 reg_sdk = elfFindSymbol(&g_mods, "_ZN2nn4diag24RegisterSdkAbortObserverEPNS0_22SdkAbortObserverHolderE");
+    bool any_missing = false;
     if (init_app && reg_app) {
         ((InitObsFn)(uintptr_t)init_app)(g_abort_holder, on_abort_observer);
         ((RegObsFn)(uintptr_t)reg_app)(g_abort_holder);
         nupLogf("[6/6] registered nn::diag::AbortObserver\n");
+    } else {
+        any_missing = true;
     }
     if (init_sdk && reg_sdk) {
         ((InitObsFn)(uintptr_t)init_sdk)(g_sdk_abort_holder, on_sdk_abort_observer);
         ((RegObsFn)(uintptr_t)reg_sdk)(g_sdk_abort_holder);
         nupLogf("[6/6] registered nn::diag::SdkAbortObserver\n");
+    } else {
+        any_missing = true;
     }
+    if (any_missing) {
+        nupLogf("[6/6] AbortObserver symbol(s) missing; scanning...\n");
+        elfLogMatchingSymbols(&g_mods, "AbortObserver");
+    }
+}
+
+void nupOnBeforeNninitStartup(void) {
+    register_sdk_exception_handler();
+}
+
+void nupOnBeforeNnMain(void) {
+    register_sdk_exception_handler();
+    register_sdk_abort_observers();
 }
 
 static void cb_notify_exception_ready(void) {
@@ -276,7 +674,7 @@ static void cb_notify_exception_ready(void) {
 
 static void cb_call_initializers(void) {
     nupLogf("[6/6] nn::init::Start -> callInitializers\n");
-    elfRunInitArrays(&g_mods, NULL);
+    elfRunInitArrays(&g_mods, register_sdk_abort_observers);
     nupLogf("[6/6] callInitializers done -> entering nnMain\n");
 }
 
@@ -284,9 +682,106 @@ static void cb_call_finalizers(void) {
     nupLogf("[6/6] nn::init::Start -> callFinalizers\n");
 }
 
+static void dump_latest_erpt(Handle hen_sm) {
+    Service r = {};
+    Result rc = smGetService(&r, "erpt:r");
+    if (R_FAILED(rc) && hen_sm != INVALID_HANDLE) {
+        const SmServiceName enc = smEncodeName("erpt:r");
+        Service proxy = {};
+        serviceCreate(&proxy, hen_sm);
+        proxy.own_handle = 0;
+        Handle h = INVALID_HANDLE;
+        rc = serviceDispatchIn(&proxy, 1, enc,
+            .out_handle_attrs = {SfOutHandleAttr_HipcMove},
+            .out_handles = &h);
+        if (R_SUCCEEDED(rc) && h != INVALID_HANDLE)
+            serviceCreate(&r, h);
+    }
+    if (R_FAILED(rc)) {
+        nupLogf("[erpt] erpt:r open failed: 0x%x\n", rc);
+        return;
+    }
+    Service mgr = {};
+    rc = serviceDispatch(&r, 1, .out_num_objects = 1, .out_objects = &mgr);
+    if (R_FAILED(rc)) {
+        nupLogf("[erpt] manager failed: 0x%x\n", rc);
+        serviceClose(&r);
+        return;
+    }
+    static u8 list[0x15E8];
+    const u32 type = 2;
+    memset(list, 0, sizeof(list));
+    rc = serviceDispatchIn(&mgr, 0, type,
+        .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
+        .buffers = {{list, sizeof(list)}});
+    if (R_FAILED(rc)) {
+        nupLogf("[erpt] list failed: 0x%x\n", rc);
+        serviceClose(&mgr);
+        serviceClose(&r);
+        return;
+    }
+    const u32 count = *(const u32*)list;
+    nupLogf("[erpt] %u crash report(s) available\n", count);
+    if (count > 0) {
+        Service rep = {};
+        if (R_SUCCEEDED(serviceDispatch(&r, 0, .out_num_objects = 1, .out_objects = &rep))) {
+            struct { u8 id[20]; } in;
+            memcpy(in.id, list + 8 + 4, 20);
+            if (R_SUCCEEDED(serviceDispatchIn(&rep, 0, in))) {
+                static u8 buf[0x10000];
+                fsFsDeleteFile(&g_sd, "/kaihen/last_erpt.bin");
+                fsFsCreateFile(&g_sd, "/kaihen/last_erpt.bin", 0, 0);
+                FsFile ef = {};
+                const bool f_ok = R_SUCCEEDED(fsFsOpenFile(&g_sd, "/kaihen/last_erpt.bin",
+                                                           FsOpenMode_Write | FsOpenMode_Append, &ef));
+                s64 pos = 0;
+                bool code_logged = false;
+                for (u32 chunk = 0; chunk < 16; chunk++) {
+                    u32 got = 0;
+                    if (R_FAILED(serviceDispatchOut(&rep, 1, got,
+                            .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
+                            .buffers = {{buf, sizeof(buf)}})) || got == 0)
+                        break;
+                    if (f_ok) {
+                        fsFileWrite(&ef, pos, buf, got, FsWriteOption_Flush);
+                        pos += got;
+                    }
+                    if (!code_logged) {
+                        for (u32 at = 0; at + 24 < got; at++) {
+                            if (memcmp(buf + at, "ErrorCode", 9) == 0 && (buf[at + 9] & 0xE0) == 0xA0) {
+                                u32 len = buf[at + 9] & 31;
+                                char code[32] = {};
+                                memcpy(code, buf + at + 10, len < 31 ? len : 31);
+                                nupLogf("[erpt] latest ErrorCode='%s' (dumped %lld bytes to /kaihen/last_erpt.bin)\n",
+                                        code, (long long)pos);
+                                code_logged = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (f_ok) {
+                    fsFileFlush(&ef);
+                    fsFileClose(&ef);
+                    fsFsCommit(&g_sd);
+                }
+                if (!code_logged)
+                    nupLogf("[erpt] dumped %lld bytes to /kaihen/last_erpt.bin\n", (long long)pos);
+                serviceDispatch(&rep, 4);
+            }
+            serviceClose(&rep);
+        }
+    }
+    serviceClose(&mgr);
+    serviceClose(&r);
+}
+
 static Result launch_nup(const NupEntry* entry, bool headless) {
+    g_abort_observers_registered = false;
+    g_sdk_ex_registered = false;
+    g_worker_count = 0;
     nupLogInit(&g_sd, "/kaihen/nup-loader.log");
-    nupLogf("=== nup-loader [build=0324-clean] (%s): %s (tid=%016llx) ===\n",
+    nupLogf("=== nup-loader [build=0325-feio9] (%s): %s (tid=%016llx) ===\n",
             headless ? "headless" : "ui",
             entry->path, (unsigned long long)entry->title_id);
 
@@ -306,6 +801,7 @@ static Result launch_nup(const NupEntry* entry, bool headless) {
         serviceClose(&hen);
     }
     nupLogf("[1/6] hen_sm=%s\n", hen_sm != INVALID_HANDLE ? "ready" : "unavailable");
+    dump_latest_erpt(hen_sm);
     if (!headless) {
         printf("  [1/6] HEN SM proxy: %s\n", hen_sm != INVALID_HANDLE ? "ready" : "unavailable");
         consoleUpdate(NULL);
@@ -358,7 +854,7 @@ static Result launch_nup(const NupEntry* entry, bool headless) {
     }
 
     if (!headless) { printf("  [4/6] Relocating %u modules & hooking nn::fs / nn::sm...\n", g_mods.count); consoleUpdate(NULL); }
-    hooksInit(&g_nup, hen_sm);
+    hooksInit(&g_nup, &g_sd, entry->title_id, hen_sm);
     u32 unresolved = 0;
     rc = elfRelocateAll(&g_mods, hooksResolve, &unresolved);
     if (R_FAILED(rc)) {
@@ -387,7 +883,60 @@ static Result launch_nup(const NupEntry* entry, bool headless) {
     } else {
         nupLogf("[5/6] headless handoff (console/vi/nv/hid never initialized), closing applet\n");
     }
+    // Switch 1 titles request "nvdrv" via sm::GetServiceHandle, which does not
+    // exist in Switch 2's sm (it blocks forever). On Switch 2, nvdrv is delegated
+    // through AM -> GSV1 -> gsvOpenNvServices, so pre-open it before appletExit().
+    if ((entry->title_id >> 56) == 0x01) {
+        Result gsv_rc = gsvInitialize();
+        Handle nv_h = INVALID_HANDLE;
+        Result nv_rc = R_SUCCEEDED(gsv_rc) ? gsvOpenNvServices(&nv_h) : gsv_rc;
+        nupLogf("[5/6] Switch1 GSV nvservices: gsv=0x%x nv=0x%x h=0x%x\n", gsv_rc, nv_rc, nv_h);
+        if (R_SUCCEEDED(nv_rc) && nv_h != INVALID_HANDLE)
+            hooksSetNvHandle(nv_h);
+        // gsvInitialize() calls appletInitialize(), incrementing the applet refcount.
+        // Drop that extra ref so the appletExit() below closes libnx's appletOE session cleanly!
+        if (R_SUCCEEDED(gsv_rc))
+            appletExit();
+    }
+
     appletExit();
+
+    // Log host process identity & thread/memory capabilities before handoff
+    {
+        u64 cm = 0, pm = 0, used = 0, tot = 0, pid = 0, sys_tot = 0, sys_used = 0, is_app = 0;
+        u64 sr_a = 0, sr_s = 0, al_a = 0, al_s = 0;
+        svcGetInfo(&cm, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&pm, InfoType_PriorityMask, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&tot, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&pid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&sys_tot, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&sys_used, InfoType_SystemResourceSizeUsed, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&is_app, InfoType_IsApplication, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&sr_a, InfoType_StackRegionAddress, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&sr_s, InfoType_StackRegionSize, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&al_a, InfoType_AliasRegionAddress, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&al_s, InfoType_AliasRegionSize, CUR_PROCESS_HANDLE, 0);
+        nupLogf("[5/6] host pid=%016llx is_app=%llu cm=0x%llx pm=0x%llx mem=0x%llx/0x%llx sysres=0x%llx/0x%llx\n",
+                (unsigned long long)pid, (unsigned long long)is_app,
+                (unsigned long long)cm, (unsigned long long)pm,
+                (unsigned long long)used, (unsigned long long)tot,
+                (unsigned long long)sys_used, (unsigned long long)sys_tot);
+        nupLogf("[5/6] regions stack=[0x%llx+0x%llx] alias=[0x%llx+0x%llx]\n",
+                (unsigned long long)sr_a, (unsigned long long)sr_s,
+                (unsigned long long)al_a, (unsigned long long)al_s);
+    }
+
+    // Start unconditional liveness heartbeat before heap shrink so we can
+    // distinguish a hang/deadlock from a process crash or console freeze.
+    {
+        g_main_thread_handle = envGetMainThreadHandle();
+        Result hb_rc = threadCreate(&g_hb_thread, heartbeat_thread_fn, NULL,
+                                    g_hb_stack, sizeof(g_hb_stack), 0x20, -2);
+        if (R_SUCCEEDED(hb_rc))
+            hb_rc = threadStart(&g_hb_thread);
+        nupLogf("[5/6] heartbeat thread start -> 0x%x\n", hb_rc);
+    }
 
     // Release hbloader's huge heap override back to the OS so the game's
     // virtual-address-memory / AllocateMemoryPages calls have ~8.6 GiB free!

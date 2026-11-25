@@ -30,8 +30,16 @@ typedef struct {
     const void* jmprel;
     u64 pltrelsz;
     u64 init_fn;
+    u64 fini_fn;
     const u64* init_array;
     u64 init_arraysz;
+    u64 mod0_off;
+    u64 dynamic_off;
+    u64 module_object_off;
+    u64 sysv_hash_off;
+    u64 gnu_hash_off;
+    u64 pltgot_off;
+    u64 relacount;
 } LoadedModule;
 
 typedef struct {
@@ -45,4 +53,6 @@ Result elfLoadNupModules(ModuleSet* set, NupArchive* nup,
                          const NupFileInfo* exefs, u32 exefs_count);
 Result elfRelocateAll(ModuleSet* set, SymbolHookFn hook_fn, u32* out_unresolved);
 u64 elfFindSymbol(const ModuleSet* set, const char* name);
+const char* elfAddrToSymbol(const ModuleSet* set, u64 addr, u64* out_off);
+void elfLogMatchingSymbols(const ModuleSet* set, const char* substr);
 void elfRunInitArrays(const ModuleSet* set, void (*after_sdk_cb)(void));

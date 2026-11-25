@@ -7,7 +7,6 @@
 #include "../../common/package.hpp"
 #include "../../common/loader_gate.hpp"
 #include "game_trace.hpp"
-#include "redirects.hpp"
 #include "donor_build.hpp"
 
 using GameMemory = ounce::RetainedMemory<ounce::MemoryWriter::RoProcess>;
@@ -71,12 +70,14 @@ class GameArm {
     Result pollProcessExit();
     Result pollSwitch1Refusal();
     void endLaunch();
+    void resetAfterFault();
+    Result recoverFault();
     Result restoreGate(Result result, State on_success = State::WaitProcess);
     void resumeAfterRestore(State target);
     Result inspectGameRequest(const u8 request[ounce::LoaderRequestSize], bool& game_mount,
                               u64& title, u8& storage, u8& attributes) const;
     Result initializeInput();
-    InputChoice sampleArm(bool& redirect_arm);
+    InputChoice sampleArm();
     void fault(Result result);
 
     HenGameConfig configuration_ = {};
@@ -90,7 +91,6 @@ class GameArm {
     Handle filesystem_root_ = INVALID_HANDLE;
     Handle loader_root_ = INVALID_HANDLE;
     ounce::DomainMountConfig current_mount_ = {};
-    RedirectTable redirects_;
     std::optional<GameMemory> memory_;
     std::optional<GamePackage> package_;
     std::optional<GameGate> gate_;
@@ -107,7 +107,6 @@ class GameArm {
     bool first_closed_ = false;
     bool input_ready_ = false;
     u64 active_title_ = 0;
-    bool arm_redirect_ = false;
     u8 active_storage_ = 0;
     bool configured_ = false;
     bool bootstrap_restore_pending_ = false;
@@ -129,8 +128,7 @@ class GameArm {
     /// When pollSwitch1Refusal next looks for that code mount.
     u64 refusal_next_tick_ = 0;
     u64 wait_process_tick_ = 0;
-    bool observing_ = false;
-    u64 observe_deadline_ = 0;
+    u64 wait_request_tick_ = 0;
     u32 capture_attempts_ = 0;
     u64 capture_next_tick_ = 0;
     Result recovery_primary_result_ = 0;

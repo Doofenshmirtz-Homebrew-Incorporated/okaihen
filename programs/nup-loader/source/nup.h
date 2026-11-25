@@ -17,25 +17,42 @@ typedef struct {
 } NupFileInfo;
 
 typedef struct {
-    u32 u0;
-    u32 u1;
+    u64 title_id;
+    u32 root_dir_idx;
+    u32 exefs_dir_idx;
+    u32 romfs_dir_idx;
+    u32 version;
+    u64 kind;
+    u64 data_off;
+    u64 data_size;
+    u64 reserved[2];
+} NupPartEntry;
+
+_Static_assert(sizeof(NupPartEntry) == 0x40, "NupPartEntry size");
+
+typedef struct {
     u32 name_off;
     u32 name_len;
     u32 first_child;
     u32 child_count;
+    u32 reserved0;
+    u32 reserved1;
 } NupDirEntry;
 
+_Static_assert(sizeof(NupDirEntry) == 0x18, "NupDirEntry size");
+
 typedef struct {
-    u32 u0;
-    u32 u1;
     u32 name_off;
     u32 name_len;
     u64 size;
     u64 data_off;
     u64 size2;
     u8 sha256[32];
-    u64 reserved;
+    u64 reserved0;
+    u64 reserved1;
 } NupFileEntry;
+
+_Static_assert(sizeof(NupFileEntry) == 0x50, "NupFileEntry size");
 
 typedef struct {
     volatile int locked;
@@ -115,8 +132,127 @@ static inline Result nupRawFsOpenDir(FsFileSystem* fs, const char* path, u32 mod
         .out_objects = &out->s);
 }
 
+static inline Result nupRawFileFlush(FsFile* f) {
+    return serviceDispatch(&f->s, 2);
+}
+
+static inline Result nupRawFileSetSize(FsFile* f, s64 size) {
+    return serviceDispatchIn(&f->s, 3, size);
+}
+
 static inline Result nupRawFileGetSize(FsFile* f, s64* out_size) {
     return serviceDispatchOut(&f->s, 4, *out_size);
+}
+
+static inline Result nupRawFsCreateFile(FsFileSystem* fs, const char* path, s64 size, u32 option) {
+    char pbuf[FS_MAX_PATH];
+    memset(pbuf, 0, sizeof(pbuf));
+    strncpy(pbuf, path, sizeof(pbuf) - 1);
+    const struct {
+        u32 option;
+        u32 pad;
+        s64 size;
+    } in = { option, 0, size };
+    return serviceDispatchIn(&fs->s, 0, in,
+        .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In },
+        .buffers = { { pbuf, FS_MAX_PATH } });
+}
+
+static inline Result nupRawFsDeleteFile(FsFileSystem* fs, const char* path) {
+    char pbuf[FS_MAX_PATH];
+    memset(pbuf, 0, sizeof(pbuf));
+    strncpy(pbuf, path, sizeof(pbuf) - 1);
+    return serviceDispatch(&fs->s, 1,
+        .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In },
+        .buffers = { { pbuf, FS_MAX_PATH } });
+}
+
+static inline Result nupRawFsCreateDir(FsFileSystem* fs, const char* path) {
+    char pbuf[FS_MAX_PATH];
+    memset(pbuf, 0, sizeof(pbuf));
+    strncpy(pbuf, path, sizeof(pbuf) - 1);
+    return serviceDispatch(&fs->s, 2,
+        .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In },
+        .buffers = { { pbuf, FS_MAX_PATH } });
+}
+
+static inline Result nupRawFsDeleteDir(FsFileSystem* fs, const char* path) {
+    char pbuf[FS_MAX_PATH];
+    memset(pbuf, 0, sizeof(pbuf));
+    strncpy(pbuf, path, sizeof(pbuf) - 1);
+    return serviceDispatch(&fs->s, 3,
+        .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In },
+        .buffers = { { pbuf, FS_MAX_PATH } });
+}
+
+static inline Result nupRawFsDeleteDirRec(FsFileSystem* fs, const char* path) {
+    char pbuf[FS_MAX_PATH];
+    memset(pbuf, 0, sizeof(pbuf));
+    strncpy(pbuf, path, sizeof(pbuf) - 1);
+    return serviceDispatch(&fs->s, 4,
+        .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In },
+        .buffers = { { pbuf, FS_MAX_PATH } });
+}
+
+static inline Result nupRawFsRenameFile(FsFileSystem* fs, const char* cur_path, const char* new_path) {
+    char p1[FS_MAX_PATH], p2[FS_MAX_PATH];
+    memset(p1, 0, sizeof(p1));
+    memset(p2, 0, sizeof(p2));
+    strncpy(p1, cur_path, sizeof(p1) - 1);
+    strncpy(p2, new_path, sizeof(p2) - 1);
+    return serviceDispatch(&fs->s, 5,
+        .buffer_attrs = {
+            SfBufferAttr_HipcPointer | SfBufferAttr_In,
+            SfBufferAttr_HipcPointer | SfBufferAttr_In,
+        },
+        .buffers = {
+            { p1, FS_MAX_PATH },
+            { p2, FS_MAX_PATH },
+        });
+}
+
+static inline Result nupRawFsRenameDir(FsFileSystem* fs, const char* cur_path, const char* new_path) {
+    char p1[FS_MAX_PATH], p2[FS_MAX_PATH];
+    memset(p1, 0, sizeof(p1));
+    memset(p2, 0, sizeof(p2));
+    strncpy(p1, cur_path, sizeof(p1) - 1);
+    strncpy(p2, new_path, sizeof(p2) - 1);
+    return serviceDispatch(&fs->s, 6,
+        .buffer_attrs = {
+            SfBufferAttr_HipcPointer | SfBufferAttr_In,
+            SfBufferAttr_HipcPointer | SfBufferAttr_In,
+        },
+        .buffers = {
+            { p1, FS_MAX_PATH },
+            { p2, FS_MAX_PATH },
+        });
+}
+
+static inline Result nupRawFsGetFreeSpace(FsFileSystem* fs, const char* path, s64* out_size) {
+    char pbuf[FS_MAX_PATH];
+    memset(pbuf, 0, sizeof(pbuf));
+    strncpy(pbuf, path, sizeof(pbuf) - 1);
+    return serviceDispatchOut(&fs->s, 11, *out_size,
+        .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In },
+        .buffers = { { pbuf, FS_MAX_PATH } });
+}
+
+static inline Result nupRawFsGetTotalSpace(FsFileSystem* fs, const char* path, s64* out_size) {
+    char pbuf[FS_MAX_PATH];
+    memset(pbuf, 0, sizeof(pbuf));
+    strncpy(pbuf, path, sizeof(pbuf) - 1);
+    return serviceDispatchOut(&fs->s, 12, *out_size,
+        .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In },
+        .buffers = { { pbuf, FS_MAX_PATH } });
+}
+
+static inline Result nupRawFsCleanDirRec(FsFileSystem* fs, const char* path) {
+    char pbuf[FS_MAX_PATH];
+    memset(pbuf, 0, sizeof(pbuf));
+    strncpy(pbuf, path, sizeof(pbuf) - 1);
+    return serviceDispatch(&fs->s, 13,
+        .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In },
+        .buffers = { { pbuf, FS_MAX_PATH } });
 }
 
 static inline Result nupRawDirRead(FsDir* d, s64* out_cnt, FsDirectoryEntry* buf, u64 max_cnt) {
@@ -132,6 +268,7 @@ static inline Result nupRawDirGetEntryCount(FsDir* d, s64* out_cnt) {
 typedef struct {
     bool is_raw;
     FsFileSystem* raw_sd;
+    char raw_app_root[0x300];
     char raw_root[0x300];
 
     FsFile file;
@@ -140,6 +277,7 @@ typedef struct {
 
     u64 toc_off;
     u64 toc_size;
+    u32 part_count;
     u64 dir_count;
     u64 file_count;
     u64 str_off;
@@ -147,13 +285,18 @@ typedef struct {
     u64 title_id;
 
     u8* toc_buf;
+    const NupPartEntry* parts;
     const NupDirEntry* dirs;
     const NupFileEntry* files;
     const u32* children;
     const char* strings;
     u32 romfs_dir_idx;
     bool has_romfs;
+    u32 dlc_dir_idx;
+    bool has_dlc;
 } NupArchive;
+
+const char* nupLastProbeError(void);
 
 bool nupProbe(FsFileSystem* sd, const char* path, u64* out_title_id,
               NupFileInfo* out_exefs, u32* out_exefs_count);
@@ -162,6 +305,8 @@ bool nupProbeRaw(FsFileSystem* sd, const char* dir_path, u64* out_title_id,
 Result nupOpenFull(NupArchive* nup, FsFileSystem* sd, const char* path);
 Result nupOpenRaw(NupArchive* nup, FsFileSystem* sd, const char* dir_path);
 void nupClose(NupArchive* nup);
+bool nupLookupInDir(const NupArchive* nup, u32 root_dir_idx, const char* rel_path,
+                    bool* out_is_dir, u32* out_idx);
 bool nupLookupRomfs(const NupArchive* nup, const char* rel_path,
                     bool* out_is_dir, u32* out_idx);
 Result nupReadFile(NupArchive* nup, u32 file_idx, s64 offset, void* dst,

@@ -28,11 +28,10 @@ enum GameTracePoint : u32 {
     GameTracePoint_PolicyCaptured = 50,
     GameTracePoint_PolicyCaptureFailed = 51,
     GameTracePoint_LaunchTimeout = 52,
-    GameTracePoint_ObserveStart = 53,
-    GameTracePoint_ObserveEnd = 54,
     GameTracePoint_DonorBuildStarted = 55,
     GameTracePoint_DonorBuilt = 56,
     GameTracePoint_DonorBuildFailed = 57,
+    GameTracePoint_FaultRecovered = 58,
     GameTracePoint_Fault = 0xff,
 };
 

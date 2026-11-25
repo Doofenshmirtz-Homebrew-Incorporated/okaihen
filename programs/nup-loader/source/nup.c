@@ -33,77 +33,186 @@ static bool parse_npdm_title(const u8* buf, size_t len, u64* out_id) {
     return false;
 }
 
-bool nupProbe(FsFileSystem* sd, const char* path, u64* out_title_id,
-              NupFileInfo* out_exefs, u32* out_exefs_count) {
-    if (out_exefs_count)
-        *out_exefs_count = 0;
-    FsFile file = {};
-    if (R_FAILED(fsFsOpenFile(sd, path, FsOpenMode_Read, &file)))
+static char g_probe_err[128] = {};
+
+const char* nupLastProbeError(void) {
+    return g_probe_err;
+}
+
+static bool find_exefs_dir_rec(FsFile* file, u64 dir_base, u64 dir_count,
+                               u64 child_base, u64 str_base, u64 str_size,
+                               const NupDirEntry* cur, int depth,
+                               NupDirEntry* out_exefs) {
+    if (depth > 3)
         return false;
-
-    bool ok = false;
-    u8 hdr[0x80];
-    u8 toc_hdr[0x68];
-    if (!read_exact(&file, 0, hdr, sizeof(hdr)) || memcmp(hdr, "NUP\x01", 4) != 0)
-        goto done;
-
-    u64 toc_off = 0, toc_size = 0;
-    memcpy(&toc_off, hdr + 0x08, 8);
-    memcpy(&toc_size, hdr + 0x10, 8);
-    if (toc_size < sizeof(toc_hdr) + sizeof(NupDirEntry))
-        goto done;
-
-    if (!read_exact(&file, toc_off, toc_hdr, sizeof(toc_hdr)) ||
-        memcmp(toc_hdr, "TOC\x01", 4) != 0)
-        goto done;
-
-    u64 dir_count = 0, file_count = 0, str_off = 0, str_size = 0, toc_title = 0;
-    memcpy(&dir_count, toc_hdr + 0x08, 8);
-    memcpy(&file_count, toc_hdr + 0x10, 8);
-    memcpy(&str_off, toc_hdr + 0x18, 8);
-    memcpy(&str_size, toc_hdr + 0x20, 8);
-    memcpy(&toc_title, toc_hdr + 0x30, 8);
-    if (dir_count < 2 || file_count < 2 || str_off > toc_size || str_size > toc_size - str_off)
-        goto done;
-
-    const u64 dir_base = toc_off + 0x68;
-    const u64 file_base = dir_base + dir_count * sizeof(NupDirEntry);
-    const u64 total_children = dir_count + file_count - 1;
-    if (total_children * 4 > str_off)
-        goto done;
-    const u64 child_base = toc_off + str_off - total_children * 4;
-    const u64 str_base = toc_off + str_off;
-    if (child_base < file_base + file_count * sizeof(NupFileEntry))
-        goto done;
-
-    NupDirEntry root = {};
-    if (!read_exact(&file, dir_base, &root, sizeof(root)))
-        goto done;
-
-    bool found_exefs = false;
-    NupDirEntry exefs_dir = {};
-    const u32 scan = root.child_count < 64 ? root.child_count : 64;
+    const u32 scan = cur->child_count < 64 ? cur->child_count : 64;
     for (u32 i = 0; i < scan; i++) {
         u32 node = 0;
-        if (!read_exact(&file, child_base + (u64)(root.first_child + i) * 4, &node, 4))
+        if (!read_exact(file, child_base + (u64)(cur->first_child + i) * 4, &node, 4))
             break;
         if (node >= dir_count)
             continue;
         NupDirEntry d = {};
-        if (!read_exact(&file, dir_base + (u64)node * sizeof(NupDirEntry), &d, sizeof(d)))
+        if (!read_exact(file, dir_base + (u64)node * sizeof(NupDirEntry), &d, sizeof(d)))
             continue;
         if (d.name_len == 5 && (u64)d.name_off + 5 <= str_size) {
             char name[5];
-            if (read_exact(&file, str_base + d.name_off, name, 5) &&
+            if (read_exact(file, str_base + d.name_off, name, 5) &&
                 memcmp(name, "exefs", 5) == 0) {
-                exefs_dir = d;
-                found_exefs = true;
-                break;
+                *out_exefs = d;
+                return true;
             }
         }
     }
-    if (!found_exefs || exefs_dir.child_count < 2)
+    if (depth < 3) {
+        for (u32 i = 0; i < scan; i++) {
+            u32 node = 0;
+            if (!read_exact(file, child_base + (u64)(cur->first_child + i) * 4, &node, 4))
+                break;
+            if (node >= dir_count)
+                continue;
+            NupDirEntry d = {};
+            if (!read_exact(file, dir_base + (u64)node * sizeof(NupDirEntry), &d, sizeof(d)))
+                continue;
+            if (find_exefs_dir_rec(file, dir_base, dir_count, child_base,
+                                   str_base, str_size, &d, depth + 1, out_exefs))
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool find_named_dir_rec(const NupArchive* nup, u32 cur_idx, const char* target,
+                               int depth, u32* out_idx) {
+    if (depth > 3 || cur_idx >= nup->dir_count)
+        return false;
+    const size_t tlen = strlen(target);
+    const NupDirEntry* d = &nup->dirs[cur_idx];
+    for (u32 i = 0; i < d->child_count; i++) {
+        const u32 node = nup->children[d->first_child + i];
+        if (node >= nup->dir_count)
+            continue;
+        const NupDirEntry* cd = &nup->dirs[node];
+        if (cd->name_len == tlen && memcmp(nup->strings + cd->name_off, target, tlen) == 0) {
+            *out_idx = node;
+            return true;
+        }
+    }
+    if (depth < 3) {
+        for (u32 i = 0; i < d->child_count; i++) {
+            const u32 node = nup->children[d->first_child + i];
+            if (node >= nup->dir_count)
+                continue;
+            if (find_named_dir_rec(nup, node, target, depth + 1, out_idx))
+                return true;
+        }
+    }
+    return false;
+}
+
+bool nupProbe(FsFileSystem* sd, const char* path, u64* out_title_id,
+              NupFileInfo* out_exefs, u32* out_exefs_count) {
+    g_probe_err[0] = '\0';
+    if (out_exefs_count)
+        *out_exefs_count = 0;
+    FsFile file = {};
+    Result rc = fsFsOpenFile(sd, path, FsOpenMode_Read, &file);
+    if (R_FAILED(rc)) {
+        snprintf(g_probe_err, sizeof(g_probe_err), "open failed 0x%x", rc);
+        return false;
+    }
+
+    bool ok = false;
+    u8 hdr[0x80];
+    u8 toc_hdr[0x30];
+    if (!read_exact(&file, 0, hdr, sizeof(hdr))) {
+        snprintf(g_probe_err, sizeof(g_probe_err), "hdr read failed");
         goto done;
+    }
+    if (memcmp(hdr, "NUP\x01", 4) != 0) {
+        snprintf(g_probe_err, sizeof(g_probe_err), "bad magic %02x%02x%02x%02x",
+                 hdr[0], hdr[1], hdr[2], hdr[3]);
+        goto done;
+    }
+
+    u64 toc_off = 0, toc_size = 0;
+    memcpy(&toc_off, hdr + 0x08, 8);
+    memcpy(&toc_size, hdr + 0x10, 8);
+    if (toc_size < sizeof(toc_hdr) + sizeof(NupPartEntry) + sizeof(NupDirEntry)) {
+        snprintf(g_probe_err, sizeof(g_probe_err), "toc_size too small (%llu)", (unsigned long long)toc_size);
+        goto done;
+    }
+
+    if (!read_exact(&file, toc_off, toc_hdr, sizeof(toc_hdr))) {
+        snprintf(g_probe_err, sizeof(g_probe_err), "toc read failed off=0x%llx", (unsigned long long)toc_off);
+        goto done;
+    }
+    if (memcmp(toc_hdr, "TOC\x01", 4) != 0) {
+        snprintf(g_probe_err, sizeof(g_probe_err), "bad toc magic %02x%02x%02x%02x",
+                 toc_hdr[0], toc_hdr[1], toc_hdr[2], toc_hdr[3]);
+        goto done;
+    }
+
+    u32 part_count = 0;
+    u64 dir_count = 0, file_count = 0, str_off = 0, str_size = 0;
+    memcpy(&part_count, toc_hdr + 0x04, 4);
+    memcpy(&dir_count, toc_hdr + 0x08, 8);
+    memcpy(&file_count, toc_hdr + 0x10, 8);
+    memcpy(&str_off, toc_hdr + 0x18, 8);
+    memcpy(&str_size, toc_hdr + 0x20, 8);
+    if (part_count == 0 || part_count > 128 || dir_count < 2 || file_count < 2 ||
+        str_off > toc_size || str_size > toc_size - str_off) {
+        snprintf(g_probe_err, sizeof(g_probe_err), "bad counts p=%u d=%llu f=%llu",
+                 part_count, (unsigned long long)dir_count, (unsigned long long)file_count);
+        goto done;
+    }
+
+    const u64 part_base = toc_off + 0x30;
+    const u64 dir_base = part_base + (u64)part_count * sizeof(NupPartEntry);
+    const u64 file_base = dir_base + dir_count * sizeof(NupDirEntry);
+    const u64 child_base = file_base + file_count * sizeof(NupFileEntry);
+    const u64 str_base = toc_off + str_off;
+    if (child_base > str_base) {
+        snprintf(g_probe_err, sizeof(g_probe_err), "child_base > str_base");
+        goto done;
+    }
+
+    u64 toc_title = 0;
+    u32 exefs_idx = 0xFFFFFFFFu;
+    for (u32 pi = 0; pi < part_count; pi++) {
+        NupPartEntry pe = {};
+        if (!read_exact(&file, part_base + (u64)pi * sizeof(NupPartEntry), &pe, sizeof(pe)))
+            break;
+        if (pi == 0)
+            toc_title = pe.title_id;
+        if (pe.exefs_dir_idx < dir_count) {
+            exefs_idx = pe.exefs_dir_idx;
+            if (pe.title_id)
+                toc_title = pe.title_id;
+            break;
+        }
+    }
+
+    NupDirEntry exefs_dir = {};
+    if (exefs_idx < dir_count) {
+        if (!read_exact(&file, dir_base + (u64)exefs_idx * sizeof(NupDirEntry),
+                        &exefs_dir, sizeof(exefs_dir))) {
+            snprintf(g_probe_err, sizeof(g_probe_err), "exefs dir read failed");
+            goto done;
+        }
+    } else {
+        NupDirEntry root = {};
+        if (!read_exact(&file, dir_base, &root, sizeof(root)) ||
+            !find_exefs_dir_rec(&file, dir_base, dir_count, child_base, str_base, str_size,
+                                &root, 0, &exefs_dir)) {
+            snprintf(g_probe_err, sizeof(g_probe_err), "no exefs dir (parts=%u)", part_count);
+            goto done;
+        }
+    }
+    if (exefs_dir.child_count < 2) {
+        snprintf(g_probe_err, sizeof(g_probe_err), "exefs too few files (%u)", exefs_dir.child_count);
+        goto done;
+    }
 
     u32 count = 0;
     bool has_main = false;
@@ -139,8 +248,10 @@ bool nupProbe(FsFileSystem* sd, const char* path, u64* out_title_id,
         }
         count++;
     }
-    if (!has_main)
+    if (!has_main) {
+        snprintf(g_probe_err, sizeof(g_probe_err), "no main in exefs (cnt=%u)", count);
         goto done;
+    }
 
     if (out_title_id) {
         u64 tid = 0;
@@ -193,38 +304,51 @@ Result nupOpenFull(NupArchive* nup, FsFileSystem* sd, const char* path) {
         return MAKERESULT(Module_Libnx, LibnxError_IoError);
     }
 
+    memcpy(&nup->part_count, nup->toc_buf + 0x04, 4);
     memcpy(&nup->dir_count, nup->toc_buf + 0x08, 8);
     memcpy(&nup->file_count, nup->toc_buf + 0x10, 8);
     memcpy(&nup->str_off, nup->toc_buf + 0x18, 8);
     memcpy(&nup->str_size, nup->toc_buf + 0x20, 8);
-    memcpy(&nup->title_id, nup->toc_buf + 0x30, 8);
 
-    const u64 file_rel = 0x68 + nup->dir_count * sizeof(NupDirEntry);
-    const u64 total_children = nup->dir_count + nup->file_count - 1;
-    if (nup->dir_count < 2 || nup->str_off > nup->toc_size ||
+    const u64 dir_rel = 0x30 + (u64)nup->part_count * sizeof(NupPartEntry);
+    const u64 file_rel = dir_rel + nup->dir_count * sizeof(NupDirEntry);
+    const u64 child_rel = file_rel + nup->file_count * sizeof(NupFileEntry);
+    if (nup->part_count == 0 || nup->part_count > 128 || nup->dir_count < 2 ||
+        nup->str_off > nup->toc_size ||
         nup->str_size > nup->toc_size - nup->str_off ||
-        total_children * 4 > nup->str_off ||
-        nup->str_off - total_children * 4 < file_rel + nup->file_count * sizeof(NupFileEntry)) {
+        child_rel > nup->str_off) {
         nupClose(nup);
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     }
 
-    nup->dirs = (const NupDirEntry*)(nup->toc_buf + 0x68);
+    nup->parts = (const NupPartEntry*)(nup->toc_buf + 0x30);
+    nup->dirs = (const NupDirEntry*)(nup->toc_buf + dir_rel);
     nup->files = (const NupFileEntry*)(nup->toc_buf + file_rel);
-    nup->children = (const u32*)(nup->toc_buf + (nup->str_off - total_children * 4));
+    nup->children = (const u32*)(nup->toc_buf + child_rel);
     nup->strings = (const char*)(nup->toc_buf + nup->str_off);
 
-    const NupDirEntry* root = &nup->dirs[0];
-    for (u32 i = 0; i < root->child_count; i++) {
-        const u32 node = nup->children[root->first_child + i];
-        if (node >= nup->dir_count)
-            continue;
-        const NupDirEntry* d = &nup->dirs[node];
-        if (d->name_len == 5 && memcmp(nup->strings + d->name_off, "romfs", 5) == 0) {
-            nup->romfs_dir_idx = node;
+    nup->title_id = nup->parts[0].title_id;
+    for (u32 pi = 0; pi < nup->part_count; pi++) {
+        const NupPartEntry* pe = &nup->parts[pi];
+        if (pe->exefs_dir_idx < nup->dir_count && pe->romfs_dir_idx < nup->dir_count) {
+            nup->title_id = pe->title_id ? pe->title_id : nup->title_id;
+            nup->romfs_dir_idx = pe->romfs_dir_idx;
             nup->has_romfs = true;
             break;
         }
+    }
+    if (!nup->has_romfs) {
+        u32 rom_idx = 0;
+        if (find_named_dir_rec(nup, 0, "romfs", 0, &rom_idx)) {
+            nup->romfs_dir_idx = rom_idx;
+            nup->has_romfs = true;
+        }
+    }
+    u32 dlc_idx = 0;
+    if (find_named_dir_rec(nup, 0, "dlc", 0, &dlc_idx) ||
+        find_named_dir_rec(nup, 0, "aoc", 0, &dlc_idx)) {
+        nup->dlc_dir_idx = dlc_idx;
+        nup->has_dlc = true;
     }
     return 0;
 }
@@ -240,16 +364,16 @@ void nupClose(NupArchive* nup) {
     }
 }
 
-bool nupLookupRomfs(const NupArchive* nup, const char* rel_path,
+bool nupLookupInDir(const NupArchive* nup, u32 root_dir_idx, const char* rel_path,
                     bool* out_is_dir, u32* out_idx) {
-    if (!nup || !nup->has_romfs || !rel_path)
+    if (!nup || !nup->open || nup->is_raw || root_dir_idx >= nup->dir_count || !rel_path)
         return false;
 
     const char* p = rel_path;
     while (*p == '/')
         p++;
 
-    u32 cur_dir = nup->romfs_dir_idx;
+    u32 cur_dir = root_dir_idx;
     if (*p == '\0') {
         *out_is_dir = true;
         *out_idx = cur_dir;
@@ -306,6 +430,13 @@ bool nupLookupRomfs(const NupArchive* nup, const char* rel_path,
     return true;
 }
 
+bool nupLookupRomfs(const NupArchive* nup, const char* rel_path,
+                    bool* out_is_dir, u32* out_idx) {
+    if (!nup || !nup->has_romfs)
+        return false;
+    return nupLookupInDir(nup, nup->romfs_dir_idx, rel_path, out_is_dir, out_idx);
+}
+
 Result nupReadFile(NupArchive* nup, u32 file_idx, s64 offset, void* dst,
                    size_t size, size_t* out_read) {
     if (out_read)
@@ -352,6 +483,26 @@ Result nupReadRaw(NupArchive* nup, u64 offset, void* dst, size_t size) {
     return ok ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
 }
 
+static bool resolve_raw_game_dir(FsFileSystem* sd, const char* dir_path,
+                                 char* out_game_dir, size_t out_sz) {
+    char probe[FS_MAX_PATH];
+    u32 et = 0;
+
+    snprintf(probe, sizeof(probe), "%s/game/exefs", dir_path);
+    if (R_SUCCEEDED(nupRawFsGetEntryType(sd, probe, &et)) && et == FsDirEntryType_Dir) {
+        snprintf(out_game_dir, out_sz, "%s/game", dir_path);
+        return true;
+    }
+
+    snprintf(probe, sizeof(probe), "%s/exefs", dir_path);
+    if (R_SUCCEEDED(nupRawFsGetEntryType(sd, probe, &et)) && et == FsDirEntryType_Dir) {
+        snprintf(out_game_dir, out_sz, "%s", dir_path);
+        return true;
+    }
+
+    return false;
+}
+
 bool nupProbeRaw(FsFileSystem* sd, const char* dir_path, u64* out_title_id,
                  NupFileInfo* out_exefs, u32* out_exefs_count) {
     if (out_exefs_count)
@@ -359,8 +510,12 @@ bool nupProbeRaw(FsFileSystem* sd, const char* dir_path, u64* out_title_id,
     if (!sd || !dir_path || !dir_path[0])
         return false;
 
+    char game_dir[0x300];
+    if (!resolve_raw_game_dir(sd, dir_path, game_dir, sizeof(game_dir)))
+        return false;
+
     char exefs_dir[FS_MAX_PATH];
-    snprintf(exefs_dir, sizeof(exefs_dir), "%s/exefs", dir_path);
+    snprintf(exefs_dir, sizeof(exefs_dir), "%s/exefs", game_dir);
 
     FsDir dir = {};
     if (R_FAILED(nupRawFsOpenDir(sd, exefs_dir, FsDirOpenMode_ReadFiles, &dir)))
@@ -382,7 +537,7 @@ bool nupProbeRaw(FsFileSystem* sd, const char* dir_path, u64* out_title_id,
                 has_main = true;
             if (strcmp(name, "main.npdm") == 0 && out_title_id) {
                 char npdm_path[FS_MAX_PATH];
-                snprintf(npdm_path, sizeof(npdm_path), "%s/exefs/main.npdm", dir_path);
+                snprintf(npdm_path, sizeof(npdm_path), "%s/exefs/main.npdm", game_dir);
                 FsFile nf = {};
                 if (R_SUCCEEDED(nupRawFsOpenFile(sd, npdm_path, FsOpenMode_Read, &nf))) {
                     u8 npdm[0x1000];
@@ -418,10 +573,12 @@ Result nupOpenRaw(NupArchive* nup, FsFileSystem* sd, const char* dir_path) {
     nup->is_raw = true;
     nup->raw_sd = sd;
     nup->open = true;
-    snprintf(nup->raw_root, sizeof(nup->raw_root), "%s", dir_path);
+    snprintf(nup->raw_app_root, sizeof(nup->raw_app_root), "%s", dir_path);
+    if (!resolve_raw_game_dir(sd, dir_path, nup->raw_root, sizeof(nup->raw_root)))
+        snprintf(nup->raw_root, sizeof(nup->raw_root), "%s", dir_path);
 
     char romfs_dir[FS_MAX_PATH];
-    snprintf(romfs_dir, sizeof(romfs_dir), "%s/romfs", dir_path);
+    snprintf(romfs_dir, sizeof(romfs_dir), "%s/romfs", nup->raw_root);
     u32 etype = 0;
     nup->has_romfs = R_SUCCEEDED(nupRawFsGetEntryType(sd, romfs_dir, &etype)) && etype == 0;
     return 0;

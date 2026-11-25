@@ -74,14 +74,6 @@ The release also contains `programs/hen-settings.nro`, a small settings screen
 launched from hbmenu. It stores its settings in `/kaihen/hen-settings.json` and
 has a test action for HEN's new notification command.
 
-The release also contains `programs/redirect-manager.nro`, which enables
-L-held launch redirects for installed titles: `/kaihen/redirects.cfg` names
-a packed dumped ExeFS per title (packed on the console from a dump in
-`/backups/<name>`), and HEN serves it as the launched title's code while
-the installed title's own policy still authorizes the process. Holding R
-keeps opening hbmenu.
-See `docs/GOAL-redirects.md`.
-
 `HenHomebrewCommand_SendNotification` (libkaihen protocol 7) posts a
 `HenNotification` to the home menu's `ovln` queue. The queue selects a fixed,
 localized system message by operation number; it has no free-text operation.

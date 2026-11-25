@@ -30,6 +30,7 @@ typedef struct {
 
 #define DT_NULL         0
 #define DT_PLTRELSZ     2
+#define DT_PLTGOT       3
 #define DT_HASH         4
 #define DT_STRTAB       5
 #define DT_SYMTAB       6
@@ -37,11 +38,14 @@ typedef struct {
 #define DT_RELASZ       8
 #define DT_STRSZ        10
 #define DT_INIT         12
+#define DT_FINI         13
 #define DT_JMPREL       23
 #define DT_INIT_ARRAY   25
 #define DT_INIT_ARRAYSZ 27
 #define DT_RELRSZ       35
 #define DT_RELR         36
+#define DT_GNU_HASH     0x6ffffef5
+#define DT_RELACOUNT    0x6ffffff9
 
 #define R_AARCH64_ABS64     257
 #define R_AARCH64_GLOB_DAT  1025
@@ -150,9 +154,13 @@ static bool parse_mod0(LoadedModule* mod) {
         return false;
     if (memcmp(base + mod_off, "MOD0", 4) != 0)
         return false;
-    s32 dyn_rel = 0;
+    s32 dyn_rel = 0, mod_obj_rel = 0;
     memcpy(&dyn_rel, base + mod_off + 4, 4);
-    const Elf64_Dyn* dyn = (const Elf64_Dyn*)(base + mod_off + dyn_rel);
+    memcpy(&mod_obj_rel, base + mod_off + 0x18, 4);
+    mod->mod0_off = mod_off;
+    mod->dynamic_off = (u64)((s64)mod_off + (s64)dyn_rel);
+    mod->module_object_off = mod_obj_rel ? (u64)((s64)mod_off + (s64)mod_obj_rel) : 0;
+    const Elf64_Dyn* dyn = (const Elf64_Dyn*)(base + mod->dynamic_off);
 
     const u32* hash = NULL;
     u64 symtab_off = 0, strtab_off = 0;
@@ -163,7 +171,10 @@ static bool parse_mod0(LoadedModule* mod) {
         case DT_STRTAB:       strtab_off = dyn[i].d_val; break;
         case DT_SYMTAB:       symtab_off = dyn[i].d_val; break;
         case DT_STRSZ:        mod->strsz = dyn[i].d_val; break;
-        case DT_HASH:         hash = (const u32*)(base + dyn[i].d_val); break;
+        case DT_HASH:         hash = (const u32*)(base + dyn[i].d_val); mod->sysv_hash_off = dyn[i].d_val; break;
+        case DT_GNU_HASH:     mod->gnu_hash_off = dyn[i].d_val; break;
+        case DT_PLTGOT:       mod->pltgot_off = dyn[i].d_val; break;
+        case DT_RELACOUNT:    mod->relacount = dyn[i].d_val; break;
         case DT_RELA:         mod->rela = base + dyn[i].d_val; break;
         case DT_RELASZ:       mod->relasz = dyn[i].d_val; break;
         case DT_RELR:         mod->relr = (const u64*)(base + dyn[i].d_val); break;
@@ -171,6 +182,7 @@ static bool parse_mod0(LoadedModule* mod) {
         case DT_JMPREL:       mod->jmprel = base + dyn[i].d_val; break;
         case DT_PLTRELSZ:     mod->pltrelsz = dyn[i].d_val; break;
         case DT_INIT:         mod->init_fn = mod->nso_base + dyn[i].d_val; break;
+        case DT_FINI:         mod->fini_fn = mod->nso_base + dyn[i].d_val; break;
         case DT_INIT_ARRAY:   mod->init_array = (const u64*)(base + dyn[i].d_val); break;
         case DT_INIT_ARRAYSZ: mod->init_arraysz = dyn[i].d_val; break;
         default: break;
@@ -285,6 +297,16 @@ static Result load_one_nso(NupArchive* nup, const NupFileInfo* fi, u32 index, Lo
                 return rc;
             }
         }
+    }
+
+    // Forward the module's header pointers into page 0 of the NRO wrapper so
+    // Switch 2 SDK code-segment scans (starting at nro_base) find MOD0 + header2.
+    {
+        u32* w = (u32*)buf;
+        const u32* first = (const u32*)(buf + 0x1000);
+        w[0] = first[0];
+        w[1] = first[1] ? (0x1000u + first[1]) : 0;
+        w[2] = first[2] ? (0x1000u + first[2]) : 0;
     }
 
     u8* bss_buf = NULL;
@@ -479,9 +501,146 @@ static void apply_rela_table(const ModuleSet* set, const LoadedModule* mod,
     }
 }
 
+// rtld ModuleObject layouts (Switch 1 oss-rtld & Switch 2 SDK 20+)
+typedef struct NupModObj {
+    struct NupModObj* next;
+    struct NupModObj* prev;
+    void* rela_or_rel_plt;
+    void* rela_or_rel;
+    u8* module_base;
+    void* dynamic;
+    u64 is_rela;
+    u64 rela_or_rel_plt_size;
+    void (*dt_init)(void);
+    void (*dt_fini)(void);
+    u32* hash_bucket;
+    u32* hash_chain;
+    char* dynstr;
+    void* dynsym;
+    u64 dynstr_size;
+    void** got;
+    u64 rela_dyn_size, rel_dyn_size, rel_count, rela_count, hash_nchain, hash_nbucket;
+    void* got_stub_ptr;
+} NupModObj;
+
+typedef struct {
+    NupModObj* next;
+    NupModObj* prev;
+    void* rela_plt;
+    void* rela;
+    void* rel;
+    u8* module_base;
+    void* dynamic;
+    u64 rela_plt_size;
+    void (*dt_init)(void);
+    void (*dt_fini)(void);
+    void* hash_bucket;
+    u64 hash_chain;
+    char* dynstr;
+    void* dynsym;
+    u64 dynstr_size;
+    void** got;
+    u64 rela_dyn_size, rel_dyn_size, rel_count, rela_count;
+    u64 hash_nchain;
+    u64 hash_nbucket;
+    u64 soname;
+    u64 size;
+    u8 sdk, pad[2], flags;
+    u32 pad2;
+    u64 stub;
+} NupModObj20;
+
+static struct { NupModObj* next; NupModObj* prev; } g_auto_load_list;
+static struct { void* next; void* prev; } g_manual_load_list;
+static void* g_manual_lookup = NULL;
+static u8 g_ro_debug_flag = 0;
+static const ModuleSet* g_active_set = NULL;
+
+static u64 rtld_auto_lookup(const char* name) {
+    if (!g_active_set || !name) return 0;
+    return elfFindSymbol(g_active_set, name);
+}
+
+static void init_module_object(const LoadedModule* mod) {
+    if (!mod->module_object_off || mod->module_object_off < mod->data_mem_off)
+        return;
+    const u8* base = (const u8*)(uintptr_t)mod->nso_base;
+    const u32 first_word = *(const u32*)base;
+    if (first_word == 1 && mod->module_object_off + sizeof(NupModObj20) <= mod->total_size) {
+        NupModObj20* o = (NupModObj20*)(uintptr_t)(mod->nso_base + mod->module_object_off);
+        memset(o, 0, sizeof(*o));
+        o->module_base = (u8*)(uintptr_t)mod->nso_base;
+        o->dynamic = (void*)(uintptr_t)(mod->nso_base + mod->dynamic_off);
+        o->rela = (void*)mod->rela;
+        o->rela_dyn_size = mod->relasz;
+        o->rela_count = mod->relacount;
+        o->rela_plt = (void*)mod->jmprel;
+        o->rela_plt_size = mod->pltrelsz;
+        o->dt_init = (void (*)(void))(uintptr_t)mod->init_fn;
+        o->dt_fini = (void (*)(void))(uintptr_t)mod->fini_fn;
+        o->sdk = 20;
+        o->flags = 2 | 4;
+        if (mod->gnu_hash_off) {
+            const u32* h = (const u32*)(base + mod->gnu_hash_off);
+            o->hash_bucket = (void*)(h + 4);
+            o->hash_chain = h[2];
+            o->hash_nchain = h[3];
+            o->hash_nbucket = (u64)(uintptr_t)h;
+            o->flags |= 16;
+        } else if (mod->sysv_hash_off) {
+            const u32* h = (const u32*)(base + mod->sysv_hash_off);
+            o->hash_nbucket = h[0];
+            o->hash_nchain = h[1];
+            o->hash_bucket = (void*)(h + 2);
+            o->hash_chain = (u64)(uintptr_t)(h + 2 + h[0]);
+        }
+        o->dynstr = (char*)mod->strtab;
+        o->dynstr_size = mod->strsz;
+        o->dynsym = (void*)mod->symtab;
+        o->got = mod->pltgot_off ? (void**)(uintptr_t)(mod->nso_base + mod->pltgot_off) : NULL;
+        o->prev = g_auto_load_list.prev;
+        o->next = (NupModObj*)&g_auto_load_list;
+        g_auto_load_list.prev->next = (NupModObj*)o;
+        g_auto_load_list.prev = (NupModObj*)o;
+    } else if (mod->module_object_off + sizeof(NupModObj) <= mod->total_size) {
+        NupModObj* o = (NupModObj*)(uintptr_t)(mod->nso_base + mod->module_object_off);
+        memset(o, 0, sizeof(*o));
+        o->module_base = (u8*)(uintptr_t)mod->nso_base;
+        o->dynamic = (void*)(uintptr_t)(mod->nso_base + mod->dynamic_off);
+        o->is_rela = 1;
+        o->rela_or_rel = (void*)mod->rela;
+        o->rela_dyn_size = mod->relasz;
+        o->rela_count = mod->relacount;
+        o->rela_or_rel_plt = (void*)mod->jmprel;
+        o->rela_or_rel_plt_size = mod->pltrelsz;
+        o->dt_init = (void (*)(void))(uintptr_t)mod->init_fn;
+        o->dt_fini = (void (*)(void))(uintptr_t)mod->fini_fn;
+        if (mod->sysv_hash_off) {
+            const u32* h = (const u32*)(base + mod->sysv_hash_off);
+            o->hash_nbucket = h[0];
+            o->hash_nchain = h[1];
+            o->hash_bucket = (u32*)(h + 2);
+            o->hash_chain = (u32*)(h + 2 + h[0]);
+        }
+        o->dynstr = (char*)mod->strtab;
+        o->dynstr_size = mod->strsz;
+        o->dynsym = (void*)mod->symtab;
+        o->got = mod->pltgot_off ? (void**)(uintptr_t)(mod->nso_base + mod->pltgot_off) : NULL;
+        o->prev = g_auto_load_list.prev;
+        o->next = (NupModObj*)&g_auto_load_list;
+        g_auto_load_list.prev->next = o;
+        g_auto_load_list.prev = o;
+    }
+}
+
 Result elfRelocateAll(ModuleSet* set, SymbolHookFn hook_fn, u32* out_unresolved) {
     u32 unresolved = 0;
     u32 logged_unres = 0;
+    g_active_set = set;
+    g_auto_load_list.next = g_auto_load_list.prev = (NupModObj*)&g_auto_load_list;
+    g_manual_load_list.next = g_manual_load_list.prev = &g_manual_load_list;
+    g_manual_lookup = NULL;
+    g_ro_debug_flag = 0;
     for (u32 m = 0; m < set->count; m++) {
         const LoadedModule* mod = &set->mods[m];
         const u32 relr_n = apply_relr(mod);
@@ -495,20 +654,86 @@ Result elfRelocateAll(ModuleSet* set, SymbolHookFn hook_fn, u32* out_unresolved)
                          hook_fn, &unresolved, &logged_unres);
         apply_rela_table(set, mod, (const Elf64_Rela*)mod->jmprel, mod->pltrelsz,
                          hook_fn, &unresolved, &logged_unres);
+        init_module_object(mod);
     }
+    // Wire up rtld's nn::ro::detail globals so nn::ro / unwinder never dereference NULL
+    void** p;
+    if ((p = (void**)(uintptr_t)elfFindSymbol(set, "_ZN2nn2ro6detail15g_pAutoLoadListE"))) *p = &g_auto_load_list;
+    if ((p = (void**)(uintptr_t)elfFindSymbol(set, "_ZN2nn2ro6detail17g_pManualLoadListE"))) *p = &g_manual_load_list;
+    if ((p = (void**)(uintptr_t)elfFindSymbol(set, "_ZN2nn2ro6detail34g_pLookupGlobalAutoFunctionPointerE"))) *p = (void*)rtld_auto_lookup;
+    if ((p = (void**)(uintptr_t)elfFindSymbol(set, "_ZN2nn2ro6detail36g_pLookupGlobalManualFunctionPointerE"))) *p = &g_manual_lookup;
+    if ((p = (void**)(uintptr_t)elfFindSymbol(set, "_ZN2nn2ro6detail14g_pRoDebugFlagE"))) *p = &g_ro_debug_flag;
     if (out_unresolved)
         *out_unresolved = unresolved;
     return 0;
+}
+
+const char* elfAddrToSymbol(const ModuleSet* set, u64 addr, u64* out_off) {
+    if (!set)
+        return NULL;
+    const char* best = NULL;
+    u64 bv = 0;
+    for (u32 m = 0; m < set->count; m++) {
+        const LoadedModule* mod = &set->mods[m];
+        if (!mod->symtab || !mod->strtab)
+            continue;
+        if (addr < mod->nso_base || addr >= mod->nso_base + mod->total_size)
+            continue;
+        const Elf64_Sym* s = (const Elf64_Sym*)mod->symtab;
+        for (u32 i = 1; i < mod->sym_count; i++) {
+            if (!s[i].st_shndx || !s[i].st_value || s[i].st_name >= mod->strsz)
+                continue;
+            if ((s[i].st_info & 0xf) != 2) /* STT_FUNC */
+                continue;
+            const u64 a = mod->nso_base + s[i].st_value;
+            if (a <= addr && a > bv && (!s[i].st_size || addr < a + s[i].st_size)) {
+                bv = a;
+                best = mod->strtab + s[i].st_name;
+            }
+        }
+    }
+    if (best && out_off)
+        *out_off = addr - bv;
+    return best;
+}
+
+void elfLogMatchingSymbols(const ModuleSet* set, const char* substr) {
+    if (!set || !substr || !substr[0])
+        return;
+    u32 hits = 0;
+    nupLogf("[symscan] searching for '%s':\n", substr);
+    for (u32 m = 0; m < set->count; m++) {
+        const LoadedModule* mod = &set->mods[m];
+        if (!mod->symtab || !mod->strtab)
+            continue;
+        const Elf64_Sym* syms = (const Elf64_Sym*)mod->symtab;
+        for (u32 i = 0; i < mod->sym_count; i++) {
+            if (syms[i].st_shndx == 0 || syms[i].st_name >= mod->strsz)
+                continue;
+            const char* name = mod->strtab + syms[i].st_name;
+            if (strstr(name, substr)) {
+                if (hits < 16) {
+                    nupLogf("  [%s] %s @ %016llx\n", mod->name, name,
+                            (unsigned long long)(mod->nso_base + syms[i].st_value));
+                }
+                hits++;
+            }
+        }
+    }
+    nupLogf("[symscan] '%s' total=%u\n", substr, hits);
 }
 
 void elfRunInitArrays(const ModuleSet* set, void (*after_sdk_cb)(void)) {
     for (s32 m = (s32)set->count - 1; m >= 0; m--) {
         const LoadedModule* mod = &set->mods[m];
         if (mod->init_fn) {
-            nupLogf("init %s DT_INIT @ %016llx\n", mod->name, (unsigned long long)mod->init_fn);
+            // A module's DT_INIT (SDK CRT) already executes its DT_INIT_ARRAY via
+            // __nnmusl_init_dso; running DT_INIT_ARRAY again invokes every constructor twice!
+            nupLogf("init %s DT_INIT @ %016llx (handles %llu init_arr entries)\n",
+                    mod->name, (unsigned long long)mod->init_fn,
+                    (unsigned long long)(mod->init_arraysz / sizeof(u64)));
             ((void (*)(void))(uintptr_t)mod->init_fn)();
-        }
-        if (mod->init_array && mod->init_arraysz > 0) {
+        } else if (mod->init_array && mod->init_arraysz > 0) {
             const u64 count = mod->init_arraysz / sizeof(u64);
             nupLogf("init %s DT_INIT_ARRAY (%llu entries, first=%016llx)\n",
                     mod->name, (unsigned long long)count,
@@ -519,7 +744,11 @@ void elfRunInitArrays(const ModuleSet* set, void (*after_sdk_cb)(void)) {
                     ((void (*)(void))(uintptr_t)fn_addr)();
                 }
             }
-            nupLogf("init %s done\n", mod->name);
+        }
+        {
+            u64 used_now = 0;
+            svcGetInfo(&used_now, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+            nupLogf("init %s done (used=0x%llx)\n", mod->name, (unsigned long long)used_now);
         }
         if (after_sdk_cb && strcmp(mod->name, "sdk") == 0) {
             after_sdk_cb();

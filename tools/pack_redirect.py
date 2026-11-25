@@ -13,11 +13,12 @@ All ExeFS files (rtld, main, subsdk*, sdk, main.npdm, etc.) are included in
 canonical Loader order. The NPDM is the title's own genuine signed policy, so
 the launched process keeps the installed title's entitlement.
 
-Copy OUT.nsp to the SD card as /kaihen/redirects/<title id>/exefs.nsp and
-enable the entry with the redirect-manager homebrew (or a line in
-/kaihen/redirects.cfg). The dump's RomFS is NOT served by HEN's CodeFS swap:
-the game still reads RomFS from its installed content, so the dump should
-match the installed version.
+Copy OUT.nsp to the SD card as /kaihen/bin/s1/<program ID>.nsp for a
+Switch 1 donor, or use it as /kaihen/bin/game/exefs.nsp for the native
+hbmenu loader. For a Switch 1 donor, put hbloader in the rtld slot and keep
+the title's own main, main.npdm, sdk and subsdk files. The dump's RomFS is
+NOT served by HEN's CodeFS swap: the game still reads RomFS from its
+installed content, so the dump should match the installed version.
 """
 import argparse
 import os
@@ -58,10 +59,40 @@ def pick_exefs(root, update_id, use_base):
                 candidate = os.path.join(updates, name, *rel)
                 if os.path.isfile(os.path.join(candidate, "main")):
                     return candidate
-    for rel in (("base", "program", "0", "exefs"), ("base", "exefs"), ("exefs",)):
+    for rel in (("game", "exefs"), ("base", "program", "0", "exefs"), ("base", "exefs"), ("exefs",)):
         candidate = os.path.join(root, *rel)
         if os.path.isfile(os.path.join(candidate, "main")):
             return candidate
+    return None
+
+
+def _find_nup_exefs_rec(f, dir_base, dir_count, child_base, str_base, str_size, cur_dir, depth=0):
+    if depth > 3:
+        return None
+    _, _, first_child, child_count, _, _ = cur_dir
+    scan = min(child_count, 64)
+    for i in range(scan):
+        f.seek(child_base + (first_child + i) * 4)
+        node_idx = struct.unpack("<I", f.read(4))[0]
+        if node_idx >= dir_count:
+            continue
+        f.seek(dir_base + node_idx * 24)
+        d = struct.unpack("<6I", f.read(24))
+        if d[1] == 5 and d[0] + 5 <= str_size:
+            f.seek(str_base + d[0])
+            if f.read(5) == b"exefs":
+                return d
+    if depth < 3:
+        for i in range(scan):
+            f.seek(child_base + (first_child + i) * 4)
+            node_idx = struct.unpack("<I", f.read(4))[0]
+            if node_idx >= dir_count:
+                continue
+            f.seek(dir_base + node_idx * 24)
+            d = struct.unpack("<6I", f.read(24))
+            found = _find_nup_exefs_rec(f, dir_base, dir_count, child_base, str_base, str_size, d, depth + 1)
+            if found is not None:
+                return found
     return None
 
 
@@ -73,43 +104,55 @@ def read_nup_exefs(nup_path):
             raise SystemExit(f"error: {nup_path} is not a NUP\\x01 archive")
         toc_off, toc_size = struct.unpack_from("<QQ", hdr, 0x08)
         f.seek(toc_off)
-        toc_hdr = f.read(0x68)
-        if len(toc_hdr) < 0x68 or toc_hdr[:4] != b"TOC\x01":
+        toc_hdr = f.read(0x30)
+        if len(toc_hdr) < 0x30 or toc_hdr[:4] != b"TOC\x01":
             raise SystemExit(f"error: {nup_path} has invalid TOC\\x01 header")
+        part_count = struct.unpack_from("<I", toc_hdr, 0x04)[0]
         dir_count, file_count, str_off, str_size = struct.unpack_from("<QQQQ", toc_hdr, 0x08)
-        dir_base = toc_off + 0x68
-        file_base = dir_base + dir_count * 24
-        total_children = dir_count + file_count - 1
-        child_base = toc_off + str_off - total_children * 4
+        part_base = toc_off + 0x30
+        dir_base = part_base + part_count * 0x40
+        file_base = dir_base + dir_count * 0x18
+        child_base = file_base + file_count * 0x50
         str_base = toc_off + str_off
+        if child_base > str_base or str_off + str_size > toc_size:
+            raise SystemExit(f"error: {nup_path} has malformed TOC\\x01 offsets")
 
-        f.seek(dir_base)
-        root = struct.unpack("<6I", f.read(24))
-        exefs_dir = None
-        for i in range(root[5]):
-            f.seek(child_base + (root[4] + i) * 4)
-            node_idx = struct.unpack("<I", f.read(4))[0]
-            if node_idx >= dir_count:
-                continue
-            f.seek(dir_base + node_idx * 24)
-            d = struct.unpack("<6I", f.read(24))
-            if d[3] == 5:
-                f.seek(str_base + d[2])
-                if f.read(5) == b"exefs":
-                    exefs_dir = d
+        exefs_idx = None
+        for pi in range(part_count):
+            f.seek(part_base + pi * 0x40)
+            pe = struct.unpack("<QIIIIQQQ", f.read(0x30))
+            _, _, pe_exefs_idx, _, _, pe_kind, _, _ = pe
+            if pe_kind == 0 and pe_exefs_idx < dir_count:
+                exefs_idx = pe_exefs_idx
+                break
+        if exefs_idx is None:
+            for pi in range(part_count):
+                f.seek(part_base + pi * 0x40)
+                pe = struct.unpack("<QIIII", f.read(0x18))
+                if pe[2] < dir_count:
+                    exefs_idx = pe[2]
                     break
+
+        if exefs_idx is not None:
+            f.seek(dir_base + exefs_idx * 0x18)
+            exefs_dir = struct.unpack("<6I", f.read(0x18))
+        else:
+            f.seek(dir_base)
+            root = struct.unpack("<6I", f.read(0x18))
+            exefs_dir = _find_nup_exefs_rec(f, dir_base, dir_count, child_base, str_base, str_size, root)
         if exefs_dir is None:
             raise SystemExit(f"error: {nup_path} has no exefs directory")
 
         files = []
-        for i in range(exefs_dir[5]):
-            f.seek(child_base + (exefs_dir[4] + i) * 4)
+        first_child, child_count = exefs_dir[2], exefs_dir[3]
+        for i in range(child_count):
+            f.seek(child_base + (first_child + i) * 4)
             node_idx = struct.unpack("<I", f.read(4))[0]
             if node_idx < dir_count or node_idx >= dir_count + file_count:
                 continue
             fidx = node_idx - dir_count
-            f.seek(file_base + fidx * 80)
-            _, _, name_off, name_len, size, data_off = struct.unpack_from("<IIIIQQ", f.read(32), 0)
+            f.seek(file_base + fidx * 0x50)
+            name_off, name_len, size, data_off = struct.unpack("<IIQQ", f.read(24))
             f.seek(str_base + name_off)
             name = f.read(name_len).decode("utf-8")
             files.append((name, size, data_off))

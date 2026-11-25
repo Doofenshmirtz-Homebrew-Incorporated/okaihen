@@ -84,6 +84,58 @@
     "output": "build/plugin_server.o"
   },
   {
+    "file": "source/plugin_settings.c",
+    "arguments": [
+      "/opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc",
+      "-std=gnu11",
+      "-O2",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-mcpu=cortex-a78c+crypto",
+      "-mtp=soft",
+      "-fPIE",
+      "-ffunction-sections",
+      "-fdata-sections",
+      "-D__SWITCH__",
+      "-D__SWITCH2__",
+      "-I/opt/devkitpro/libounce/include",
+      "-Iinclude",
+      "-c",
+      "source/plugin_settings.c",
+      "-o",
+      "build/plugin_settings.o"
+    ],
+    "directory": "/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/libkaihen",
+    "output": "build/plugin_settings.o"
+  },
+  {
+    "file": "source/plugin_payload.c",
+    "arguments": [
+      "/opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc",
+      "-std=gnu11",
+      "-O2",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-mcpu=cortex-a78c+crypto",
+      "-mtp=soft",
+      "-fPIE",
+      "-ffunction-sections",
+      "-fdata-sections",
+      "-D__SWITCH__",
+      "-D__SWITCH2__",
+      "-I/opt/devkitpro/libounce/include",
+      "-Iinclude",
+      "-c",
+      "source/plugin_payload.c",
+      "-o",
+      "build/plugin_payload.o"
+    ],
+    "directory": "/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/libkaihen",
+    "output": "build/plugin_payload.o"
+  },
+  {
     "file": "source/control.cpp",
     "arguments": [
       "/opt/devkitpro/devkitA64/bin/aarch64-none-elf-g++",
@@ -341,6 +393,39 @@
     "output": "build/display_probe.o"
   },
   {
+    "file": "source/donor_build.cpp",
+    "arguments": [
+      "/opt/devkitpro/devkitA64/bin/aarch64-none-elf-g++",
+      "-mcpu=cortex-a78c+crypto",
+      "-mtp=soft",
+      "-fPIE",
+      "-std=gnu++20",
+      "-O2",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-Wno-missing-field-initializers",
+      "-fno-exceptions",
+      "-fno-rtti",
+      "-ffunction-sections",
+      "-fdata-sections",
+      "-MMD",
+      "-MP",
+      "-D__SWITCH__",
+      "-D__SWITCH2__",
+      "-I/opt/devkitpro/libounce/include",
+      "-I/opt/devkitpro/libnx/include",
+      "-I../libkaihen/include",
+      "-Isource",
+      "-c",
+      "source/donor_build.cpp",
+      "-o",
+      "build/donor_build.o"
+    ],
+    "directory": "/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/hen",
+    "output": "build/donor_build.o"
+  },
+  {
     "file": "source/game_arm.cpp",
     "arguments": [
       "/opt/devkitpro/devkitA64/bin/aarch64-none-elf-g++",
@@ -438,39 +523,6 @@
     ],
     "directory": "/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/hen",
     "output": "build/notification.o"
-  },
-  {
-    "file": "source/redirects.cpp",
-    "arguments": [
-      "/opt/devkitpro/devkitA64/bin/aarch64-none-elf-g++",
-      "-mcpu=cortex-a78c+crypto",
-      "-mtp=soft",
-      "-fPIE",
-      "-std=gnu++20",
-      "-O2",
-      "-Wall",
-      "-Wextra",
-      "-Werror",
-      "-Wno-missing-field-initializers",
-      "-fno-exceptions",
-      "-fno-rtti",
-      "-ffunction-sections",
-      "-fdata-sections",
-      "-MMD",
-      "-MP",
-      "-D__SWITCH__",
-      "-D__SWITCH2__",
-      "-I/opt/devkitpro/libounce/include",
-      "-I/opt/devkitpro/libnx/include",
-      "-I../libkaihen/include",
-      "-Isource",
-      "-c",
-      "source/redirects.cpp",
-      "-o",
-      "build/redirects.o"
-    ],
-    "directory": "/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/hen",
-    "output": "build/redirects.o"
   },
   {
     "file": "source/server.cpp",
@@ -819,38 +871,6 @@
       "main.o"
     ],
     "directory": "/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/programs/system-dumper/build",
-    "output": "main.o"
-  },
-  {
-    "file": "/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/programs/redirect-manager/source/main.c",
-    "arguments": [
-      "/opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc",
-      "-MMD",
-      "-MP",
-      "-MF",
-      "/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/programs/redirect-manager/build/main.d",
-      "-I/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/programs/redirect-manager/../../libkaihen/include",
-      "-D__SWITCH__",
-      "-D__SWITCH2__",
-      "-I/opt/devkitpro/portlibs/switch2/include",
-      "-g",
-      "-Wall",
-      "-O2",
-      "-ffunction-sections",
-      "-mcpu=cortex-a78c+crypto",
-      "-mtp=soft",
-      "-fPIE",
-      "-I/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/programs/redirect-manager/include",
-      "-I/opt/devkitpro/portlibs/switch/include",
-      "-I/opt/devkitpro/libounce/include",
-      "-I/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/programs/redirect-manager/build",
-      "-D__SWITCH__",
-      "-c",
-      "/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/programs/redirect-manager/source/main.c",
-      "-o",
-      "main.o"
-    ],
-    "directory": "/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/programs/redirect-manager/build",
     "output": "main.o"
   }
 ]
