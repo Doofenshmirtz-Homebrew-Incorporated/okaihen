@@ -21,44 +21,17 @@ permissions:
 jobs:
   release:
     name: Build and publish kaiHEN.zip
-    # Build publishes 40-character commit-SHA tags; this workflow owns version tags.
-    if: github.event_name == 'workflow_dispatch' || length(github.ref_name) != 40
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Prepare ounce-devkit context (403-resilient)
+      - name: Pull ounce-devkit image
         run: |
-          git clone --depth=1 https://github.com/ouncebrew/ounce-devkit.git /tmp/ounce-devkit
-          python3 - <<'PY'
-          p = "/tmp/ounce-devkit/Dockerfile"
-          s = open(p).read()
-          assert "RUN dkp-pacman -Sy --noconfirm devkitA64 &&" in s
-          open(p, "w").write(s.replace("RUN dkp-pacman -Sy --noconfirm devkitA64 &&", "RUN (dkp-pacman -Sy --noconfirm devkitA64 || true) &&"))
-
-          p = "/tmp/ounce-devkit/install.sh"
-          s = open(p).read()
-          old = 'as_root "$PACMAN" -Sy --needed --noconfirm $overwrite $PACKAGES'
-          assert old in s
-          new = old + ' || { awk "/^\\[dkp-/{skip=1;next} /^\\[/{skip=0} !skip" "$PACMAN_CONF" > /tmp/ounce-only.conf && as_root "$PACMAN" --config /tmp/ounce-only.conf -Sy --needed --noconfirm $overwrite $PACKAGES; }'
-          open(p, "w").write(s.replace(old, new))
-          PY
-
-      # The devkit's packages, as the [ounce] repository serves them now. The
-      # release notes name their versions.
-      - name: Build the devkit image (cached)
-        uses: docker/build-push-action@v6
-        with:
-          context: /tmp/ounce-devkit
-          tags: ounce-devkit:latest
-          load: true
-          cache-from: type=gha,scope=ounce-devkit
-          cache-to: type=gha,mode=max,scope=ounce-devkit
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/ounce-devkit:latest"
+          docker pull "$image"
+          docker tag "$image" ounce-devkit:latest
 
       - name: Record devkit package versions
         run: |
