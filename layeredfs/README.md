@@ -29,24 +29,13 @@ In a game's folder:
 | --- | --- |
 | `romfs/` | Each file replaces the game's RomFS file at the same path, or adds a new file. The game's installed update is applied first. A mod cannot remove a file. |
 | `romfs.bin` | A RomFS image. Its files replace or add to the game's, and files in `romfs/` take precedence over it. |
-| `romfs.bin/00`, `romfs.bin/01`, ... | The same image in parts: a folder named `romfs.bin` whose files hold the image's bytes in that order. For an image of 4 GiB or more on a FAT32 card. |
-| `romfs.replace` | An empty file. With it, `romfs.bin` replaces the game's RomFS instead of adding to it: the game sees the image's files and those in `romfs/`, and none of its own. It has no effect without a `romfs.bin`. |
+| `romfs.bin/00`, `romfs.bin/01`, ... | The same image split into parts, for FAT32 cards: a folder named `romfs.bin` with the parts in order. Up to 64 parts, of any size. |
+| `romfs.replace` | An empty file. With it, `romfs.bin` replaces the game's RomFS instead of adding to it, so a mod can remove files. The image must be a complete RomFS. |
 | `exefs/` | Each file replaces the game's code file of that name (`main`, `rtld`, `sdk`, `subsdk0` and so on). A file named `<name>.stub` removes the game's `<name>`. A module of the mod's own (a `subsdk` the game does not have) can have any name from `subsdk0` to `subsdk9`, such as `subsdk9` as on Switch 1: LayeredFS gives it the next free slot (see below). |
 | `exefs.nsp` | An ExeFS package (PFS0) that replaces all of the game's code files. The files and stubs in `exefs/` apply over it. |
 
 The game's own `main.npdm` is always used. The system checks its
 signature, so a `main.npdm` in a mod is ignored and cannot be removed.
-
-An image in parts has up to 64 of them, named with two digits from `00`.
-The parts can have any sizes, and none is empty; the image ends at the
-first number that has no file. Cutting an image every 4,294,901,760 bytes
-(`0xFFFF0000`), as tools that split files for FAT32 do, gives parts that fit.
-
-With `romfs.replace`, a mod can remove files: a file that is not in the
-image is not in the game. The image must then be a complete RomFS for the
-game. A replacing image costs the same few range records whatever its
-number of files, and is not read when the game launches unless `romfs/`
-has files to lay over it.
 
 Patches named by build ID work as in Atmosphère:
 
@@ -78,7 +67,7 @@ time an NRO loads.
 - A mod can have any number of files. HEN keeps each running game's list
   of replaced files in 6 MiB that it reserves in FS's memory; a mod of more
   than 10,000 files fits. A game whose list does not fit runs without its
-  RomFS mods. An image with `romfs.replace` needs no list of its files.
+  RomFS mods.
 - If preparing a game's RomFS mods takes more than 10 seconds, that launch
   runs without them. The next launch tries again.
 - LayeredFS works with the FS builds that kaiHEN has been prepared for:
@@ -140,8 +129,7 @@ For each launch whose folder has RomFS files, loose in `romfs/` or in
    identity (`../hen/source/layeredfs_program_context.cpp`);
 2. lays all files over the RomFS in one pass (`romfs_compose`); a loose
    file shadows the same path in `romfs.bin` (`romfs_list` reads the
-   image's file list, across its parts when it has them:
-   `readRomfsImage` in `romfs_image`). Existing
+   image's file list). Existing
    files are replaced in place or moved when their size changes, new files
    and their directories go into copies of the tables at the end of the
    storage, which read the original tables from the base;
@@ -149,16 +137,11 @@ For each launch whose folder has RomFS files, loose in `romfs/` or in
    cache file;
 4. names every file-backed range by its SD path: a loose file, `romfs.bin`
    at the file's offset, or the cache. A range that reads an image in parts
-   becomes one range for each part it touches, which names that part
-   (`nameRomfsImageRanges` in `romfs_image`).
+   is cut at the part boundaries (`romfs_image`).
 
-With `romfs.replace`, the image takes the place of the game's RomFS in
-steps 2 to 4: the loose files are laid over the image, a table copy reads
-the image's tables, and ranges that read the image cover every byte below
-its size that the composition left to the base. With no loose files there
-is nothing to compose or cache, and the view is the image: one range for
-each part. The view still binds to the game's own storage, by its size and
-first bytes, and is never shorter than it.
+With `romfs.replace` the image is the base instead of the game's RomFS:
+loose files are composed over it, and whatever they leave reads the image.
+With no loose files the view is just the image.
 
 The resident reads such a range by opening the file through FS's original
 OpenFile on the SD filesystem that HEN qualified at installation, reading,
@@ -168,8 +151,7 @@ session.
 
 There is no file count limit. An unread file costs only its range records
 and its name relative to the title's romfs folder in the view region that HEN
-reserved in FS's heap; the view stores the folder, the image's path and the
-cache path once, and a part's name with each range that reads it.
+reserved in FS's heap; the view stores the folder and the cache path once.
 HEN grows FS's heap by `FsHeapExpansion` (6 MiB, `fs_image.hpp`), of which
 the views get all but the first 0x2e000 bytes or so. A view that does not fit
 is not published, and the game starts without it. HEN's own 8 MiB heap holds
