@@ -638,13 +638,19 @@ Result GameArm::waitForProcess() {
                               : pmdmntGetApplicationProcessId(&pid);
     if (rc == ProcessNotFound) {
         if (status_.mounts == 2 && ounce::game::isSwitch1Application(active_title_)) {
-            return pollSwitch1Refusal();
+            pollSwitch1Refusal();
+            if (state_ != State::WaitProcess) {
+                wait_process_tick_ = 0;
+                return 0;
+            }
         }
         // A swapped launch whose process never starts ("Couldn't start
         // software") never reports an exit either, so polling would hold
         // this cycle forever and every later R press would be ignored.
         // After a generous budget, reset to a fresh cycle; the gate was
-        // already restored when the exchange completed.
+        // already restored when the exchange completed. This also covers a
+        // Switch 1 launch whose code mount stays open, or whose snapshots
+        // keep failing, so pollSwitch1Refusal never ends it.
         if (!wait_process_tick_) {
             wait_process_tick_ = armGetSystemTick();
         } else if (armGetSystemTick() - wait_process_tick_ >
