@@ -181,7 +181,8 @@ Result receiveBootstrapHandles(Handle port, Handle* out_session, Handle* release
 }
 
 /// Registers mig:usr, receives the bootstrap's handles, and unregisters
-/// mig:usr once the bootstrap signals that it has the reply.
+/// mig:usr once the bootstrap signals that it has the reply. A failed or
+/// timed out handoff unregisters it too, so that it does not stay taken.
 Result receiveThroughMigrationService() {
     Handle port = INVALID_HANDLE;
     Result rc = smRegisterServiceInSpace(&port, MigrationServiceSpace,
@@ -197,8 +198,10 @@ Result receiveThroughMigrationService() {
     closeHandle(&session);
     closeHandle(&release_event);
 
+    const Result unregister_rc =
+        smUnregisterServiceInSpace(MigrationServiceSpace, smEncodeName("mig:usr"));
     if (R_SUCCEEDED(rc))
-        rc = smUnregisterServiceInSpace(MigrationServiceSpace, smEncodeName("mig:usr"));
+        rc = unregister_rc;
     svcCloseHandle(port);
     return rc;
 }
