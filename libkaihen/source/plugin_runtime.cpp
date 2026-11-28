@@ -161,8 +161,10 @@ Result receiveBootstrapHandles(Handle port, Handle* out_session, Handle* release
         const s32 count = session == INVALID_HANDLE ? 1 : 2;
         s32 index = -1;
         Result rc = svcReplyAndReceive(&index, handles, count, INVALID_HANDLE, UINT64_MAX);
-        if (R_FAILED(rc))
+        if (R_FAILED(rc)) {
+            closeHandle(&session);
             return rc;
+        }
 
         if (index == 0) {
             rc = svcAcceptSession(&session, port);
