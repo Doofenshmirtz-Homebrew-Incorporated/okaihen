@@ -11,6 +11,9 @@ constexpr Result InvalidPath = MAKERESULT(Module_Libnx, LibnxError_BadInput);
 /// command itself.
 constexpr u32 FsProxyCommand_OpenSdCardFileSystem = 18;
 
+/// SdWriter writes to <path>.part and renames it over <path> once complete.
+constexpr char PartSuffix[] = ".part";
+
 /// An absolute path on the SD card that fits FS's path buffer.
 bool isSdFilePath(const char* path) {
     return path && path[0] == '/' && path[1] != '\0' && std::strlen(path) < FS_MAX_PATH;
@@ -60,9 +63,13 @@ SdWriter::~SdWriter() {
 
 Result SdWriter::begin(Handle root, const char* path, u64 size) {
     close();
-    if (root == INVALID_HANDLE || !isSdFilePath(path) || size > INT64_MAX) {
+    if (root == INVALID_HANDLE || !isSdFilePath(path) || size > INT64_MAX ||
+        std::strlen(path) + sizeof(PartSuffix) > sizeof(part_)) {
         return InvalidPath;
     }
+    std::strcpy(path_, path);
+    std::strcpy(part_, path);
+    std::strcat(part_, PartSuffix);
 
     Result rc = openSdCardFileSystem(root, &filesystem_);
     if (R_FAILED(rc)) {
@@ -78,21 +85,30 @@ Result SdWriter::begin(Handle root, const char* path, u64 size) {
 
     FsDirEntryType type = FsDirEntryType_File;
     rc = fsFsGetEntryType(&filesystem_, path, &type);
+    if (R_SUCCEEDED(rc) && type != FsDirEntryType_File) {
+        close();
+        return InvalidPath;
+    }
+
+    // A part file left by a write that stopped midway is replaced. The target
+    // itself is only touched in finish(), once the new copy is complete.
+    rc = fsFsGetEntryType(&filesystem_, part_, &type);
     if (R_SUCCEEDED(rc)) {
         if (type != FsDirEntryType_File) {
             close();
             return InvalidPath;
         }
-        rc = fsFsDeleteFile(&filesystem_, path);
+        rc = fsFsDeleteFile(&filesystem_, part_);
         if (R_FAILED(rc)) {
             close();
             return rc;
         }
     }
 
-    rc = fsFsCreateFile(&filesystem_, path, static_cast<s64>(size), 0);
+    rc = fsFsCreateFile(&filesystem_, part_, static_cast<s64>(size), 0);
     if (R_SUCCEEDED(rc)) {
-        rc = fsFsOpenFile(&filesystem_, path, FsOpenMode_Write, &file_);
+        part_created_ = true;
+        rc = fsFsOpenFile(&filesystem_, part_, FsOpenMode_Write, &file_);
     }
     if (R_FAILED(rc)) {
         close();
@@ -125,6 +141,24 @@ Result SdWriter::finish() {
     if (R_SUCCEEDED(rc)) {
         rc = fsFsCommit(&filesystem_);
     }
+    if (R_FAILED(rc)) {
+        close();
+        return rc;
+    }
+    // The part file is complete from here on and is kept if the rest fails;
+    // the next begin() for this path replaces it. FS does not rename over an
+    // existing file, so the old copy goes first.
+    part_created_ = false;
+    FsDirEntryType type = FsDirEntryType_File;
+    if (R_SUCCEEDED(fsFsGetEntryType(&filesystem_, path_, &type))) {
+        rc = fsFsDeleteFile(&filesystem_, path_);
+    }
+    if (R_SUCCEEDED(rc)) {
+        rc = fsFsRenameFile(&filesystem_, part_, path_);
+    }
+    if (R_SUCCEEDED(rc)) {
+        rc = fsFsCommit(&filesystem_);
+    }
     close();
     return rc;
 }
@@ -134,6 +168,11 @@ void SdWriter::close() {
         fsFileClose(&file_);
         file_open_ = false;
     }
+    if (part_created_ && filesystem_open_) {
+        fsFsDeleteFile(&filesystem_, part_);
+        fsFsCommit(&filesystem_);
+    }
+    part_created_ = false;
     if (filesystem_open_) {
         fsFsClose(&filesystem_);
         filesystem_open_ = false;

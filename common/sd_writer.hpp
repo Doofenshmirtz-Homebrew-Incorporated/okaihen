@@ -11,6 +11,8 @@ Result createSdParents(FsFileSystem* filesystem, const char* path);
 
 // One SD file replacement owned by the PC upload connection. The caller
 // supplies an already-initialized FS root; the writer never reinitializes it.
+// The data goes to <path>.part, which finish() renames over <path>; a write
+// that fails or is closed before finish() leaves the old file in place.
 class SdWriter {
   public:
     ~SdWriter();
@@ -25,8 +27,11 @@ class SdWriter {
     FsFile file_ = {};
     u64 offset_ = 0;
     u64 expected_size_ = 0;
+    char path_[FS_MAX_PATH] = {};
+    char part_[FS_MAX_PATH] = {};
     bool filesystem_open_ = false;
     bool file_open_ = false;
+    bool part_created_ = false;
 };
 
 class SdReader {
