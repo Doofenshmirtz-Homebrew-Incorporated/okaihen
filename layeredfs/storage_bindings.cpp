@@ -2,6 +2,8 @@
 // Copyright 2026 OunceHEN contributors
 #include "storage_bindings.hpp"
 
+#include "program_id.hpp"
+
 namespace LayeredFs {
 
 namespace {
@@ -59,21 +61,18 @@ StorageBinding* claimSlot(StorageBindingTable* table) {
 } // namespace
 
 std::uint64_t baseApplicationId(std::uint64_t program_id) {
+    if (!isApplicationProgramId(program_id)) return 0;
     // A Switch 2 Edition's RomFS opens report its 04 program ID (for
     // example 0400...6001), while NCM and the loose-file path use the 01
     // application ID (0100...6000). This mapping is inferred from that
     // title and guarded by findView's size/signature checks before a
-    // prepared view can bind.
-    if ((program_id & 0xff00000000000000ull) !=
-        0x0400000000000000ull)
-        return 0;
+    // prepared view can bind. A Switch 1 game runs with its 01 ID.
     return (program_id & 0x00fffffffffff000ull) |
            0x0100000000000000ull;
 }
 
 std::uint64_t contentsFolderId(std::uint64_t program_id) {
-    if ((program_id & 0xff00000000000000ull) != 0x0400000000000000ull)
-        return 0;
+    if (!isApplicationProgramId(program_id)) return 0;
     return program_id & ~0xfffull;
 }
 

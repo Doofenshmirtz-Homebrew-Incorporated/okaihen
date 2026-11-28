@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "codefs_mount.hpp"
 
+#include "program_id.hpp"
+
 namespace LayeredFs {
 namespace {
 
@@ -80,10 +82,7 @@ void scanPatchRoot(void* sd_filesystem,
 bool formatLoosePath(char (&path)[CodeFsModPathCapacity], uint64_t program_id) {
     // The folder is named after the program ID with its last three hex
     // digits cleared, as contentsFolderId in storage_bindings.cpp names it.
-    if (program_id < 0x0400000000010000ull ||
-        program_id > 0x04ffffffffffffffull) {
-        return false;
-    }
+    if (!isApplicationProgramId(program_id)) return false;
     const uint64_t base_id = program_id & ~0xfffull;
     size_t position = 0;
     for (size_t index = 0; PathPrefix[index]; index++) {

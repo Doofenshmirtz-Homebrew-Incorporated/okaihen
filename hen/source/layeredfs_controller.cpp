@@ -10,6 +10,7 @@
 #include "layeredfs_program_context.hpp"
 #include "../../common/result.hpp"
 #include "../../common/ro_dmnt.h"
+#include "../../layeredfs/program_id.hpp"
 #include "../../layeredfs/storage_bindings.hpp"
 #include "../../common/sd_writer.hpp"
 
@@ -192,7 +193,7 @@ void LayeredFsController::retireExitedOverlay() {
 
 Result LayeredFsController::prepareApplicationOverlay(u64 program_id) {
     if (status_.phase != HenLayeredFsPhase_Ready ||
-        !installation_ || (program_id >> 56) != 4)
+        !installation_ || !LayeredFs::isApplicationProgramId(program_id))
         return 0;
 
     const u64 deadline = armGetSystemTick() +

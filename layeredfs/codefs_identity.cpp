@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "codefs_identity.hpp"
 
+#include "program_id.hpp"
+
 namespace LayeredFs {
 namespace {
 
@@ -96,10 +98,8 @@ CodeFsIdentityResult readCodeFsIdentity(void* filesystem,
                         identity.status = CodeFsIdentityStatus::InvalidPolicy;
                     } else {
                         identity.program_id = read64(aci + 0x10);
-                        // Switch 2 application programs occupy the 04 range.
-                        // System modules and older game policies stay native.
-                        if (identity.program_id < 0x0400000000010000ull ||
-                            identity.program_id > 0x04ffffffffffffffull) {
+                        // Only games get a view; system modules stay native.
+                        if (!isApplicationProgramId(identity.program_id)) {
                             identity.status = CodeFsIdentityStatus::UnsupportedProgram;
                             identity.program_id = 0;
                         }

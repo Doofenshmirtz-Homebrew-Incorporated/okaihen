@@ -8,10 +8,14 @@ only the `kaihen/` folders below, never `atmosphere/`.
 
 Each game's mods go in `sdmc:/kaihen/contents/<folder-id>/`. The folder ID
 is the program ID the game runs with on Switch 2, with its last three
-digits set to `000`. It starts with `04` for every game, including a Switch
-1 game and its Switch 2 Edition. Tears of the Kingdom's folder is
-`0400f2c0115b6000`, while its Switch 1 title ID, which Atmosphère's folder
-uses, is `0100f2c0115b6000`.
+digits set to `000`:
+
+- A Switch 2 game, or a Switch 1 game with its Switch 2 Edition, runs with
+  an ID that starts with `04`. Tears of the Kingdom with its Switch 2
+  Edition uses `0400f2c0115b6000`, while its Switch 1 title ID, which
+  Atmosphère's folder uses, is `0100f2c0115b6000`.
+- A Switch 1 game without a Switch 2 Edition runs with its Switch 1 title
+  ID, which starts with `01`: the same folder name as Atmosphère's.
 
 To find a game's folder, launch the game once and read
 `sdmc:/kaihen/layeredfs/status.txt`. Its last line names the folder that

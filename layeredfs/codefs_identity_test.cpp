@@ -95,9 +95,18 @@ int main() {
     assert(identity.status == CodeFsIdentityStatus::InvalidPolicy);
     assert(file.released);
 
+    // A Switch 1 game runs with its 01 application ID.
     resetFile();
-    const uint64_t old_program = 0x0100000000016000ull;
-    std::memcpy(file.bytes + 0x90, &old_program, sizeof(old_program));
+    const uint64_t switch1_game = 0x0100b8e016f76000ull;
+    std::memcpy(file.bytes + 0x90, &switch1_game, sizeof(switch1_game));
+    identity = readCodeFsIdentity(&file, methods);
+    assert(identity.status == CodeFsIdentityStatus::Success);
+    assert(identity.program_id == switch1_game && file.released);
+
+    // System programs stay native.
+    resetFile();
+    const uint64_t system_program = 0x010000000000100dull;
+    std::memcpy(file.bytes + 0x90, &system_program, sizeof(system_program));
     identity = readCodeFsIdentity(&file, methods);
     assert(identity.status == CodeFsIdentityStatus::UnsupportedProgram);
     assert(identity.program_id == 0 && file.released);

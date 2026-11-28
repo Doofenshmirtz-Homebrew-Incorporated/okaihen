@@ -269,8 +269,9 @@ int main() {
 
     patch_folder_exists = false;
     loose_folder_exists = true;
-    const uint64_t old_id = 0x0100000000016000ull;
-    std::memcpy(policy + 0x90, &old_id, sizeof(old_id));
+    // A system program's policy keeps the native CodeFS.
+    const uint64_t system_id = 0x010000000000100dull;
+    std::memcpy(policy + 0x90, &system_id, sizeof(system_id));
     result = prepareCodeFsMount(&native_fs, &sd_fs, program_id, file_methods,
                                 directory_methods, &workspace);
     assert(result.status == CodeFsMountStatus::NativeOnly);

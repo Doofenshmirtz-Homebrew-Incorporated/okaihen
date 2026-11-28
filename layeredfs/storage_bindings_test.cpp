@@ -19,6 +19,15 @@ int main() {
     assert(!LayeredFs::bindStorage(&table, &objects[0], ProgramB, &view_a));
     assert(!LayeredFs::lookupStorage(&table, &objects[0]));
     assert(LayeredFs::baseApplicationId(NativeProgramA) == ProgramA);
+    // A Switch 1 game's 01 ID is its own application ID and folder.
+    assert(LayeredFs::baseApplicationId(0x0100b8e016f76000ull) ==
+           0x0100b8e016f76000ull);
+    assert(LayeredFs::contentsFolderId(0x0100b8e016f76000ull) ==
+           0x0100b8e016f76000ull);
+    assert(LayeredFs::contentsFolderId(0x0400f2c0115b6001ull) ==
+           0x0400f2c0115b6000ull);
+    assert(!LayeredFs::contentsFolderId(0x010000000000100dull));
+    assert(!LayeredFs::baseApplicationId(0x0400000000000000ull));
     LayeredFs::StorageBindingTable native_binding = {};
     assert(LayeredFs::bindStorage(&native_binding, &objects[0], NativeProgramA,
                                   &view_a));

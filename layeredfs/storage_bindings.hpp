@@ -35,9 +35,9 @@ struct StorageBindingTable {
 // A full table leaves the new storage unmodified. It must not fail FS's open.
 std::uint64_t baseApplicationId(std::uint64_t program_id);
 // The ID that names a title's mod folder, /kaihen/contents/<ID>/: the
-// running program ID with its last three hex digits cleared. Every Switch 2
-// program ID starts with 04, so this is the same form for Switch 2 games and
-// for Switch 1 games with a Switch 2 Edition. Zero for anything else.
+// running program ID with its last three hex digits cleared. It starts with
+// 04 for Switch 2 games and Switch 2 Editions, and with 01 for Switch 1
+// games. Zero for a program that is not a game (isApplicationProgramId).
 std::uint64_t contentsFolderId(std::uint64_t program_id);
 bool bindStorage(StorageBindingTable* table, void* storage,
                  std::uint64_t program_id, const MountedView* mount);

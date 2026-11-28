@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "codefs_bindings.hpp"
 #include "codefs_directory_view.hpp"
+#include "program_id.hpp"
 
 #include <stdint.h>
 
@@ -122,8 +123,7 @@ extern "C" void layeredfsObserveCodeFsMount(
     if (result || !output || !output->value || !*output->value ||
         !layeredfsSdFilesystem ||
         !layeredfsFsFileRead || !layeredfsCodeFsOpenFileOriginal ||
-        requested_program_id < 0x0400000000010000ull ||
-        requested_program_id > 0x04ffffffffffffffull) return;
+        !isApplicationProgramId(requested_program_id)) return;
 
     // The native mount returns the wrapper base through the output slot.
     // Its filesystem interface is at +8, like the qualified SD wrapper.
