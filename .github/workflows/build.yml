@@ -39,7 +39,7 @@ jobs:
         run: |
           docker build --build-arg DEVKIT_IMAGE=ounce-devkit \
               --output type=local,dest=out .
-          zip="okaihen-${GITHUB_SHA}.zip"
+          zip="okaihen.zip"
           (cd out && zip -q -r -X "$zip" ro hen bootstrap.bin libkaihen)
           (cd out && sha256sum "$zip" ro/main hen/main bootstrap.bin libkaihen/* > SHA256SUMS.txt)
           cat out/SHA256SUMS.txt
@@ -56,7 +56,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="build-${GITHUB_SHA}"
-          zip="out/okaihen-${GITHUB_SHA}.zip"
+          zip="out/okaihen.zip"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" --clobber "$zip" out/SHA256SUMS.txt
             gh release edit "$tag" \
