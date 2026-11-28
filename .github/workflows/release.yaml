@@ -10,7 +10,9 @@ name: Release
 
 on:
   push:
-    tags: ['[0-9]*']
+    tags:
+      - '[0-9]*'
+      - 'v*'
   workflow_dispatch:
 
 permissions:
