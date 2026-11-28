@@ -21,6 +21,8 @@ permissions:
 jobs:
   release:
     name: Build and publish kaiHEN.zip
+    # Build publishes 40-character commit-SHA tags; this workflow owns version tags.
+    if: github.event_name == 'workflow_dispatch' || length(github.ref_name) != 40
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

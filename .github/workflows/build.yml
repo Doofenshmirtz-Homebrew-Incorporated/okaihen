@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: ISC
 # CI build for okaihen core binaries (ro/main, hen/main, bootstrap.bin, libkaihen)
-# and rolling 'latest' GitHub Release on every push to main/master.
+# and a commit-tagged GitHub Release on every push to main/master.
 name: Build
 
 on:
@@ -54,8 +54,9 @@ jobs:
         run: |
           docker build --build-arg DEVKIT_IMAGE=ounce-devkit \
               --output type=local,dest=out .
-          (cd out && zip -q -r -X okaihen-latest.zip ro hen bootstrap.bin libkaihen)
-          (cd out && sha256sum okaihen-latest.zip ro/main hen/main bootstrap.bin libkaihen/* > SHA256SUMS.txt)
+          zip="okaihen-${GITHUB_SHA}.zip"
+          (cd out && zip -q -r -X "$zip" ro hen bootstrap.bin libkaihen)
+          (cd out && sha256sum "$zip" ro/main hen/main bootstrap.bin libkaihen/* > SHA256SUMS.txt)
           cat out/SHA256SUMS.txt
 
       - name: Upload build artifacts
@@ -64,21 +65,23 @@ jobs:
           name: okaihen-${{ github.sha }}
           path: out/
 
-      - name: Publish rolling latest release
+      - name: Publish commit release
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest --clobber \
-              out/okaihen-latest.zip out/SHA256SUMS.txt
-            gh release edit latest \
-              --title "okaihen latest (${GITHUB_SHA::7})" \
-              --notes "Rolling build from commit ${GITHUB_SHA}."
+          tag="$GITHUB_SHA"
+          zip="out/okaihen-${GITHUB_SHA}.zip"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" --clobber "$zip" out/SHA256SUMS.txt
+            gh release edit "$tag" \
+              --title "okaihen ${GITHUB_SHA::7}" \
+              --notes "Build from commit ${GITHUB_SHA}."
           else
-            gh release create latest \
+            gh release create "$tag" \
+              --target "$GITHUB_SHA" \
               --prerelease \
-              --title "okaihen latest (${GITHUB_SHA::7})" \
-              --notes "Rolling build from commit ${GITHUB_SHA}." \
-              out/okaihen-latest.zip out/SHA256SUMS.txt
+              --title "okaihen ${GITHUB_SHA::7}" \
+              --notes "Build from commit ${GITHUB_SHA}." \
+              "$zip" out/SHA256SUMS.txt
           fi
