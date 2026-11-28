@@ -33,6 +33,39 @@ u64 align32(u64 value) {
     return (value + 0x1f) & ~u64(0x1f);
 }
 
+constexpr u32 MinNativeSysResSize = 0x6000000u;  // 96 MiB (retail-proven Sw2 XCX cap)
+constexpr u32 MaxNativeSysResSize = 0x1fe00000u; // HOS SystemResourceSizeMax
+constexpr u32 MinMainStackSize    = 0x100000u;   // 1 MiB
+
+/// Raises unsigned META header resource fields (system_resource_size +0x14,
+/// main_thread_stack_size +0x1C) while leaving ACI0 and RSA-signed ACID intact.
+void boostUnsignedMetaHeader(u8* meta, u32 size) {
+    if (!meta || size < 0x80 || std::memcmp(meta, "META", 4) != 0)
+        return;
+    const u8 flags0 = meta[0x0c];
+    const bool is64 = (flags0 & 1u) != 0;
+    const u8 as_type = (flags0 >> 1) & 7u;
+    // Loader only permits non-zero system_resource_size on 64-bit 39/42-bit AS.
+    if (is64 && (as_type == 3u || as_type == 4u)) {
+        u32 sysres = 0;
+        std::memcpy(&sysres, meta + 0x14, sizeof(sysres));
+        if (sysres < MinNativeSysResSize) {
+            sysres = MinNativeSysResSize;
+        } else if (sysres > MaxNativeSysResSize) {
+            sysres = MaxNativeSysResSize;
+        } else {
+            sysres = (sysres + 0x1fffffu) & ~0x1fffffu;
+        }
+        std::memcpy(meta + 0x14, &sysres, sizeof(sysres));
+    }
+    u32 stack = 0;
+    std::memcpy(&stack, meta + 0x1c, sizeof(stack));
+    if (stack < MinMainStackSize) {
+        stack = MinMainStackSize;
+        std::memcpy(meta + 0x1c, &stack, sizeof(stack));
+    }
+}
+
 } // namespace
 
 Result readSignedPolicy(Handle loader_root, u64 program_id, u8 storage_id,
@@ -133,7 +166,20 @@ Result writeExeFsPackage(Handle fs_root, const char* executable_path,
         const u8 padding[0x20] = {};
         rc = writer.write(padding, policy_offset - main_size);
     }
-    if (R_SUCCEEDED(rc)) rc = writer.write(policy.bytes, policy.size);
+    if (R_SUCCEEDED(rc)) {
+        if (policy.size >= 0x80) {
+            u8 meta_hdr[0x80];
+            std::memcpy(meta_hdr, policy.bytes, sizeof(meta_hdr));
+            boostUnsignedMetaHeader(meta_hdr, policy.size);
+            rc = writer.write(meta_hdr, sizeof(meta_hdr));
+            if (R_SUCCEEDED(rc) && policy.size > sizeof(meta_hdr)) {
+                rc = writer.write(policy.bytes + sizeof(meta_hdr),
+                                  policy.size - sizeof(meta_hdr));
+            }
+        } else {
+            rc = writer.write(policy.bytes, policy.size);
+        }
+    }
     if (R_SUCCEEDED(rc)) rc = writer.finish();
     return rc;
 }

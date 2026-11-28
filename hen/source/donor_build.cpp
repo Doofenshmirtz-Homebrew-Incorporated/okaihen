@@ -256,6 +256,23 @@ Result Switch1DonorBuild::copyChunk() {
             const char* magic = ounce::game::donorMagic(file.name);
             R_UNLESS(!magic || (wanted >= 4 && !std::memcmp(g_donor_chunk, magic, 4)),
                      InvalidDonor);
+            // Boost unsigned META system_resource_size (+0x14) for 64-bit Sw1
+            // donors (e.g. 0 MiB Stardew -> 64 MiB) without touching ACID.
+            if (std::strcmp(file.name, "main.npdm") == 0 && wanted >= 0x20 &&
+                !std::memcmp(g_donor_chunk, "META", 4)) {
+                const u8 flags0 = g_donor_chunk[0x0c];
+                const bool is64 = (flags0 & 1u) != 0;
+                const u8 as_type = (flags0 >> 1) & 7u;
+                if (is64 && (as_type == 3u || as_type == 4u)) {
+                    u32 sysres = 0;
+                    std::memcpy(&sysres, g_donor_chunk + 0x14, sizeof(sysres));
+                    constexpr u32 MinSw1SysRes = 0x4000000u; // 64 MiB
+                    if (sysres < MinSw1SysRes) {
+                        sysres = MinSw1SysRes;
+                        std::memcpy(g_donor_chunk + 0x14, &sysres, sizeof(sysres));
+                    }
+                }
+            }
         }
         R_TRY(fsFileWrite(&part_, static_cast<s64>(written_), g_donor_chunk, wanted,
                           FsWriteOption_None));
