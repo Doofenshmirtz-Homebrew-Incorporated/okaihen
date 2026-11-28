@@ -8,14 +8,17 @@
 
 #include "nup.h"
 
-#define MAX_LOADED_MODULES 6
+#define MAX_LOADED_MODULES 12
 
 typedef struct {
     char name[32];
+    bool is_compat;
     u64 nro_base;
     u64 nso_base;
     void* src_buf;
     void* bss_buf;
+    u64 rodata_off;
+    u64 rodata_size;
     u64 data_mem_off;
     u64 total_size;
 
@@ -45,14 +48,19 @@ typedef struct {
 typedef struct {
     LoadedModule mods[MAX_LOADED_MODULES];
     u32 count;
+    bool has_compat;
 } ModuleSet;
 
 typedef u64 (*SymbolHookFn)(const char* name, u64 real_addr);
 
 Result elfLoadNupModules(ModuleSet* set, NupArchive* nup,
                          const NupFileInfo* exefs, u32 exefs_count);
+bool elfAttachSwitch1Compat(ModuleSet* set, u64 target_tid);
+void elfInitSwitch1CompatParams(const ModuleSet* set);
+void elfRunCompatInitArrays(ModuleSet* set);
 Result elfRelocateAll(ModuleSet* set, SymbolHookFn hook_fn, u32* out_unresolved);
 u64 elfFindSymbol(const ModuleSet* set, const char* name);
+u64 elfFindSymbolSkipCompat1(const ModuleSet* set, const char* name);
 const char* elfAddrToSymbol(const ModuleSet* set, u64 addr, u64* out_off);
 void elfLogMatchingSymbols(const ModuleSet* set, const char* substr);
 void elfRunInitArrays(const ModuleSet* set, void (*after_sdk_cb)(void));

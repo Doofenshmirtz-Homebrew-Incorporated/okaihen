@@ -39,7 +39,7 @@ static int g_cursor = 0;
 static FsFileSystem g_sd = {};
 static bool g_sd_open = false;
 static NupArchive g_nup = {};
-static ModuleSet g_mods = {};
+ModuleSet g_mods = {};
 
 static void fmt_addr_mod(u64 addr, char* out, size_t sz) {
     // Strip Switch 2 PAC signature bits from return addresses
@@ -193,9 +193,9 @@ static void on_sdk_user_exception(void* info) {
     const u64* q = (const u64*)info;
     const u32 exc_type = w[0];
     const u64 fp = q[30];
-    const u64 lr = q[31];
+    const u64 lr = q[31] & 0x0000ffffffffffffULL;
     const u64 sp = q[32];
-    const u64 pc = q[33];
+    const u64 pc = q[33] & 0x0000ffffffffffffULL;
     const u32 esr = w[69];
     const u64 far = q[36];
     char pc_s[64], lr_s[64];
@@ -210,16 +210,16 @@ static void on_sdk_user_exception(void* info) {
     nupLogf("  x0=%016llx x1=%016llx x2=%016llx x3=%016llx\n",
             (unsigned long long)q[1], (unsigned long long)q[2],
             (unsigned long long)q[3], (unsigned long long)q[4]);
-    nupLogf("  x4=%016llx x5=%016llx x6=%016llx x7=%016llx\n",
-            (unsigned long long)q[5], (unsigned long long)q[6],
-            (unsigned long long)q[7], (unsigned long long)q[8]);
+    nupLogf("  x8=%016llx x9=%016llx x19=%016llx x20=%016llx\n",
+            (unsigned long long)q[9], (unsigned long long)q[10],
+            (unsigned long long)q[20], (unsigned long long)q[21]);
     // Walk FP chain from faulting thread
     u64 fp_addr = fp;
     for (int i = 0; i < 16 && fp_addr && (fp_addr & 7ULL) == 0; i++) {
         if (!is_readable_addr(fp_addr, 16)) break;
         const u64* fpp = (const u64*)(uintptr_t)fp_addr;
         u64 next_fp = fpp[0];
-        u64 ret_lr = fpp[1];
+        u64 ret_lr = fpp[1] & 0x0000ffffffffffffULL;
         char bt_s[64];
         fmt_addr_mod(ret_lr, bt_s, sizeof(bt_s));
         u64 soff = 0;
@@ -302,151 +302,10 @@ void nupRecordWorkerThreadName(void* thread_type, const char* name) {
     }
 }
 
-typedef struct {
-    Result pause_rc;
-    Result ctx_rc;
-    u64 pc;
-    u64 lr;
-    u64 bt[16];
-    int bt_count;
-} ThreadSample;
-
-// Lock-free capture: pauses thread, copies registers + FP chain into local struct,
-// resumes thread on every path. Never calls nupLogf while paused.
-static void capture_thread_sample(Handle h, int max_frames, ThreadSample* out) {
-    memset(out, 0, sizeof(*out));
-    out->pause_rc = svcSetThreadActivity(h, ThreadActivity_Paused);
-    if (R_FAILED(out->pause_rc))
-        return;
-    ThreadContext ctx = {};
-    out->ctx_rc = svcGetThreadContext3(&ctx, h);
-    if (R_SUCCEEDED(out->ctx_rc)) {
-        out->pc = ctx.pc.x;
-        out->lr = ctx.lr;
-        u64 fp_addr = ctx.fp;
-        int n = 0;
-        if (max_frames > 16) max_frames = 16;
-        while (n < max_frames && fp_addr && (fp_addr & 7ULL) == 0) {
-            if (!is_readable_addr(fp_addr, 16))
-                break;
-            const u64* fp = (const u64*)(uintptr_t)fp_addr;
-            u64 next_fp = fp[0];
-            out->bt[n++] = fp[1];
-            if (!next_fp || next_fp <= fp_addr || (next_fp - fp_addr) > 0x100000ULL)
-                break;
-            fp_addr = next_fp;
-        }
-        out->bt_count = n;
-    }
-    svcSetThreadActivity(h, ThreadActivity_Runnable);
-}
-
-static void log_thread_sample(const char* label, const ThreadSample* s) {
-    if (R_FAILED(s->pause_rc)) {
-        nupLogf("  %s pause failed: 0x%x\n", label, s->pause_rc);
-        return;
-    }
-    if (R_FAILED(s->ctx_rc)) {
-        nupLogf("  %s getCtx3 failed: 0x%x\n", label, s->ctx_rc);
-        return;
-    }
-    char pc_s[64], lr_s[64];
-    fmt_addr_mod(s->pc, pc_s, sizeof(pc_s));
-    fmt_addr_mod(s->lr, lr_s, sizeof(lr_s));
-    u64 pc_off = 0, lr_off = 0;
-    const char* pc_sym = elfAddrToSymbol(&g_mods, s->pc, &pc_off);
-    const char* lr_sym = elfAddrToSymbol(&g_mods, s->lr, &lr_off);
-    nupLogf("  %s pc=%s (%s+0x%llx) lr=%s (%s+0x%llx)\n",
-            label, pc_s, pc_sym ? pc_sym : "?", (unsigned long long)pc_off,
-            lr_s, lr_sym ? lr_sym : "?", (unsigned long long)lr_off);
-    for (int i = 0; i < s->bt_count; i++) {
-        char bt_s[64];
-        fmt_addr_mod(s->bt[i], bt_s, sizeof(bt_s));
-        u64 soff = 0;
-        const char* sym = elfAddrToSymbol(&g_mods, s->bt[i], &soff);
-        if (sym)
-            nupLogf("    bt[%d] %016llx (%s) %s+0x%llx\n", i, (unsigned long long)s->bt[i], bt_s, sym, (unsigned long long)soff);
-        else
-            nupLogf("    bt[%d] %016llx (%s)\n", i, (unsigned long long)s->bt[i], bt_s);
-    }
-}
-
-static void sample_main_burst(u32 tick) {
-    if (g_main_thread_handle == INVALID_HANDLE)
-        return;
-    nupLogf("[hb] #%u MAIN 4-sample burst (200ms apart):\n", tick);
-    u64 prev_pc = 0, prev_lr = 0;
-    for (int k = 0; k < 4; k++) {
-        ThreadSample s;
-        capture_thread_sample(g_main_thread_handle, (k == 0) ? 16 : 4, &s);
-        if (k > 0 && R_SUCCEEDED(s.pause_rc) && R_SUCCEEDED(s.ctx_rc) &&
-            s.pc == prev_pc && s.lr == prev_lr) {
-            nupLogf("  main[%d] SAME pc=0x%llx lr=0x%llx (blocked)\n",
-                    k, (unsigned long long)s.pc, (unsigned long long)s.lr);
-        } else {
-            char lbl[16];
-            snprintf(lbl, sizeof(lbl), "main[%d]", k);
-            log_thread_sample(lbl, &s);
-            prev_pc = s.pc;
-            prev_lr = s.lr;
-        }
-        if (k < 3) svcSleepThread(200000000ULL);
-    }
-}
-
-static ThreadSample g_worker_samples[MAX_TRACKED_WORKERS];
-
-static void sample_workers_once(u32 tick) {
-    u32 cnt = g_worker_count;
-    if (cnt > MAX_TRACKED_WORKERS) cnt = MAX_TRACKED_WORKERS;
-    nupLogf("[hb] #%u WORKER sample (tracked=%u):\n", tick, cnt);
-    for (u32 i = 0; i < cnt; i++) {
-        capture_thread_sample(g_workers[i].handle, 6, &g_worker_samples[i]);
-    }
-    bool printed[MAX_TRACKED_WORKERS] = {};
-    for (u32 i = 0; i < cnt; i++) {
-        if (printed[i]) continue;
-        u32 group_cnt = 1;
-        for (u32 j = i + 1; j < cnt; j++) {
-            if (!printed[j] && g_worker_samples[j].pause_rc == g_worker_samples[i].pause_rc &&
-                g_worker_samples[j].ctx_rc == g_worker_samples[i].ctx_rc &&
-                g_worker_samples[j].pc == g_worker_samples[i].pc && g_worker_samples[j].lr == g_worker_samples[i].lr) {
-                printed[j] = true;
-                group_cnt++;
-            }
-        }
-        char lbl[80];
-        const char* nm = g_workers[i].name[0] ? g_workers[i].name : "?";
-        snprintf(lbl, sizeof(lbl), "worker#%u(%s x%u tid=%llu)",
-                 i, nm, group_cnt, (unsigned long long)g_workers[i].tid);
-        log_thread_sample(lbl, &g_worker_samples[i]);
-    }
-}
-
-static void sample_aov_tid_once(u32 tick) {
-    const u64 target_tid = g_aov_tid;
-    if (!target_tid) return;
-    u32 cnt = __atomic_load_n(&g_worker_count, __ATOMIC_ACQUIRE);
-    if (cnt > MAX_TRACKED_WORKERS) cnt = MAX_TRACKED_WORKERS;
-    for (u32 i = 0; i < cnt; i++) {
-        if (g_workers[i].tid == target_tid) {
-            ThreadSample s;
-            capture_thread_sample(g_workers[i].handle, 12, &s);
-            char lbl[80];
-            snprintf(lbl, sizeof(lbl), "[post-aov #%u] %s(tid=%llu)",
-                     tick, g_workers[i].name[0] ? g_workers[i].name : "?",
-                     (unsigned long long)target_tid);
-            log_thread_sample(lbl, &s);
-            return;
-        }
-    }
-}
-
 static void heartbeat_thread_fn(void* arg) {
     (void)arg;
-    u32 post_aov_samples = 0;
-    for (u32 t = 1; t <= 120; t++) {
-        svcSleepThread(100000000ULL);
+    for (u32 t = 1; t <= 12; t++) {
+        svcSleepThread(1000000000ULL);
         nupLogFlush();
         u64 used = 0, sys_used = 0, sys_tot = 0, ns_used = 0, ns_tot = 0;
         Result urc = svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
@@ -454,40 +313,15 @@ static void heartbeat_thread_fn(void* arg) {
         svcGetInfo(&sys_tot, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0);
         svcGetInfo(&ns_used, InfoType_UsedNonSystemMemorySize, CUR_PROCESS_HANDLE, 0);
         svcGetInfo(&ns_tot, InfoType_TotalNonSystemMemorySize, CUR_PROCESS_HANDLE, 0);
-        if (t <= 40 || (t % 10) == 0) {
-            ThreadSample ms;
-            capture_thread_sample(g_main_thread_handle, 4, &ms);
-            char pc_s[48], lr_s[48];
-            if (R_SUCCEEDED(ms.pause_rc) && R_SUCCEEDED(ms.ctx_rc)) {
-                fmt_addr_mod(ms.pc, pc_s, sizeof(pc_s));
-                fmt_addr_mod(ms.lr, lr_s, sizeof(lr_s));
-            } else {
-                snprintf(pc_s, sizeof(pc_s), "err");
-                snprintf(lr_s, sizeof(lr_s), "err");
-            }
-            nupLogf("[hb] #%u used=0x%llx(rc=0x%x) ns=0x%llx/0x%llx sysres=0x%llx/0x%llx files=%u workers=%u reent=%u main_pc=%s lr=%s\n",
-                    t, (unsigned long long)used, urc,
-                    (unsigned long long)ns_used, (unsigned long long)ns_tot,
-                    (unsigned long long)sys_used, (unsigned long long)sys_tot,
-                    g_open_file_count, g_worker_count, g_bad_reent_count, pc_s, lr_s);
-            static u32 logged_reents = 0;
-            u32 rc_now = g_bad_reent_count;
-            if (rc_now > 8) rc_now = 8;
-            while (logged_reents < rc_now) {
-                nupLogf("[reent] #%u caller=0x%llx\n", logged_reents,
-                        (unsigned long long)g_bad_reent_callers[logged_reents]);
-                logged_reents++;
-            }
-        }
-        if (__atomic_load_n(&g_post_aov_active, __ATOMIC_ACQUIRE) && post_aov_samples < 5) {
-            post_aov_samples++;
-            sample_aov_tid_once(t);
-            if (post_aov_samples == 1 || post_aov_samples == 3)
-                sample_workers_once(t);
-        } else if ((t == 15 || t == 30) && g_worker_count > 0) {
-            sample_workers_once(t);
-        }
-        if (t == 50) sample_main_burst(t);
+        nupLogf("[hb] %us used=0x%llx(rc=0x%x) ns=0x%llx/0x%llx sysres=0x%llx/0x%llx files=%u workers=%u reent=%u\n",
+                t, (unsigned long long)used, urc,
+                (unsigned long long)ns_used, (unsigned long long)ns_tot,
+                (unsigned long long)sys_used, (unsigned long long)sys_tot,
+                g_open_file_count, g_worker_count, g_bad_reent_count);
+    }
+    for (;;) {
+        svcSleepThread(2000000000ULL);
+        nupLogFlush();
     }
 }
 
@@ -659,6 +493,11 @@ static void register_sdk_abort_observers(void) {
     }
 }
 
+void nupOnBeforeInitSdkModule(void) {
+    register_sdk_exception_handler();
+    register_sdk_abort_observers();
+}
+
 void nupOnBeforeNninitStartup(void) {
     register_sdk_exception_handler();
 }
@@ -670,6 +509,7 @@ void nupOnBeforeNnMain(void) {
 
 static void cb_notify_exception_ready(void) {
     nupLogf("[6/6] nn::init::Start -> notifyExceptionHandlerReady\n");
+    register_sdk_exception_handler();
 }
 
 static void cb_call_initializers(void) {
@@ -722,11 +562,44 @@ static void dump_latest_erpt(Handle hen_sm) {
     }
     const u32 count = *(const u32*)list;
     nupLogf("[erpt] %u crash report(s) available\n", count);
+    u32 chosen_k = 0;
+    for (u32 k = 0; k < count && k < 10; k++) {
+        Service rep = {};
+        if (R_FAILED(serviceDispatch(&r, 0, .out_num_objects = 1, .out_objects = &rep)))
+            break;
+        struct { u8 id[20]; } in;
+        memcpy(in.id, list + 8 + k * 0x70 + 4, 20);
+        bool skip_bg = false;
+        if (R_SUCCEEDED(serviceDispatchIn(&rep, 0, in))) {
+            static u8 head[0x800];
+            u32 got = 0;
+            if (R_SUCCEEDED(serviceDispatchOut(&rep, 1, got,
+                    .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
+                    .buffers = {{head, sizeof(head)}})) && got > 24) {
+                for (u32 at = 0; at + 24 < got; at++) {
+                    if (memcmp(head + at, "ErrorCode", 9) == 0 && (head[at + 9] & 0xE0) == 0xA0) {
+                        u32 len = head[at + 9] & 31;
+                        char code[32] = {};
+                        memcpy(code, head + at + 10, len < 31 ? len : 31);
+                        if (strncmp(code, "2155-", 5) == 0 || strncmp(code, "2110-", 5) == 0)
+                            skip_bg = true;
+                        break;
+                    }
+                }
+            }
+            serviceDispatch(&rep, 4);
+        }
+        serviceClose(&rep);
+        if (!skip_bg) {
+            chosen_k = k;
+            break;
+        }
+    }
     if (count > 0) {
         Service rep = {};
         if (R_SUCCEEDED(serviceDispatch(&r, 0, .out_num_objects = 1, .out_objects = &rep))) {
             struct { u8 id[20]; } in;
-            memcpy(in.id, list + 8 + 4, 20);
+            memcpy(in.id, list + 8 + chosen_k * 0x70 + 4, 20);
             if (R_SUCCEEDED(serviceDispatchIn(&rep, 0, in))) {
                 static u8 buf[0x10000];
                 fsFsDeleteFile(&g_sd, "/kaihen/last_erpt.bin");
@@ -752,8 +625,8 @@ static void dump_latest_erpt(Handle hen_sm) {
                                 u32 len = buf[at + 9] & 31;
                                 char code[32] = {};
                                 memcpy(code, buf + at + 10, len < 31 ? len : 31);
-                                nupLogf("[erpt] latest ErrorCode='%s' (dumped %lld bytes to /kaihen/last_erpt.bin)\n",
-                                        code, (long long)pos);
+                                nupLogf("[erpt] latest ErrorCode='%s' [idx=%u] (dumped %lld bytes to /kaihen/last_erpt.bin)\n",
+                                        code, chosen_k, (long long)pos);
                                 code_logged = true;
                                 break;
                             }
@@ -766,7 +639,7 @@ static void dump_latest_erpt(Handle hen_sm) {
                     fsFsCommit(&g_sd);
                 }
                 if (!code_logged)
-                    nupLogf("[erpt] dumped %lld bytes to /kaihen/last_erpt.bin\n", (long long)pos);
+                    nupLogf("[erpt] dumped %lld bytes [idx=%u] to /kaihen/last_erpt.bin\n", (long long)pos, chosen_k);
                 serviceDispatch(&rep, 4);
             }
             serviceClose(&rep);
@@ -781,7 +654,7 @@ static Result launch_nup(const NupEntry* entry, bool headless) {
     g_sdk_ex_registered = false;
     g_worker_count = 0;
     nupLogInit(&g_sd, "/kaihen/nup-loader.log");
-    nupLogf("=== nup-loader [build=0325-feio9] (%s): %s (tid=%016llx) ===\n",
+    nupLogf("=== nup-loader [build=0325-s1compat5] (%s): %s (tid=%016llx) ===\n",
             headless ? "headless" : "ui",
             entry->path, (unsigned long long)entry->title_id);
 
@@ -839,10 +712,18 @@ static Result launch_nup(const NupEntry* entry, bool headless) {
             nupLogf("[!] nupOpenFull failed: 0x%x\n", rc);
             return rc;
         }
-        nupLogf("[2/6] TOC loaded: dirs=%llu files=%llu romfs=%d\n",
+        nupLogf("[2/6] TOC loaded: parts=%u dirs=%llu files=%llu romfs_layers=%u sel_tid=%016llx\n",
+                g_nup.part_count,
                 (unsigned long long)g_nup.dir_count,
                 (unsigned long long)g_nup.file_count,
-                g_nup.has_romfs ? 1 : 0);
+                g_nup.romfs_layer_count,
+                (unsigned long long)g_nup.title_id);
+        for (u32 pi = 0; pi < g_nup.part_count && pi < 16; pi++) {
+            const NupPartEntry* pe = &g_nup.parts[pi];
+            nupLogf("  part[%u]: tid=%016llx kind=%u flags=0x%x ver=%u exefs=%u romfs=%u\n",
+                    pi, (unsigned long long)pe->title_id, pe->kind, pe->flags,
+                    pe->version, pe->exefs_dir_idx, pe->romfs_dir_idx);
+        }
     }
 
     if (!headless) { printf("  [3/6] Mapping ExeFS NSOs via ldr:ro...\n"); consoleUpdate(NULL); }
@@ -853,19 +734,28 @@ static Result launch_nup(const NupEntry* entry, bool headless) {
         return rc;
     }
 
+    const u64 sel_tid = g_nup.title_id ? g_nup.title_id : entry->title_id;
+    elfAttachSwitch1Compat(&g_mods, sel_tid);
     if (!headless) { printf("  [4/6] Relocating %u modules & hooking nn::fs / nn::sm...\n", g_mods.count); consoleUpdate(NULL); }
-    hooksInit(&g_nup, &g_sd, entry->title_id, hen_sm);
+    hooksInit(&g_nup, &g_sd, sel_tid, hen_sm);
     u32 unresolved = 0;
     rc = elfRelocateAll(&g_mods, hooksResolve, &unresolved);
     if (R_FAILED(rc)) {
         nupLogf("[!] elfRelocateAll failed: 0x%x\n", rc);
         return rc;
     }
-    const u64 init_start_addr = elfFindSymbol(&g_mods, "_ZN2nn4init5StartEmmPFvvES2_S2_");
+    u64 init_start_addr = elfFindSymbol(&g_mods, "_ZN2nn4init5StartEmmPFvvES2_S2_");
+    bool init_start_4arg = false;
+    if (!init_start_addr) {
+        init_start_addr = elfFindSymbol(&g_mods, "_ZN2nn4init5StartEmmPFvvES2_");
+        if (init_start_addr)
+            init_start_4arg = true;
+    }
     const u64 startup_addr = elfFindSymbol(&g_mods, "nninitStartup");
     const u64 main_addr = elfFindSymbol(&g_mods, "nnMain");
-    nupLogf("[4/6] reloc done: unresolved=%u nn::init::Start=%016llx nninitStartup=%016llx nnMain=%016llx\n",
-            unresolved, (unsigned long long)init_start_addr,
+    nupLogf("[4/6] reloc done: unresolved=%u compat=%d nn::init::Start=%016llx(%s) nninitStartup=%016llx nnMain=%016llx\n",
+            unresolved, g_mods.has_compat ? 1 : 0, (unsigned long long)init_start_addr,
+            init_start_addr ? (init_start_4arg ? "4arg" : "5arg") : "manual",
             (unsigned long long)startup_addr, (unsigned long long)main_addr);
     if (!init_start_addr && !main_addr) {
         nupLogf("[!] entry symbol not found!\n");
@@ -883,10 +773,10 @@ static Result launch_nup(const NupEntry* entry, bool headless) {
     } else {
         nupLogf("[5/6] headless handoff (console/vi/nv/hid never initialized), closing applet\n");
     }
-    // Switch 1 titles request "nvdrv" via sm::GetServiceHandle, which does not
-    // exist in Switch 2's sm (it blocks forever). On Switch 2, nvdrv is delegated
-    // through AM -> GSV1 -> gsvOpenNvServices, so pre-open it before appletExit().
-    if ((entry->title_id >> 56) == 0x01) {
+    // When CompatibilityPack (compat2) is NOT attached (e.g. testing on a 0400 host),
+    // pre-open GSV nvservices; when compat2 IS attached in a 0100 host, leave GSV
+    // untouched so compat2 initializes appletOE NxCompat2000 -> GSV1 -> 1402 itself!
+    if ((sel_tid >> 56) == 0x01 && !g_mods.has_compat) {
         Result gsv_rc = gsvInitialize();
         Handle nv_h = INVALID_HANDLE;
         Result nv_rc = R_SUCCEEDED(gsv_rc) ? gsvOpenNvServices(&nv_h) : gsv_rc;
@@ -993,19 +883,62 @@ static Result launch_nup(const NupEntry* entry, bool headless) {
                 (unsigned long long)tot_before);
     }
 
+    const Handle main_thread = envGetMainThreadHandle();
     if (init_start_addr) {
-        typedef void (*NnInitStartFn)(u64, u64, void (*)(void), void (*)(void), void (*)(void));
-        const Handle main_thread = envGetMainThreadHandle();
-        nupLogf("[6/6] calling nn::init::Start(thread=0x%x) @ %016llx\n",
+        nupLogf("[6/6] calling nn::init::Start(%s, thread=0x%x) @ %016llx\n",
+                init_start_4arg ? "4arg" : "5arg",
                 main_thread, (unsigned long long)init_start_addr);
-        ((NnInitStartFn)(uintptr_t)init_start_addr)(
-            (u64)main_thread, 0,
-            cb_notify_exception_ready, cb_call_initializers, cb_call_finalizers);
+        if (init_start_4arg) {
+            typedef void (*NnInitStart4Fn)(u64, u64, void (*)(void), void (*)(void));
+            ((NnInitStart4Fn)(uintptr_t)init_start_addr)(
+                (u64)main_thread, 0,
+                cb_notify_exception_ready, cb_call_initializers);
+        } else {
+            typedef void (*NnInitStart5Fn)(u64, u64, void (*)(void), void (*)(void), void (*)(void));
+            ((NnInitStart5Fn)(uintptr_t)init_start_addr)(
+                (u64)main_thread, 0,
+                cb_notify_exception_ready, cb_call_initializers, cb_call_finalizers);
+        }
         nupLogf("[6/6] nn::init::Start returned\n");
     } else {
-        if (startup_addr)
+        nupLogf("[6/6] manual Switch 1 SDK startup sequence (thread=0x%x)\n", main_thread);
+        u64 fn = 0;
+        if ((fn = elfFindSymbolSkipCompat1(&g_mods, "__nnDetailInitLibc0"))) {
+            nupLogf("[6/6] calling __nnDetailInitLibc0 @ %016llx\n", (unsigned long long)fn);
+            ((void (*)(void))(uintptr_t)fn)();
+        }
+        if ((fn = elfFindSymbolSkipCompat1(&g_mods, "nnosInitialize"))) {
+            nupLogf("[6/6] calling nnosInitialize @ %016llx\n", (unsigned long long)fn);
+            ((void (*)(u32, void*))(uintptr_t)fn)(main_thread, NULL);
+        }
+        register_sdk_exception_handler();
+        elfInitSwitch1CompatParams(&g_mods);
+        elfRunCompatInitArrays(&g_mods);
+        if ((fn = elfFindSymbolSkipCompat1(&g_mods, "__nnDetailInitLibc1")) ||
+            (fn = elfFindSymbolSkipCompat1(&g_mods, "_init_libc1"))) {
+            nupLogf("[6/6] calling InitLibc1 @ %016llx\n", (unsigned long long)fn);
+            ((void (*)(void))(uintptr_t)fn)();
+        }
+        if ((fn = elfFindSymbolSkipCompat1(&g_mods, "nndiagStartup"))) {
+            nupLogf("[6/6] calling nndiagStartup @ %016llx\n", (unsigned long long)fn);
+            ((void (*)(void))(uintptr_t)fn)();
+        }
+        if ((fn = elfFindSymbolSkipCompat1(&g_mods, "nninitInitializeSdkModule"))) {
+            nupLogf("[6/6] calling nninitInitializeSdkModule @ %016llx\n", (unsigned long long)fn);
+            ((void (*)(void))(uintptr_t)fn)();
+        }
+        register_sdk_exception_handler();
+        if (startup_addr) {
+            nupLogf("[6/6] calling nninitStartup @ %016llx\n", (unsigned long long)startup_addr);
             ((void (*)(void))(uintptr_t)startup_addr)();
+        }
+        if ((fn = elfFindSymbolSkipCompat1(&g_mods, "__nnDetailInitLibc2")) ||
+            (fn = elfFindSymbolSkipCompat1(&g_mods, "_init_libc2"))) {
+            nupLogf("[6/6] calling InitLibc2 @ %016llx\n", (unsigned long long)fn);
+            ((void (*)(void))(uintptr_t)fn)();
+        }
         elfRunInitArrays(&g_mods, register_sdk_abort_observers);
+        nupLogf("[6/6] calling nnMain @ %016llx\n", (unsigned long long)main_addr);
         ((void (*)(void))(uintptr_t)main_addr)();
     }
     nupLogClose();

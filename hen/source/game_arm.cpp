@@ -179,6 +179,33 @@ HenGameStatus GameArm::status() const {
     return status_;
 }
 
+Result GameArm::setNextPackage(const HenNextPackage& next_package) {
+    size_t length = 0;
+    while (length < sizeof(next_package.path) && next_package.path[length] != '\0') {
+        length++;
+    }
+    if (length < 10 || length >= sizeof(next_package.path) ||
+        std::memcmp(next_package.path, "@Sdcard:/", 9) != 0) {
+        return UnexpectedState;
+    }
+    std::memset(next_package_path_, 0, sizeof(next_package_path_));
+    std::memcpy(next_package_path_, next_package.path, length);
+    next_package_set_ = true;
+    if (next_package.auto_arm) {
+        auto_arm_pending_ = true;
+    }
+    return 0;
+}
+
+void GameArm::clearNextPackage() {
+    next_package_set_ = false;
+    std::memset(next_package_path_, 0, sizeof(next_package_path_));
+}
+
+void GameArm::armNextLaunch() {
+    auto_arm_pending_ = true;
+}
+
 void GameArm::fault(Result result) {
     const GameTraceSnapshot previous = trace_.snapshot();
     const u32 cause = gate_failure_step_
@@ -305,10 +332,13 @@ Result GameArm::openPackage() {
 }
 
 Result GameArm::waitForInput() {
-    if (sampleArm() != InputChoice::Pressed) {
+    const bool auto_armed = auto_arm_pending_;
+    if (auto_armed) {
+        auto_arm_pending_ = false;
+    } else if (sampleArm() != InputChoice::Pressed) {
         return 0;
     }
-    // R arms the hbmenu loader.
+    // R (or one-shot auto-arm) arms the next CodeFS swap.
     if (!policy_ready_) {
         // No native policy is saved yet. The launch is still armed: a Switch 1
         // title's donor carries its own policy, and a native title is let
@@ -542,7 +572,14 @@ Result GameArm::receiveGameMount() {
     }
 
     package_.emplace(*memory_, filesystem_root_);
-    if (switch1) {
+    if (next_package_set_) {
+        char override_path[HEN_NEXT_PACKAGE_PATH_SIZE] = {};
+        std::memcpy(override_path, next_package_path_, sizeof(override_path));
+        // Always clear after one consumption so hbmenu can never be locked out.
+        clearNextPackage();
+        rc = package_->open(override_path, current_mount_, attributes);
+        trace_.write(GameTracePoint_PackageOpened, rc, 3);
+    } else if (switch1) {
         // Loader loads every module of a Switch 1 title from its code FS, so
         // the title needs a donor built from a Switch 1 ExeFS: its own, or
         // else the shared default donor. A title with neither starts stock.

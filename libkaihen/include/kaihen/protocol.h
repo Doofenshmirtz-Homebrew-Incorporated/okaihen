@@ -123,7 +123,32 @@ typedef enum {
     /// Opens adraw:a and asks for its applet sessions. Returns
     /// HenAdrawProbeResult. Read-only capability probe.
     HenHomebrewCommand_ProbeAdraw = 27,
+    /// Takes HenNextPackage. Overrides the next armed CodeFS swap with a
+    /// one-shot @Sdcard:/... package path (auto-clears after one swap so
+    /// hbmenu can never be locked out).
+    HenHomebrewCommand_SetNextPackage = 28,
+    /// Clears any pending one-shot next-package override so the next armed
+    /// launch boots the default hbmenu package.
+    HenHomebrewCommand_ClearNextPackage = 29,
+    /// Auto-arms the next game launch without requiring the R button to be
+    /// held (used by plugins such as the GameChat C-button HBMenu trigger).
+    HenHomebrewCommand_ArmNextLaunch = 30,
 } HenHomebrewCommand;
+
+#define HEN_NEXT_PACKAGE_PATH_SIZE 128
+
+/// One-shot override package request for HenHomebrewCommand_SetNextPackage.
+typedef struct {
+    u8 auto_arm;                              ///< Non-zero to auto-arm without holding R.
+    u8 reserved[3];
+    char path[HEN_NEXT_PACKAGE_PATH_SIZE];    ///< NUL-terminated "@Sdcard:/..." path.
+} HenNextPackage;
+
+#ifdef __cplusplus
+static_assert(sizeof(HenNextPackage) == 132, "HenNextPackage layout");
+#else
+_Static_assert(sizeof(HenNextPackage) == 132, "HenNextPackage layout");
+#endif
 
 typedef struct {
     u32 open_result;

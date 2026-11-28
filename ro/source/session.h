@@ -7,7 +7,7 @@
 #include "results.h"
 #include "wire.h"
 
-constexpr u32 RoMaxNrr = 8;
+constexpr u32 RoMaxNrr = 32;
 constexpr u32 RoMaxJit = 512;
 
 /// What RO has mapped for a loaded image, in RoLoadedImage::mapped.

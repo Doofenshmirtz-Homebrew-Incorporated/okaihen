@@ -481,6 +481,23 @@ void HenServer::serveHomebrewCommand(const ReceivedRequest& request, u32 index,
         reply.close_copy_after_send = R_SUCCEEDED(reply.result);
         break;
     }
+    case HenHomebrewCommand_SetNextPackage: {
+        HenNextPackage next_pkg = {};
+        if (request.data_size < sizeof(next_pkg)) {
+            break;
+        }
+        std::memcpy(&next_pkg, request.data, sizeof(next_pkg));
+        reply.result = game_.setNextPackage(next_pkg);
+        break;
+    }
+    case HenHomebrewCommand_ClearNextPackage:
+        game_.clearNextPackage();
+        reply.result = 0;
+        break;
+    case HenHomebrewCommand_ArmNextLaunch:
+        game_.armNextLaunch();
+        reply.result = 0;
+        break;
     default:
         break;
     }

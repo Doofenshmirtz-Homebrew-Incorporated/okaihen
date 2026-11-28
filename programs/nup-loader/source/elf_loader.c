@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "elf_loader.h"
+#include "hooks.h"
 #include "log.h"
 #include "zbic.h"
 
@@ -332,6 +333,8 @@ static Result load_one_nso(NupArchive* nup, const NupFileInfo* fi, u32 index, Lo
     out->nso_base = nro_base + 0x1000;
     out->src_buf = buf;
     out->bss_buf = bss_buf;
+    out->rodata_off = rm;
+    out->rodata_size = ro_seg_sz;
     out->data_mem_off = dm;
     out->total_size = dm + data_seg_sz + bss_seg_sz;
 
@@ -378,27 +381,245 @@ Result elfLoadNupModules(ModuleSet* set, NupArchive* nup,
     return 0;
 }
 
-u64 elfFindSymbol(const ModuleSet* set, const char* name) {
+static u32 sysv_elf_hash(const char* name) {
+    u32 h = 0;
+    for (const unsigned char* p = (const unsigned char*)name; *p; p++) {
+        h = (h << 4) + *p;
+        const u32 g = h & 0xf0000000u;
+        if (g) h ^= g >> 24;
+        h &= ~g;
+    }
+    return h;
+}
+
+static u64 lookup_in_module(const LoadedModule* mod, const char* name, bool* out_weak) {
+    if (!mod || !mod->symtab || !mod->strtab || !name || !name[0])
+        return 0;
+    const Elf64_Sym* syms = (const Elf64_Sym*)mod->symtab;
+    if (mod->sysv_hash_off) {
+        const u32* ht = (const u32*)((const u8*)(uintptr_t)mod->nso_base + mod->sysv_hash_off);
+        const u32 nbucket = ht[0];
+        const u32 nchain = ht[1];
+        if (nbucket > 0 && nchain <= mod->sym_count + 1) {
+            const u32* buckets = ht + 2;
+            const u32* chains = buckets + nbucket;
+            const u32 hv = sysv_elf_hash(name);
+            for (u32 i = buckets[hv % nbucket]; i != 0 && i < nchain && i < mod->sym_count; i = chains[i]) {
+                if (syms[i].st_shndx == 0 || syms[i].st_value == 0 || syms[i].st_name >= mod->strsz)
+                    continue;
+                if (strcmp(mod->strtab + syms[i].st_name, name) == 0) {
+                    if (out_weak) *out_weak = (ELF64_ST_BIND(syms[i].st_info) == STB_WEAK);
+                    return mod->nso_base + syms[i].st_value;
+                }
+            }
+            return 0;
+        }
+    }
+    for (u32 i = 1; i < mod->sym_count; i++) {
+        if (syms[i].st_shndx == 0 || syms[i].st_value == 0 || syms[i].st_name >= mod->strsz)
+            continue;
+        if (strcmp(mod->strtab + syms[i].st_name, name) == 0) {
+            if (out_weak) *out_weak = (ELF64_ST_BIND(syms[i].st_info) == STB_WEAK);
+            return mod->nso_base + syms[i].st_value;
+        }
+    }
+    return 0;
+}
+
+static u64 find_symbol_impl(const ModuleSet* set, const char* name, bool skip_compat1) {
+    if (!set || !name || !name[0])
+        return 0;
     u64 weak_addr = 0;
     for (u32 m = 0; m < set->count; m++) {
         const LoadedModule* mod = &set->mods[m];
-        const Elf64_Sym* syms = (const Elf64_Sym*)mod->symtab;
-        for (u32 i = 1; i < mod->sym_count; i++) {
-            if (syms[i].st_shndx == 0 || syms[i].st_value == 0)
-                continue;
-            if (syms[i].st_name >= mod->strsz)
-                continue;
-            if (strcmp(mod->strtab + syms[i].st_name, name) == 0) {
-                const u64 addr = mod->nso_base + syms[i].st_value;
-                if (ELF64_ST_BIND(syms[i].st_info) == STB_WEAK) {
-                    if (!weak_addr) weak_addr = addr;
-                } else {
-                    return addr;
-                }
+        if (skip_compat1 && mod->is_compat && strcmp(mod->name, "compat1") == 0)
+            continue;
+        bool is_weak = false;
+        const u64 addr = lookup_in_module(mod, name, &is_weak);
+        if (addr) {
+            if (is_weak) {
+                if (!weak_addr) weak_addr = addr;
+            } else {
+                return addr;
             }
         }
     }
     return weak_addr;
+}
+
+u64 elfFindSymbol(const ModuleSet* set, const char* name) {
+    return find_symbol_impl(set, name, false);
+}
+
+u64 elfFindSymbolSkipCompat1(const ModuleSet* set, const char* name) {
+    return find_symbol_impl(set, name, true);
+}
+
+typedef struct {
+    struct {
+        const void* ptr;
+        s32 size;
+        u32 pad;
+    } regions[11];
+    s32 region_count;
+    u32 pad_b4;
+    u64 graphics_ctl;
+    u64 movie_ctl;
+    u64 audio_ctl;
+    u64 misc_ctl;
+} NupCompatParam;
+
+_Static_assert(sizeof(NupCompatParam) == 0xd8, "NupCompatParam size");
+
+static alignas(16) NupCompatParam g_compat_param;
+static const NupCompatParam* g_kernel_compat_param = NULL;
+static bool g_compat_params_inited = false;
+static bool g_compat_ctors_ran = false;
+static alignas(16) u8 g_dummy_runtime_obj[64];
+
+static void stub_protect_relro(const void* a, const void* b, const void* c, const void* d, const void* e) {
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+}
+
+static bool stub_false(void) {
+    return false;
+}
+
+static void unresolved_plt_stub(void) {
+    const u64 caller = (u64)(uintptr_t)__builtin_return_address(0);
+    nupLogf("!!! CALLED UNRESOLVED PLT STUB from caller=0x%016llx\n", (unsigned long long)caller);
+    svcBreak(BreakReason_Panic, caller, 0);
+}
+
+bool elfAttachSwitch1Compat(ModuleSet* set, u64 target_tid) {
+    if (!set || (target_tid >> 56) != 0x01)
+        return false;
+    u64 host_pid = 0;
+    svcGetInfo(&host_pid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
+    if ((host_pid >> 56) != 0x01) {
+        nupLogf("[compat] target=%016llx is Switch 1, but host=%016llx is Switch 2 (no CompatibilityPack mapped)\n",
+                (unsigned long long)target_tid, (unsigned long long)host_pid);
+        return false;
+    }
+
+    g_kernel_compat_param = NULL;
+    g_compat_params_inited = false;
+    g_compat_ctors_ran = false;
+    LoadedModule compat1 = {}, compat2 = {};
+    bool got_c1 = false, got_c2 = false;
+    const u64 self_pc = (u64)(uintptr_t)&elfAttachSwitch1Compat;
+
+    u64 addr = 0;
+    for (int iter = 0; iter < 512; iter++) {
+        MemoryInfo mi = {};
+        u32 pi = 0;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, addr)) || mi.size == 0)
+            break;
+        const u64 next = mi.addr + mi.size;
+        if (next <= addr)
+            break;
+        addr = next;
+
+        // Check standalone CodeStatic RO pages for kernel's CompatibilityParameter record
+        if (mi.type == 3 && mi.perm == 1 && mi.size <= 0x10000) {
+            const u64 cand_ptr = *(const u64*)(uintptr_t)(mi.addr + 8);
+            if (cand_ptr >= mi.addr && cand_ptr + sizeof(NupCompatParam) <= mi.addr + mi.size) {
+                const NupCompatParam* cp = (const NupCompatParam*)(uintptr_t)cand_ptr;
+                if (cp->region_count >= 0 && cp->region_count <= 11) {
+                    g_kernel_compat_param = cp;
+                    nupLogf("[compat] found kernel CompatParam @ 0x%llx (regions=%d gfx=0x%llx mov=0x%llx aud=0x%llx misc=0x%llx)\n",
+                            (unsigned long long)cand_ptr, cp->region_count,
+                            (unsigned long long)cp->graphics_ctl, (unsigned long long)cp->movie_ctl,
+                            (unsigned long long)cp->audio_ctl, (unsigned long long)cp->misc_ctl);
+                }
+            }
+            continue;
+        }
+
+        if (mi.type != 3 || mi.perm != 5 || mi.size < 0x1000)
+            continue;
+        if (self_pc >= mi.addr && self_pc < mi.addr + mi.size)
+            continue;
+        bool already_loaded = false;
+        for (u32 m = 0; m < set->count; m++) {
+            if (mi.addr >= set->mods[m].nro_base &&
+                mi.addr < set->mods[m].nso_base + set->mods[m].total_size) {
+                already_loaded = true;
+                break;
+            }
+        }
+        if (already_loaded)
+            continue;
+
+        MemoryInfo mi_ro = {}, mi_rw = {};
+        u32 pi2 = 0;
+        if (R_FAILED(svcQueryMemory(&mi_ro, &pi2, mi.addr + mi.size)) ||
+            mi_ro.type != 3 || mi_ro.perm != 1)
+            continue;
+        if (R_FAILED(svcQueryMemory(&mi_rw, &pi2, mi_ro.addr + mi_ro.size)) ||
+            mi_rw.type != 4 || (mi_rw.perm & 3) != 3)
+            continue;
+
+        // Check if another CodeMutable region immediately follows (.data + .bss split)
+        u64 rw_end = mi_rw.addr + mi_rw.size;
+        MemoryInfo mi_rw2 = {};
+        if (R_SUCCEEDED(svcQueryMemory(&mi_rw2, &pi2, rw_end)) &&
+            mi_rw2.addr == rw_end && mi_rw2.type == 4 && (mi_rw2.perm & 3) == 3) {
+            rw_end += mi_rw2.size;
+        }
+
+        LoadedModule cand = {};
+        cand.is_compat = true;
+        cand.nro_base = mi.addr;
+        cand.nso_base = mi.addr;
+        cand.rodata_off = mi_ro.addr - mi.addr;
+        cand.rodata_size = mi_ro.size;
+        cand.data_mem_off = mi_rw.addr - mi.addr;
+        cand.total_size = rw_end - mi.addr;
+        if (!parse_mod0(&cand))
+            continue;
+
+        bool dummy_weak = false;
+        if (lookup_in_module(&cand, "_ZN2nn6compat6detail25SetCompatibilityParameterEPNS0_22CompatibilityParameterE", &dummy_weak)) {
+            snprintf(cand.name, sizeof(cand.name), "compat1");
+            compat1 = cand;
+            got_c1 = true;
+            nupLogf("[compat] discovered compat1 (nnCompatThin) @ %016llx size=0x%llx syms=%u\n",
+                    (unsigned long long)cand.nso_base, (unsigned long long)cand.total_size, cand.sym_count);
+            addr = rw_end;
+        } else if (lookup_in_module(&cand, "_ZN2nn2ro25LookupNextSymbolForCompatEPmPKc", &dummy_weak)) {
+            snprintf(cand.name, sizeof(cand.name), "compat2");
+            compat2 = cand;
+            got_c2 = true;
+            nupLogf("[compat] discovered compat2 (nnCompat) @ %016llx size=0x%llx syms=%u\n",
+                    (unsigned long long)cand.nso_base, (unsigned long long)cand.total_size, cand.sym_count);
+            addr = rw_end;
+        } else {
+            nupLogf("[compat] skipping host CodeStatic NSO @ %016llx size=0x%llx syms=%u\n",
+                    (unsigned long long)cand.nso_base, (unsigned long long)cand.total_size, cand.sym_count);
+            addr = rw_end;
+        }
+    }
+
+    if (!got_c1 || !got_c2 || set->count + 2 > MAX_LOADED_MODULES) {
+        nupLogf("[compat] attach incomplete: got_c1=%d got_c2=%d count=%u\n",
+                got_c1 ? 1 : 0, got_c2 ? 1 : 0, set->count);
+        return false;
+    }
+
+    // Insert [compat1, compat2] immediately before sdk so:
+    //  - symbol lookup order is: main -> subsdk* -> compat1 -> compat2 -> sdk
+    //  - init order (reverse) is: sdk -> compat2 -> compat1 -> subsdk* -> main
+    u32 ins = set->count;
+    if (ins > 0 && strcmp(set->mods[ins - 1].name, "sdk") == 0) {
+        ins--;
+        set->mods[ins + 2] = set->mods[ins];
+    }
+    set->mods[ins] = compat1;
+    set->mods[ins + 1] = compat2;
+    set->count += 2;
+    set->has_compat = true;
+    return true;
 }
 
 static u32 apply_relr(const LoadedModule* mod) {
@@ -475,11 +696,34 @@ static void apply_rela_table(const ModuleSet* set, const LoadedModule* mod,
         const char* name = (sym->st_name < mod->strsz) ? (mod->strtab + sym->st_name) : "";
         u64 addr = 0;
         if (name[0]) {
-            addr = elfFindSymbol(set, name);
-            if (hook_fn) {
-                const u64 hooked = hook_fn(name, addr);
-                if (hooked)
-                    addr = hooked;
+            const bool is_c1_undef = mod->is_compat && strcmp(mod->name, "compat1") == 0 && sym->st_shndx == 0;
+            if (strcmp(name, "_ZN2nn2ro25LookupNextSymbolForCompatEPmPKc") == 0) {
+                addr = (u64)(uintptr_t)hooksLookupNextForCompat;
+            } else if (strcmp(name, "_ZN2nn2ro12ProtectRelroEPKvS2_S2_S2_S2_") == 0) {
+                addr = (u64)(uintptr_t)stub_protect_relro;
+            } else {
+                addr = is_c1_undef ? elfFindSymbolSkipCompat1(set, name) : elfFindSymbol(set, name);
+                if (!addr) {
+                    if (strcmp(name, "_ZN2nn2os18SdkAllocateTlsSlotEPNS0_7TlsSlotEPFvmE") == 0)
+                        addr = elfFindSymbolSkipCompat1(set, "_ZN2nn2os15AllocateTlsSlotEPNS0_7TlsSlotEPFvmE");
+                    else if (strcmp(name, "nnosLockMutex") == 0)
+                        addr = elfFindSymbolSkipCompat1(set, "_ZN2nn2os9LockMutexEPNS0_9MutexTypeE");
+                    else if (strcmp(name, "nnosUnlockMutex") == 0)
+                        addr = elfFindSymbolSkipCompat1(set, "_ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE");
+                    else if (strcmp(name, "nnosInitializeMutex") == 0)
+                        addr = elfFindSymbolSkipCompat1(set, "_ZN2nn2os15InitializeMutexEPNS0_9MutexTypeEbi");
+                    else if (strcmp(name, "__nnDetailNintendoSdkRuntimeObjectFile") == 0 ||
+                             strcmp(name, "_ZN2nn5album14g_LibraryStateE") == 0)
+                        addr = (u64)(uintptr_t)g_dummy_runtime_obj;
+                    else if (strcmp(name, "_ZN2nn6socket13IsInitializedEv") == 0)
+                        addr = (u64)(uintptr_t)stub_false;
+                }
+                if (hook_fn) {
+                    const u64 real_for_hook = set->has_compat ? elfFindSymbolSkipCompat1(set, name) : addr;
+                    const u64 hooked = hook_fn(name, real_for_hook ? real_for_hook : addr);
+                    if (hooked)
+                        addr = hooked;
+                }
             }
         } else if (sym->st_shndx != 0) {
             addr = mod->nso_base + sym->st_value;
@@ -492,6 +736,8 @@ static void apply_rela_table(const ModuleSet* set, const LoadedModule* mod,
                 (*logged_unres)++;
                 nupLogf("  unresolved[%u] in %s: %s\n", *logged_unres, mod->name, name);
             }
+            if (type == R_AARCH64_JUMP_SLOT)
+                *slot = (u64)(uintptr_t)unresolved_plt_stub;
             continue;
         }
         if (type == R_AARCH64_ABS64)
@@ -723,12 +969,86 @@ void elfLogMatchingSymbols(const ModuleSet* set, const char* substr) {
     nupLogf("[symscan] '%s' total=%u\n", substr, hits);
 }
 
+void elfInitSwitch1CompatParams(const ModuleSet* set) {
+    if (!set || !set->has_compat || g_compat_params_inited)
+        return;
+    g_compat_params_inited = true;
+    memset(&g_compat_param, 0, sizeof(g_compat_param));
+    if (g_kernel_compat_param) {
+        g_compat_param.graphics_ctl = g_kernel_compat_param->graphics_ctl;
+        g_compat_param.movie_ctl = g_kernel_compat_param->movie_ctl;
+        g_compat_param.audio_ctl = g_kernel_compat_param->audio_ctl;
+        g_compat_param.misc_ctl = g_kernel_compat_param->misc_ctl;
+    }
+    s32 rcnt = 0;
+    for (u32 m = 0; m < set->count && rcnt < 11; m++) {
+        const LoadedModule* mod = &set->mods[m];
+        if (mod->is_compat || !mod->rodata_size)
+            continue;
+        g_compat_param.regions[rcnt].ptr = (const void*)(uintptr_t)(mod->nso_base + mod->rodata_off);
+        g_compat_param.regions[rcnt].size = (mod->rodata_size > 0x7fffffffULL) ? 0x7fffffff : (s32)mod->rodata_size;
+        rcnt++;
+    }
+    g_compat_param.region_count = rcnt;
+
+    const u64 set_param_fn = elfFindSymbol(set, "_ZN2nn6compat6detail25SetCompatibilityParameterEPNS0_22CompatibilityParameterE");
+    const u64 extract_ver_fn = elfFindSymbol(set, "_ZN2nn6compat6detail26ExtractSdkVersionForCompatEv");
+    const u64 set_ver_fn = elfFindSymbol(set, "_ZN2nn6compat6detail22SetSdkVersionForCompatERKNS0_10SdkVersionE");
+    if (set_param_fn) {
+        ((void (*)(NupCompatParam*))(uintptr_t)set_param_fn)(&g_compat_param);
+    }
+    if (extract_ver_fn && set_ver_fn) {
+        typedef struct { u32 major, minor, patch, extra; } CompatSdkVer;
+        const CompatSdkVer ver = ((CompatSdkVer (*)(void))(uintptr_t)extract_ver_fn)();
+        ((void (*)(const CompatSdkVer*))(uintptr_t)set_ver_fn)(&ver);
+        nupLogf("[compat] SetCompatibilityParameter(regions=%d) SdkVersion=%u.%u.%u (%u) ctl=[0x%llx,0x%llx,0x%llx,0x%llx]\n",
+                rcnt, ver.major, ver.minor, ver.patch, ver.extra,
+                (unsigned long long)g_compat_param.graphics_ctl,
+                (unsigned long long)g_compat_param.movie_ctl,
+                (unsigned long long)g_compat_param.audio_ctl,
+                (unsigned long long)g_compat_param.misc_ctl);
+    }
+}
+
+void elfRunCompatInitArrays(ModuleSet* set) {
+    if (!set || !set->has_compat || g_compat_ctors_ran)
+        return;
+    g_compat_ctors_ran = true;
+    // Run compat2 then compat1 DT_INIT_ARRAY before nninitInitializeSdkModule invokes
+    // compat2's nn::oe::InitializeApplet (which uses compat2's static MemoryResource vtable
+    // and mutexes initialized by compat2's DT_INIT_ARRAY, e.g. 0x1438a0 / 0x147968).
+    for (s32 m = (s32)set->count - 1; m >= 0; m--) {
+        const LoadedModule* mod = &set->mods[m];
+        if (!mod->is_compat)
+            continue;
+        if (mod->init_array && mod->init_arraysz > 0) {
+            const u64 count = mod->init_arraysz / sizeof(u64);
+            nupLogf("[compat] init %s DT_INIT_ARRAY (%llu entries, first=%016llx)\n",
+                    mod->name, (unsigned long long)count,
+                    (unsigned long long)(count ? mod->init_array[0] : 0));
+            for (u64 i = 0; i < count; i++) {
+                const u64 fn_addr = mod->init_array[i];
+                if (fn_addr && fn_addr != ~(u64)0) {
+                    ((void (*)(void))(uintptr_t)fn_addr)();
+                }
+            }
+            u64 used_now = 0;
+            svcGetInfo(&used_now, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+            nupLogf("[compat] init %s done (used=0x%llx)\n", mod->name, (unsigned long long)used_now);
+        }
+    }
+}
+
 void elfRunInitArrays(const ModuleSet* set, void (*after_sdk_cb)(void)) {
     for (s32 m = (s32)set->count - 1; m >= 0; m--) {
         const LoadedModule* mod = &set->mods[m];
-        if (mod->init_fn) {
+        if (mod->is_compat && g_compat_ctors_ran)
+            continue;
+        if (mod->init_fn && !mod->is_compat) {
             // A module's DT_INIT (SDK CRT) already executes its DT_INIT_ARRAY via
             // __nnmusl_init_dso; running DT_INIT_ARRAY again invokes every constructor twice!
+            // For Switch 2 compat1/compat2 modules inside a Switch 1 process, skip DT_INIT
+            // (avoids Switch 2 9-arg __nnmusl_init_dso ABI mismatch + ProtectRelro) and run DT_INIT_ARRAY directly.
             nupLogf("init %s DT_INIT @ %016llx (handles %llu init_arr entries)\n",
                     mod->name, (unsigned long long)mod->init_fn,
                     (unsigned long long)(mod->init_arraysz / sizeof(u64)));
@@ -750,8 +1070,10 @@ void elfRunInitArrays(const ModuleSet* set, void (*after_sdk_cb)(void)) {
             svcGetInfo(&used_now, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
             nupLogf("init %s done (used=0x%llx)\n", mod->name, (unsigned long long)used_now);
         }
-        if (after_sdk_cb && strcmp(mod->name, "sdk") == 0) {
-            after_sdk_cb();
+        if (strcmp(mod->name, "sdk") == 0) {
+            elfInitSwitch1CompatParams(set);
+            if (after_sdk_cb)
+                after_sdk_cb();
         }
     }
 }

@@ -197,3 +197,18 @@ NX_INLINE Result henOpenPlugin(Service* s, const HenPluginName* name, Service* o
         serviceCreate(out, session);
     return rc;
 }
+
+/// Arms a one-shot override ExeFS package path for the next armed launch.
+NX_INLINE Result henSetNextPackage(Service* s, const HenNextPackage* next_pkg) {
+    return serviceDispatchIn(s, HenHomebrewCommand_SetNextPackage, *next_pkg);
+}
+
+/// Clears any pending one-shot override ExeFS package path.
+NX_INLINE Result henClearNextPackage(Service* s) {
+    return serviceDispatch(s, HenHomebrewCommand_ClearNextPackage);
+}
+
+/// Auto-arms the next game launch without holding R.
+NX_INLINE Result henArmNextLaunch(Service* s) {
+    return serviceDispatch(s, HenHomebrewCommand_ArmNextLaunch);
+}

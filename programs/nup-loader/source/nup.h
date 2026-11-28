@@ -9,11 +9,14 @@
 
 #define NUP_MAX_EXEFS_FILES 24
 #define NUP_MAX_NAME 64
+#define NUP_MAX_ROMFS_LAYERS 8
 
 typedef struct {
     char name[NUP_MAX_NAME + 1];
     u64 size;
     u64 offset;
+    u64 comp_size;
+    u8 codec;
 } NupFileInfo;
 
 typedef struct {
@@ -22,9 +25,12 @@ typedef struct {
     u32 exefs_dir_idx;
     u32 romfs_dir_idx;
     u32 version;
-    u64 kind;
-    u64 data_off;
-    u64 data_size;
+    u8 kind;
+    u8 flags;
+    u8 pad0[6];
+    u64 meta_off;
+    u32 meta_size;
+    u32 pad1;
     u64 reserved[2];
 } NupPartEntry;
 
@@ -46,10 +52,10 @@ typedef struct {
     u32 name_len;
     u64 size;
     u64 data_off;
-    u64 size2;
+    u64 comp_size;
     u8 sha256[32];
-    u64 reserved0;
-    u64 reserved1;
+    u8 codec;
+    u8 pad0[15];
 } NupFileEntry;
 
 _Static_assert(sizeof(NupFileEntry) == 0x50, "NupFileEntry size");
@@ -291,6 +297,8 @@ typedef struct {
     const u32* children;
     const char* strings;
     u32 romfs_dir_idx;
+    u32 romfs_dirs[NUP_MAX_ROMFS_LAYERS];
+    u32 romfs_layer_count;
     bool has_romfs;
     u32 dlc_dir_idx;
     bool has_dlc;

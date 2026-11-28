@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "hooks.h"
+#include "elf_loader.h"
 #include "log.h"
 
 #include <string.h>
@@ -69,7 +70,9 @@ typedef struct {
     bool in_use;
     bool is_raw;
     bool eof_logged;
-    u32 dir_idx;
+    u32 dir_idxs[NUP_MAX_ROMFS_LAYERS];
+    u32 dir_count;
+    u32 layer_pos;
     u32 cursor;
     int mode;
     FsDir raw_dir;
@@ -144,6 +147,14 @@ static void (*real_SetThreadName)(void*, const char*) = NULL;
 static void (*real_SetThreadNamePtr)(void*, const char*) = NULL;
 static void (*real_init_libc1)(void) = NULL;
 static void (*real_init_sdk_mod)(void) = NULL;
+static void (*real_OeInitApplet)(void) = NULL;
+static bool (*real_AmInitAppInterfaces)(void) = NULL;
+static u32 (*real_SmFinalize)(void) = NULL;
+static void (*real_AttachSysEvent)(void*, u32, bool, int) = NULL;
+static void (*real_SetupGpuErrorHandler)(void) = NULL;
+static void (*real_WaitSystemEvent)(void*) = NULL;
+static int (*real_GetCurrentFocusState)(void) = NULL;
+static void (*real_SetFocusHandlingMode)(int) = NULL;
 static void (*real_nninitStartup)(void) = NULL;
 static void (*real_nnMain)(void) = NULL;
 static void (*real_AbortImpl0)(void) = NULL;
@@ -152,7 +163,11 @@ static void (*real_StdTerminate)(void) = NULL;
 static void (*real_AssertFail)(const char*, const char*, int, const char*) = NULL;
 static void (*real_LibcppVerboseAbort)(const char*, ...) = NULL;
 static void (*real_ThrowSystemError)(int, const char*) = NULL;
+static void (*real_StdAllocInit2)(void*, void*, size_t) = NULL;
+static void (*real_StdAllocInit3)(void*, void*, size_t, bool) = NULL;
 
+extern ModuleSet g_mods;
+extern void nupOnBeforeInitSdkModule(void);
 extern void nupOnBeforeNninitStartup(void);
 extern void nupOnBeforeNnMain(void);
 extern void nupRecordWorkerThread(void* thread_type, void* fn);
@@ -173,6 +188,8 @@ static u64 g_libnx_heap_used = 0;
 static u64 g_game_heap_base = 0;
 static u64 g_game_heap_size = 0;
 static u64 g_game_heap_cursor = 0;
+static u64 g_vam_flat_used = 0;
+static u32 g_std_alloc_init_logs = 0;
 
 // --- TLS-free path formatting helpers ---
 
@@ -381,10 +398,10 @@ static void scan_dlc_in_nup(void) {
     if (!g_nup || g_nup->is_raw || !g_nup->open)
         return;
 
-    // 1. Native multi-partition NUP DLC entries (part->kind == 2 or no exefs + valid romfs)
+    // 1. Native multi-partition NUP DLC entries (pure DLC with no exefs of its own)
     for (u32 pi = 0; pi < g_nup->part_count; pi++) {
         const NupPartEntry* pe = &g_nup->parts[pi];
-        if ((pe->kind == 2 || pe->exefs_dir_idx >= g_nup->dir_count) &&
+        if (pe->kind == 2 && pe->exefs_dir_idx >= g_nup->dir_count &&
             pe->romfs_dir_idx < g_nup->dir_count) {
             const int idx = (int)(pe->title_id & 0xFFFull);
             if (idx > 0)
@@ -525,6 +542,12 @@ void hooksInit(NupArchive* nup, FsFileSystem* sd, u64 title_id, Handle hen_sm_pr
     g_post_aov_active = 0;
     g_aov_tid = 0;
     g_post_aov_logs = 0;
+    g_libnx_heap_used = 0;
+    g_game_heap_base = 0;
+    g_game_heap_size = 0;
+    g_game_heap_cursor = 0;
+    g_vam_flat_used = 0;
+    g_std_alloc_init_logs = 0;
     nupSpinInit(&g_handle_lock);
 
     if (g_nup && g_nup->is_raw && g_nup->raw_root[0]) {
@@ -1042,6 +1065,14 @@ static Result raw_file_write_loop(FsFile* f, s64 off, const void* src, size_t sz
     return 0;
 }
 
+static bool lookup_nup_mount(const VfsMount* m, const char* rel, bool* out_is_dir, u32* out_idx) {
+    if (m->nup_root_dir == g_nup->romfs_dir_idx && g_nup->romfs_layer_count > 1)
+        return nupLookupRomfs(g_nup, rel, out_is_dir, out_idx);
+    return nupLookupInDir(g_nup, m->nup_root_dir, rel, out_is_dir, out_idx);
+}
+
+static u32 g_total_open_logs = 0;
+
 static u32 hook_GetEntryType(u32* out_type, const char* path) {
     const char* rel = NULL;
     const VfsMount* m = match_vfs_mount(path, &rel);
@@ -1072,7 +1103,7 @@ static u32 hook_GetEntryType(u32* out_type, const char* path) {
     }
     bool is_dir = false;
     u32 idx = 0;
-    if (!nupLookupInDir(g_nup, m->nup_root_dir, rel, &is_dir, &idx)) {
+    if (!lookup_nup_mount(m, rel, &is_dir, &idx)) {
         if (!ends_with_zst(path) && g_entry_type_fail_logs < 32) {
             g_entry_type_fail_logs++;
             nupLogf("hook GetEntryType(rom '%s') -> NOT FOUND\n", path ? path : "(null)");
@@ -1081,15 +1112,6 @@ static u32 hook_GetEntryType(u32* out_type, const char* path) {
     }
     if (out_type)
         *out_type = is_dir ? 0 : 1;
-    if (g_post_aov_active && g_post_aov_logs < 40) {
-        __atomic_fetch_add(&g_post_aov_logs, 1, __ATOMIC_RELAXED);
-        u64 tid = 0;
-        svcGetThreadId(&tid, CUR_THREAD_HANDLE);
-        const u64 caller = (u64)(uintptr_t)__builtin_return_address(0);
-        nupLogf("[post] GetEntryType tid=%llu caller=0x%llx '%s' -> %s\n",
-                (unsigned long long)tid, (unsigned long long)caller,
-                path ? path : "(null)", is_dir ? "dir" : "file");
-    }
     return 0;
 }
 
@@ -1133,11 +1155,14 @@ static u32 hook_OpenFile(NnFileHandle* out, const char* path, int mode) {
                 g_files[i].raw_size = rsz;
                 out->handle = &g_files[i];
                 const u32 cnt = ++g_open_file_count;
+                const u32 tot = ++g_total_open_logs;
                 nupSpinUnlock(&g_handle_lock);
-                if (m->kind == MOUNT_SD_RW || cnt <= 5 || (cnt >= 25 && cnt <= 50) || (cnt % 25) == 0) {
-                    nupLogf("hook OpenFile #%u(%s '%s', mode=%d) -> OK (size=%lld)\n",
-                            cnt, m->kind == MOUNT_SD_RW ? "rw" : "raw",
-                            path, mode, (long long)rsz);
+                if (m->kind == MOUNT_SD_RW) {
+                    nupLogf("hook OpenFile #%u(rw '%s', mode=%d) -> OK (size=%lld)\n",
+                            tot, path, mode, (long long)rsz);
+                } else if (tot <= 32 || (tot % 250) == 0) {
+                    nupLogBufferedf("hook OpenFile #%u(raw '%s', open=%u) -> OK (size=%lld)\n",
+                                    tot, path, cnt, (long long)rsz);
                 }
                 return 0;
             }
@@ -1150,7 +1175,7 @@ static u32 hook_OpenFile(NnFileHandle* out, const char* path, int mode) {
         return NN_FS_UNSUPPORTED_OPERATION;
     bool is_dir = false;
     u32 idx = 0;
-    if (!nupLookupInDir(g_nup, m->nup_root_dir, rel, &is_dir, &idx) || is_dir) {
+    if (!lookup_nup_mount(m, rel, &is_dir, &idx) || is_dir) {
         if (!ends_with_zst(path))
             nupLogf("hook OpenFile(rom '%s') -> NOT FOUND\n", path);
         return NN_FS_PATH_NOT_FOUND;
@@ -1165,18 +1190,11 @@ static u32 hook_OpenFile(NnFileHandle* out, const char* path, int mode) {
             g_files[i].file_idx = idx;
             out->handle = &g_files[i];
             const u32 cnt = ++g_open_file_count;
+            const u32 tot = ++g_total_open_logs;
             nupSpinUnlock(&g_handle_lock);
-            if (g_post_aov_active && g_post_aov_logs < 40) {
-                __atomic_fetch_add(&g_post_aov_logs, 1, __ATOMIC_RELAXED);
-                u64 tid = 0;
-                svcGetThreadId(&tid, CUR_THREAD_HANDLE);
-                const u64 caller = (u64)(uintptr_t)__builtin_return_address(0);
-                nupLogf("[post] OpenFile #%u tid=%llu caller=0x%llx '%s' sz=%llu\n",
-                        cnt, (unsigned long long)tid, (unsigned long long)caller,
-                        path, (unsigned long long)g_nup->files[idx].size);
-            } else if (cnt <= 50 || (cnt % 25) == 0) {
-                nupLogBufferedf("hook OpenFile #%u(rom '%s') -> OK (size=%llu)\n",
-                                cnt, path, (unsigned long long)g_nup->files[idx].size);
+            if (tot <= 32 || (tot % 250) == 0) {
+                nupLogBufferedf("hook OpenFile #%u(rom '%s', open=%u) -> OK (size=%llu)\n",
+                                tot, path, cnt, (unsigned long long)g_nup->files[idx].size);
             }
             return 0;
         }
@@ -1205,45 +1223,17 @@ static u32 hook_ReadFileAtOnce(const char* path, void* dst, size_t sz) {
     }
     bool is_dir = false;
     u32 idx = 0;
-    if (!nupLookupInDir(g_nup, m->nup_root_dir, rel, &is_dir, &idx) || is_dir)
+    if (!lookup_nup_mount(m, rel, &is_dir, &idx) || is_dir)
         return NN_FS_PATH_NOT_FOUND;
     size_t got = 0;
     return nupReadFile(g_nup, idx, 0, dst, sz, &got);
 }
 
-static bool get_nup_filename(const OpenNupFile* f, char* out, size_t out_sz) {
-    out[0] = '\0';
-    if (!f || f->is_raw || !g_nup || f->file_idx >= g_nup->file_count)
-        return false;
-    const NupFileEntry* fe = &g_nup->files[f->file_idx];
-    size_t n = fe->name_len < (out_sz - 1) ? fe->name_len : (out_sz - 1);
-    memcpy(out, g_nup->strings + fe->name_off, n);
-    out[n] = '\0';
-    return true;
-}
-
-static bool ends_with_aov(const char* s) {
-    const size_t n = s ? strlen(s) : 0;
-    return n >= 4 && memcmp(s + n - 4, ".aov", 4) == 0;
-}
-
 static void trace_read_begin(const OpenNupFile* f, u64 tid, u64 caller, s64 off, size_t sz,
                              char* name_out, size_t name_sz, bool* is_aov_out) {
+    (void)f; (void)tid; (void)caller; (void)off; (void)sz; (void)name_sz;
+    name_out[0] = '\0';
     *is_aov_out = false;
-    const bool has_name = get_nup_filename(f, name_out, name_sz);
-    if (has_name && ends_with_aov(name_out)) {
-        *is_aov_out = true;
-        g_aov_tid = tid;
-        nupLogBufferedf("[io>] tid=%llu caller=0x%llx %s off=0x%llx sz=0x%zx\n",
-                        (unsigned long long)tid, (unsigned long long)caller,
-                        name_out, (unsigned long long)off, sz);
-    } else if (g_post_aov_active && g_post_aov_logs < 128) {
-        __atomic_fetch_add(&g_post_aov_logs, 1, __ATOMIC_RELAXED);
-        *is_aov_out = true;
-        nupLogBufferedf("[post-io>] tid=%llu caller=0x%llx %s off=0x%llx sz=0x%zx\n",
-                        (unsigned long long)tid, (unsigned long long)caller,
-                        has_name ? name_out : "(raw)", (unsigned long long)off, sz);
-    }
 }
 
 static void trace_read_result(const char* tag, u64 tid, u64 caller, const char* name, bool is_aov,
@@ -1393,23 +1383,6 @@ static void hook_CloseFile(NnFileHandle h) {
     if (!is_our_file(h.handle, &f)) {
         if (real_CloseFile) real_CloseFile(h);
         return;
-    }
-    char fname[64];
-    const bool has_name = get_nup_filename(f, fname, sizeof(fname));
-    const bool is_aov = has_name && ends_with_aov(fname);
-    if (is_aov || (g_post_aov_active && g_post_aov_logs < 128)) {
-        if (!is_aov) __atomic_fetch_add(&g_post_aov_logs, 1, __ATOMIC_RELAXED);
-        u64 tid = 0;
-        svcGetThreadId(&tid, CUR_THREAD_HANDLE);
-        const u64 caller = (u64)(uintptr_t)__builtin_return_address(0);
-        nupLogBufferedf("[close] tid=%llu caller=0x%llx %s\n",
-                        (unsigned long long)tid, (unsigned long long)caller,
-                        has_name ? fname : "(raw)");
-        if (is_aov && strcmp(fname, "Worm.aov") == 0) {
-            g_aov_tid = tid;
-            __atomic_store_n(&g_post_aov_active, 1, __ATOMIC_RELEASE);
-            nupLogFlush();
-        }
     }
     FsFile to_close = {};
     bool do_close = false;
@@ -1634,6 +1607,73 @@ static u32 hook_CommitSaveData(const char* name) {
     return real_CommitSaveData ? real_CommitSaveData(name) : 0;
 }
 
+static u32 collect_nup_mount_dirs(const VfsMount* m, const char* rel,
+                                  u32 out_idxs[NUP_MAX_ROMFS_LAYERS]) {
+    if (m->nup_root_dir == g_nup->romfs_dir_idx && g_nup->romfs_layer_count > 1) {
+        u32 n = 0;
+        for (u32 l = 0; l < g_nup->romfs_layer_count; l++) {
+            bool is_dir = false;
+            u32 idx = 0;
+            if (nupLookupInDir(g_nup, g_nup->romfs_dirs[l], rel, &is_dir, &idx)) {
+                if (!is_dir)
+                    return n; // shadowed by a file in this layer
+                bool dup = false;
+                for (u32 k = 0; k < n; k++) {
+                    if (out_idxs[k] == idx) { dup = true; break; }
+                }
+                if (!dup && n < NUP_MAX_ROMFS_LAYERS)
+                    out_idxs[n++] = idx;
+            }
+        }
+        return n;
+    }
+    bool is_dir = false;
+    u32 idx = 0;
+    if (nupLookupInDir(g_nup, m->nup_root_dir, rel, &is_dir, &idx) && is_dir) {
+        out_idxs[0] = idx;
+        return 1;
+    }
+    return 0;
+}
+
+static bool nup_child_info(u32 node, const char** out_name, u32* out_len,
+                           bool* out_is_dir, u64* out_size) {
+    if (node < g_nup->dir_count) {
+        const NupDirEntry* cd = &g_nup->dirs[node];
+        *out_name = g_nup->strings + cd->name_off;
+        *out_len = cd->name_len;
+        *out_is_dir = true;
+        *out_size = 0;
+        return true;
+    }
+    if (node < g_nup->dir_count + g_nup->file_count) {
+        const NupFileEntry* cf = &g_nup->files[node - g_nup->dir_count];
+        *out_name = g_nup->strings + cf->name_off;
+        *out_len = cf->name_len;
+        *out_is_dir = false;
+        *out_size = cf->size;
+        return true;
+    }
+    return false;
+}
+
+static bool nup_entry_shadowed(const OpenNupDir* dir, u32 layer_pos,
+                               const char* name, u32 name_len) {
+    for (u32 prev = 0; prev < layer_pos; prev++) {
+        const NupDirEntry* pd = &g_nup->dirs[dir->dir_idxs[prev]];
+        for (u32 i = 0; i < pd->child_count; i++) {
+            const char* pname = NULL;
+            u32 plen = 0;
+            bool pdir = false;
+            u64 psz = 0;
+            if (nup_child_info(g_nup->children[pd->first_child + i], &pname, &plen, &pdir, &psz) &&
+                plen == name_len && memcmp(pname, name, name_len) == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
 static u32 hook_OpenDirectory(NnDirHandle* out, const char* path, int mode) {
     const char* rel = NULL;
     const VfsMount* m = match_vfs_mount(path, &rel);
@@ -1673,9 +1713,9 @@ static u32 hook_OpenDirectory(NnDirHandle* out, const char* path, int mode) {
         serviceClose(&rd.s);
         return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
     }
-    bool is_dir = false;
-    u32 idx = 0;
-    if (!nupLookupInDir(g_nup, m->nup_root_dir, rel, &is_dir, &idx) || !is_dir) {
+    u32 dir_idxs[NUP_MAX_ROMFS_LAYERS];
+    const u32 dir_cnt = collect_nup_mount_dirs(m, rel, dir_idxs);
+    if (dir_cnt == 0) {
         nupLogf("hook OpenDirectory(rom '%s') -> NOT FOUND\n", path);
         return NN_FS_PATH_NOT_FOUND;
     }
@@ -1685,14 +1725,16 @@ static u32 hook_OpenDirectory(NnDirHandle* out, const char* path, int mode) {
             g_dirs[i].in_use = true;
             g_dirs[i].is_raw = false;
             g_dirs[i].eof_logged = false;
-            g_dirs[i].dir_idx = idx;
+            memcpy(g_dirs[i].dir_idxs, dir_idxs, dir_cnt * sizeof(u32));
+            g_dirs[i].dir_count = dir_cnt;
+            g_dirs[i].layer_pos = 0;
             g_dirs[i].cursor = 0;
             g_dirs[i].mode = mode;
             out->handle = &g_dirs[i];
             nupSpinUnlock(&g_handle_lock);
             if (g_open_dir_logs < 40) {
                 g_open_dir_logs++;
-                nupLogf("hook OpenDirectory(rom '%s') -> OK\n", path);
+                nupLogf("hook OpenDirectory(rom '%s', layers=%u) -> OK\n", path, dir_cnt);
             }
             return 0;
         }
@@ -1711,40 +1753,44 @@ static u32 hook_ReadDirectory(s64* out_count, NnDirectoryEntry* out_buf, NnDirHa
         if (out_count) *out_count = R_SUCCEEDED(rc) ? got : 0;
         return rc;
     }
-    const NupDirEntry* d = &g_nup->dirs[dir->dir_idx];
     s64 written = 0;
-    while (written < max_count && dir->cursor < d->child_count) {
+    while (written < max_count && dir->layer_pos < dir->dir_count) {
+        const NupDirEntry* d = &g_nup->dirs[dir->dir_idxs[dir->layer_pos]];
+        if (dir->cursor >= d->child_count) {
+            dir->layer_pos++;
+            dir->cursor = 0;
+            continue;
+        }
         const u32 node = g_nup->children[d->first_child + dir->cursor++];
-        if (node < g_nup->dir_count) {
+        const char* cname = NULL;
+        u32 clen = 0;
+        bool cdir = false;
+        u64 csize = 0;
+        if (!nup_child_info(node, &cname, &clen, &cdir, &csize))
+            continue;
+        if (nup_entry_shadowed(dir, dir->layer_pos, cname, clen))
+            continue;
+        if (cdir) {
             if (!(dir->mode & 1)) continue;
-            const NupDirEntry* cd = &g_nup->dirs[node];
             memset(&out_buf[written], 0, sizeof(out_buf[written]));
-            const size_t n = cd->name_len < 0x300 ? cd->name_len : 0x300;
-            memcpy(out_buf[written].name, g_nup->strings + cd->name_off, n);
+            const size_t n = clen < 0x300 ? clen : 0x300;
+            memcpy(out_buf[written].name, cname, n);
             out_buf[written].type = 0;
             written++;
-        } else if (node < g_nup->dir_count + g_nup->file_count) {
+        } else {
             if (!(dir->mode & 2)) continue;
-            const NupFileEntry* cf = &g_nup->files[node - g_nup->dir_count];
             memset(&out_buf[written], 0, sizeof(out_buf[written]));
-            const size_t n = cf->name_len < 0x300 ? cf->name_len : 0x300;
-            memcpy(out_buf[written].name, g_nup->strings + cf->name_off, n);
+            const size_t n = clen < 0x300 ? clen : 0x300;
+            memcpy(out_buf[written].name, cname, n);
             out_buf[written].type = 1;
-            out_buf[written].file_size = (s64)cf->size;
+            out_buf[written].file_size = (s64)csize;
             written++;
         }
     }
-    if (dir->cursor >= d->child_count && !dir->eof_logged) {
-        dir->eof_logged = true;
-        u64 tid = 0;
-        svcGetThreadId(&tid, CUR_THREAD_HANDLE);
-        const u64 caller = (u64)(uintptr_t)__builtin_return_address(0);
-        const char* dname = (d->name_len > 0 && d->name_off + d->name_len <= g_nup->str_size)
-                            ? (g_nup->strings + d->name_off) : "";
-        const int dlen = (int)(d->name_len < 64 ? d->name_len : 64);
-        nupLogBufferedf("[dir-eof] tid=%llu caller=0x%llx dir='%.*s' children=%u written=%lld\n",
-                        (unsigned long long)tid, (unsigned long long)caller,
-                        dlen, dname, d->child_count, (long long)written);
+    while (dir->layer_pos < dir->dir_count &&
+           dir->cursor >= g_nup->dirs[dir->dir_idxs[dir->layer_pos]].child_count) {
+        dir->layer_pos++;
+        dir->cursor = 0;
     }
     if (out_count) *out_count = written;
     return 0;
@@ -1760,12 +1806,21 @@ static u32 hook_GetDirEntryCount(s64* out_count, NnDirHandle h) {
         if (out_count) *out_count = R_SUCCEEDED(rc) ? cnt : 0;
         return rc;
     }
-    const NupDirEntry* d = &g_nup->dirs[dir->dir_idx];
     s64 cnt = 0;
-    for (u32 i = 0; i < d->child_count; i++) {
-        const u32 node = g_nup->children[d->first_child + i];
-        if (node < g_nup->dir_count) { if (dir->mode & 1) cnt++; }
-        else if (node < g_nup->dir_count + g_nup->file_count) { if (dir->mode & 2) cnt++; }
+    for (u32 lp = 0; lp < dir->dir_count; lp++) {
+        const NupDirEntry* d = &g_nup->dirs[dir->dir_idxs[lp]];
+        for (u32 i = 0; i < d->child_count; i++) {
+            const char* cname = NULL;
+            u32 clen = 0;
+            bool cdir = false;
+            u64 csize = 0;
+            if (!nup_child_info(g_nup->children[d->first_child + i], &cname, &clen, &cdir, &csize))
+                continue;
+            if (nup_entry_shadowed(dir, lp, cname, clen))
+                continue;
+            if (cdir) { if (dir->mode & 1) cnt++; }
+            else { if (dir->mode & 2) cnt++; }
+        }
     }
     if (out_count) *out_count = cnt;
     return 0;
@@ -1776,23 +1831,6 @@ static void hook_CloseDirectory(NnDirHandle h) {
     if (!is_our_dir(h.handle, &dir)) {
         if (real_CloseDirectory) real_CloseDirectory(h);
         return;
-    }
-    {
-        u64 tid = 0;
-        svcGetThreadId(&tid, CUR_THREAD_HANDLE);
-        const u64 caller = (u64)(uintptr_t)__builtin_return_address(0);
-        const char* dname = "";
-        int dlen = 0;
-        if (!dir->is_raw && g_nup && dir->dir_idx < g_nup->dir_count) {
-            const NupDirEntry* d = &g_nup->dirs[dir->dir_idx];
-            if (d->name_len > 0 && d->name_off + d->name_len <= g_nup->str_size) {
-                dname = g_nup->strings + d->name_off;
-                dlen = (int)(d->name_len < 64 ? d->name_len : 64);
-            }
-        }
-        nupLogBufferedf("[dir-close] tid=%llu caller=0x%llx dir='%.*s' dir_idx=%u cursor=%u raw=%d\n",
-                        (unsigned long long)tid, (unsigned long long)caller,
-                        dlen, dname, dir->dir_idx, dir->cursor, dir->is_raw ? 1 : 0);
     }
     FsDir to_close = {};
     bool do_close = false;
@@ -1869,7 +1907,8 @@ static u32 hook_SetMemoryHeapSize(size_t size) {
                                 : 0x10000000ull;
     }
 
-    u64 want_game = (size + 0x1fffffull) & ~0x1fffffull;
+    u64 aligned_req = (size + 0x1fffffull) & ~0x1fffffull;
+    u64 want_game = g_vam_flat_used + aligned_req;
     if (want_game < g_game_heap_size) {
         nupLogf("hook SetMemoryHeapSize(req=0x%zx): keeping larger game=0x%llx\n",
                 size, (unsigned long long)g_game_heap_size);
@@ -1901,10 +1940,19 @@ static u32 hook_SetMemoryHeapSize(size_t size) {
     return rc;
 }
 
+static uintptr_t hook_GetMemoryHeapAddress(void) {
+    return (uintptr_t)g_game_heap_base;
+}
+
+static size_t hook_GetMemoryHeapSize(void) {
+    return (size_t)g_game_heap_size;
+}
+
 static u32 hook_AllocateMemoryBlock(uintptr_t* out_addr, size_t size) {
     const u64 aligned = (size + 0x1fffffull) & ~0x1fffffull;
     if (!g_game_heap_base || g_game_heap_cursor + aligned > g_game_heap_size) {
-        nupLogf("hook AllocateMemoryBlock(0x%zx) FAILED\n", size);
+        nupLogf("hook AllocateMemoryBlock(0x%zx) FAILED (cur=0x%llx sz=0x%llx)\n",
+                size, (unsigned long long)g_game_heap_cursor, (unsigned long long)g_game_heap_size);
         return MAKERESULT(3, 102);
     }
     const u64 res = g_game_heap_base + g_game_heap_cursor;
@@ -1916,14 +1964,83 @@ static u32 hook_AllocateMemoryBlock(uintptr_t* out_addr, size_t size) {
 
 static void hook_FreeMemoryBlock(uintptr_t addr, size_t size) { (void)addr; (void)size; }
 
+static void log_std_alloc_init_diag(const char* tag, void* self, void* addr, size_t size, int is_cache) {
+    if (g_std_alloc_init_logs >= 16)
+        return;
+    g_std_alloc_init_logs++;
+    u64 sr_tot = 0, sr_used = 0, mem_tot = 0, mem_used = 0, ns_tot = 0, ns_used = 0;
+    const Result rc_srt = svcGetInfo(&sr_tot, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0);
+    const Result rc_sru = svcGetInfo(&sr_used, InfoType_SystemResourceSizeUsed, CUR_PROCESS_HANDLE, 0);
+    const Result rc_mt  = svcGetInfo(&mem_tot, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    const Result rc_mu  = svcGetInfo(&mem_used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    const Result rc_nst = svcGetInfo(&ns_tot, InfoType_TotalNonSystemMemorySize, CUR_PROCESS_HANDLE, 0);
+    const Result rc_nsu = svcGetInfo(&ns_used, InfoType_UsedNonSystemMemorySize, CUR_PROCESS_HANDLE, 0);
+    nupLogf("[alloc] %s(this=%p, addr=%p, size=0x%zx, cache=%d)\n",
+            tag, self, addr, size, is_cache);
+    nupLogf("  [sysres] tot=0x%llx(rc=0x%x) used=0x%llx(rc=0x%x) mem=0x%llx/0x%llx(rc=0x%x/0x%x) ns=0x%llx/0x%llx(rc=0x%x/0x%x)\n",
+            (unsigned long long)sr_tot, rc_srt, (unsigned long long)sr_used, rc_sru,
+            (unsigned long long)mem_used, (unsigned long long)mem_tot, rc_mu, rc_mt,
+            (unsigned long long)ns_used, (unsigned long long)ns_tot, rc_nsu, rc_nst);
+}
+
+static void* try_alloc_vam_flat_fallback(size_t* io_size) {
+    const u64 flat_sz = 0x98000000ULL; // 2.375 GiB flat arena (leaves >3.39 GiB for compat2 3 GiB GPU pool)
+    const u64 prev_flat = g_vam_flat_used;
+    if (R_FAILED(hook_SetMemoryHeapSize((size_t)flat_sz)))
+        return NULL;
+    uintptr_t block = 0;
+    if (R_FAILED(hook_AllocateMemoryBlock(&block, (size_t)flat_sz)) || !block)
+        return NULL;
+    g_vam_flat_used = prev_flat + flat_sz;
+    *io_size = (size_t)flat_sz;
+    return (void*)block;
+}
+
+static void hook_StdAllocInit2(void* self, void* addr, size_t size) {
+    log_std_alloc_init_diag("StandardAllocator::Initialize(void*, size_t)", self, addr, size, -1);
+    if (!addr && size >= 0x40000000ULL && !(real_IsVamEnabled && real_IsVamEnabled())) {
+        size_t flat_sz = size;
+        void* flat_addr = try_alloc_vam_flat_fallback(&flat_sz);
+        nupLogf("  -> [sysres=0 flat fallback] substituting addr=%p size=0x%zx\n", flat_addr, flat_sz);
+        if (flat_addr) {
+            addr = flat_addr;
+            size = flat_sz;
+        }
+    }
+    if (real_StdAllocInit2)
+        real_StdAllocInit2(self, addr, size);
+}
+
+static void hook_StdAllocInit3(void* self, void* addr, size_t size, bool is_cache) {
+    log_std_alloc_init_diag("StandardAllocator::Initialize(void*, size_t, bool)", self, addr, size, is_cache ? 1 : 0);
+    if (!addr && size >= 0x40000000ULL && !(real_IsVamEnabled && real_IsVamEnabled())) {
+        size_t flat_sz = size;
+        void* flat_addr = try_alloc_vam_flat_fallback(&flat_sz);
+        nupLogf("  -> [sysres=0 flat fallback] substituting addr=%p size=0x%zx\n", flat_addr, flat_sz);
+        if (flat_addr) {
+            addr = flat_addr;
+            size = flat_sz;
+        }
+    }
+    if (real_StdAllocInit3)
+        real_StdAllocInit3(self, addr, size, is_cache);
+}
+
 static void hook_QueryMemoryInfo(void* out) {
     if (real_QueryMemoryInfo) real_QueryMemoryInfo(out);
     if (out) {
         u64* q = (u64*)out;
         const u64 orig_avail = q[0];
-        // Only clamp Switch 1 titles (01...) to 3 GiB; Switch 2 native titles (04...) need the full ~9 GiB!
-        if ((g_title_id >> 56) == 0x01 && q[0] > 0xC0000000ULL)
+        if (g_vam_flat_used > 0) {
+            // Flat VAM fallback already committed 0x98000000 bytes in StandardAllocator;
+            // report avail - used = 0x94000000 (2,368 MiB) so nninitStartup's Allocate(avail - used)
+            // fits inside the flat StandardAllocator with 64 MiB metadata headroom.
             q[0] = 0xC0000000ULL;
+            q[1] = 0x2C000000ULL;
+        } else if ((g_title_id >> 56) == 0x01 && q[0] > 0xC0000000ULL) {
+            // Only clamp Switch 1 titles (01...) to 3 GiB; Switch 2 native titles (04...) need the full ~9 GiB!
+            q[0] = 0xC0000000ULL;
+        }
         nupLogf("hook QueryMemoryInfo: avail=0x%llx (raw=0x%llx) used=0x%llx heap=0x%llx\n",
                 (unsigned long long)q[0], (unsigned long long)orig_avail,
                 (unsigned long long)q[1], (unsigned long long)q[2]);
@@ -2050,11 +2167,88 @@ static void hook_init_libc1(void) {
     log_used_mem("after _init_libc1");
 }
 
+static volatile bool g_in_oe_init_applet = false;
+
 static void hook_init_sdk_mod(void) {
+    // Register exception handler + abort observers BEFORE compat2/SDK init so any
+    // fault inside compat2 DT_INIT_ARRAY or nn::oe::InitializeApplet prints PC/LR/FAR!
+    nupOnBeforeInitSdkModule();
+    // Initialize CompatibilityParameter + SdkVersion + compat2/compat1 static constructors
+    // BEFORE nninitInitializeSdkModule invokes compat2's nn::oe::InitializeApplet!
+    elfInitSwitch1CompatParams(&g_mods);
+    elfRunCompatInitArrays(&g_mods);
     nupLogf("[6/6] entering nninitInitializeSdkModule @ %p\n", (void*)real_init_sdk_mod);
     if (real_init_sdk_mod) real_init_sdk_mod();
     nupLogf("[6/6] nninitInitializeSdkModule returned\n");
     log_used_mem("after nninitInitializeSdkModule");
+}
+
+static void hook_OeInitApplet(void) {
+    elfInitSwitch1CompatParams(&g_mods);
+    elfRunCompatInitArrays(&g_mods);
+    nupLogf("hook nn::oe::InitializeApplet() @ %p\n", (void*)real_OeInitApplet);
+    g_in_oe_init_applet = true;
+    if (real_OeInitApplet) real_OeInitApplet();
+    g_in_oe_init_applet = false;
+    nupLogf("hook nn::oe::InitializeApplet() -> returned\n");
+}
+
+static bool hook_AmInitAppInterfaces(void) {
+    if (g_in_oe_init_applet)
+        nupLogf("  [oe_init] -> nn::am::InitializeApplicationInterfaces()\n");
+    bool r = real_AmInitAppInterfaces ? real_AmInitAppInterfaces() : false;
+    if (g_in_oe_init_applet)
+        nupLogf("  [oe_init] <- nn::am::InitializeApplicationInterfaces() -> %d\n", r ? 1 : 0);
+    return r;
+}
+
+static u32 hook_SmFinalize(void) {
+    u32 rc = real_SmFinalize ? real_SmFinalize() : 0;
+    if (g_in_oe_init_applet)
+        nupLogf("  [oe_init] nn::sm::Finalize() -> 0x%x\n", rc);
+    return rc;
+}
+
+static void hook_AttachSysEvent(void* ev, u32 h, bool is_handle_managed, int clear_mode) {
+    if (g_in_oe_init_applet)
+        nupLogf("  [oe_init] AttachReadableHandleToSystemEvent(ev=%p, h=0x%x, managed=%d, clear=%d)\n",
+                ev, h, is_handle_managed ? 1 : 0, clear_mode);
+    if (real_AttachSysEvent)
+        real_AttachSysEvent(ev, h, is_handle_managed, clear_mode);
+}
+
+static void hook_SetupGpuErrorHandler(void) {
+    if (g_in_oe_init_applet)
+        nupLogf("  [oe_init] -> nn::oe::SetupGpuErrorHandler()\n");
+    if (real_SetupGpuErrorHandler)
+        real_SetupGpuErrorHandler();
+    if (g_in_oe_init_applet)
+        nupLogf("  [oe_init] <- nn::oe::SetupGpuErrorHandler()\n");
+}
+
+static void hook_WaitSystemEvent(void* ev) {
+    if (g_in_oe_init_applet) {
+        int focus = real_GetCurrentFocusState ? real_GetCurrentFocusState() : -1;
+        nupLogf("  [oe_init] -> nn::os::WaitSystemEvent(ev=%p, focus=%d)\n", ev, focus);
+    }
+    if (real_WaitSystemEvent)
+        real_WaitSystemEvent(ev);
+    if (g_in_oe_init_applet)
+        nupLogf("  [oe_init] <- nn::os::WaitSystemEvent(ev=%p)\n", ev);
+}
+
+static int hook_GetCurrentFocusState(void) {
+    int st = real_GetCurrentFocusState ? real_GetCurrentFocusState() : 0;
+    if (g_in_oe_init_applet)
+        nupLogf("  [oe_init] nn::oe::GetCurrentFocusState() -> %d\n", st);
+    return st;
+}
+
+static void hook_SetFocusHandlingMode(int mode) {
+    if (g_in_oe_init_applet)
+        nupLogf("  [oe_init] nn::oe::SetFocusHandlingMode(%d)\n", mode);
+    if (real_SetFocusHandlingMode)
+        real_SetFocusHandlingMode(mode);
 }
 
 static void hook_nninitStartup(void) {
@@ -2354,10 +2548,20 @@ u64 hooksResolve(const char* sym_name, u64 real_addr) {
     HOOK_SYM("_ZN2nn2os20SetThreadNamePointerEPNS0_10ThreadTypeEPKc", hook_SetThreadNamePtr, real_SetThreadNamePtr);
     HOOK_ONLY("_ZN2nn2os19AllocateMemoryBlockEPmm", hook_AllocateMemoryBlock);
     HOOK_ONLY("_ZN2nn2os15FreeMemoryBlockEmm", hook_FreeMemoryBlock);
+    HOOK_SYM("_ZN2nn3mem17StandardAllocator10InitializeEPvm", hook_StdAllocInit2, real_StdAllocInit2);
+    HOOK_SYM("_ZN2nn3mem17StandardAllocator10InitializeEPvmb", hook_StdAllocInit3, real_StdAllocInit3);
 
     // Boot & abort trace
     HOOK_SYM("_init_libc1", hook_init_libc1, real_init_libc1);
     HOOK_SYM("nninitInitializeSdkModule", hook_init_sdk_mod, real_init_sdk_mod);
+    HOOK_SYM("_ZN2nn2oe16InitializeAppletEv", hook_OeInitApplet, real_OeInitApplet);
+    HOOK_SYM("_ZN2nn2am31InitializeApplicationInterfacesEv", hook_AmInitAppInterfaces, real_AmInitAppInterfaces);
+    HOOK_SYM("_ZN2nn2sm8FinalizeEv", hook_SmFinalize, real_SmFinalize);
+    HOOK_SYM("_ZN2nn2os33AttachReadableHandleToSystemEventEPNS0_15SystemEventTypeEjbNS0_14EventClearModeE", hook_AttachSysEvent, real_AttachSysEvent);
+    HOOK_SYM("_ZN2nn2oe20SetupGpuErrorHandlerEv", hook_SetupGpuErrorHandler, real_SetupGpuErrorHandler);
+    HOOK_SYM("_ZN2nn2os15WaitSystemEventEPNS0_15SystemEventTypeE", hook_WaitSystemEvent, real_WaitSystemEvent);
+    HOOK_SYM("_ZN2nn2oe20GetCurrentFocusStateEv", hook_GetCurrentFocusState, real_GetCurrentFocusState);
+    HOOK_SYM("_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE", hook_SetFocusHandlingMode, real_SetFocusHandlingMode);
     HOOK_SYM("nninitStartup", hook_nninitStartup, real_nninitStartup);
     HOOK_SYM("nnMain", hook_nnMain, real_nnMain);
     HOOK_SYM("_ZN2nn4diag6detail9AbortImplEv", hook_AbortImpl0, real_AbortImpl0);
@@ -2366,5 +2570,29 @@ u64 hooksResolve(const char* sym_name, u64 real_addr) {
     HOOK_SYM("__assert_fail", hook_AssertFail, real_AssertFail);
     HOOK_SYM("_ZNSt3__122__libcpp_verbose_abortEPKcz", hook_LibcppVerboseAbort, real_LibcppVerboseAbort);
     HOOK_SYM("_ZNSt3__120__throw_system_errorEiPKc", hook_ThrowSystemError, real_ThrowSystemError);
+    return 0;
+}
+
+u32 hooksLookupNextForCompat(uintptr_t* out_addr, const char* sym_name) {
+    if (!out_addr || !sym_name || !sym_name[0])
+        return MAKERESULT(22, 5); // 0xa16 (nn::ro SymbolNotFound)
+    if (strcmp(sym_name, "_ZN2nn2os20GetMemoryHeapAddressEv") == 0) {
+        *out_addr = (uintptr_t)hook_GetMemoryHeapAddress;
+        return 0;
+    }
+    if (strcmp(sym_name, "_ZN2nn2os17GetMemoryHeapSizeEv") == 0) {
+        *out_addr = (uintptr_t)hook_GetMemoryHeapSize;
+        return 0;
+    }
+    u64 addr = elfFindSymbolSkipCompat1(&g_mods, sym_name);
+    const u64 hooked = hooksResolve(sym_name, addr);
+    if (hooked)
+        addr = hooked;
+    if (!addr) {
+        nupLogf("[compat] LookupNextSymbolForCompat('%s') -> NOT FOUND\n", sym_name);
+        *out_addr = 0;
+        return MAKERESULT(22, 5); // 0xa16
+    }
+    *out_addr = (uintptr_t)addr;
     return 0;
 }

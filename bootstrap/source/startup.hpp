@@ -48,6 +48,9 @@ enum BootstrapOperation : u32 {
     BootstrapOperation_PluginLookup = 20,
     BootstrapOperation_PluginHandoff = 21,
     BootstrapOperation_PluginReady = 22,
+    BootstrapOperation_PluginPackageClose = 23,
+    BootstrapOperation_PluginStatus = 24,
+    BootstrapOperation_ConnectRo = 25,
 };
 
 // The primary failure and cleanup failures are independent: a failed launch

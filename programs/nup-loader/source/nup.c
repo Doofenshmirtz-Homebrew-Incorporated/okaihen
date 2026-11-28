@@ -1,9 +1,21 @@
 // SPDX-License-Identifier: MIT
 #include "nup.h"
+#include "zbic.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static bool part_code_better(const NupPartEntry* a, u32 ai, const NupPartEntry* b, u32 bi) {
+    const int a_s2 = ((a->title_id >> 56) == 0x04) ? 1 : 0;
+    const int b_s2 = ((b->title_id >> 56) == 0x04) ? 1 : 0;
+    if (a_s2 != b_s2) return a_s2 > b_s2;
+    const int a_upd = (a->kind != 0) ? 1 : 0;
+    const int b_upd = (b->kind != 0) ? 1 : 0;
+    if (a_upd != b_upd) return a_upd > b_upd;
+    if (a->version != b->version) return a->version > b->version;
+    return ai > bi;
+}
 
 static bool read_exact(FsFile* file, u64 offset, void* out, size_t size) {
     u64 done = 0;
@@ -179,6 +191,9 @@ bool nupProbe(FsFileSystem* sd, const char* path, u64* out_title_id,
 
     u64 toc_title = 0;
     u32 exefs_idx = 0xFFFFFFFFu;
+    NupPartEntry best_pe = {};
+    u32 best_pi = 0;
+    bool have_best = false;
     for (u32 pi = 0; pi < part_count; pi++) {
         NupPartEntry pe = {};
         if (!read_exact(&file, part_base + (u64)pi * sizeof(NupPartEntry), &pe, sizeof(pe)))
@@ -186,10 +201,14 @@ bool nupProbe(FsFileSystem* sd, const char* path, u64* out_title_id,
         if (pi == 0)
             toc_title = pe.title_id;
         if (pe.exefs_dir_idx < dir_count) {
-            exefs_idx = pe.exefs_dir_idx;
-            if (pe.title_id)
-                toc_title = pe.title_id;
-            break;
+            if (!have_best || part_code_better(&pe, pi, &best_pe, best_pi)) {
+                best_pe = pe;
+                best_pi = pi;
+                have_best = true;
+                exefs_idx = pe.exefs_dir_idx;
+                if (pe.title_id)
+                    toc_title = pe.title_id;
+            }
         }
     }
 
@@ -238,13 +257,16 @@ bool nupProbe(FsFileSystem* sd, const char* path, u64* out_title_id,
             has_main = true;
         if (strcmp(fname, "main.npdm") == 0) {
             npdm_off = fe.data_off;
-            npdm_size = fe.size;
+            npdm_size = fe.codec == 1 ? fe.comp_size : fe.size;
+            if (fe.codec == 1) npdm_size = 0; // fall back to toc_title if npdm is zstd
         }
         if (out_exefs) {
             memset(&out_exefs[count], 0, sizeof(out_exefs[count]));
             memcpy(out_exefs[count].name, fname, fe.name_len + 1);
             out_exefs[count].size = fe.size;
             out_exefs[count].offset = fe.data_off;
+            out_exefs[count].comp_size = fe.comp_size;
+            out_exefs[count].codec = fe.codec;
         }
         count++;
     }
@@ -328,19 +350,50 @@ Result nupOpenFull(NupArchive* nup, FsFileSystem* sd, const char* path) {
     nup->strings = (const char*)(nup->toc_buf + nup->str_off);
 
     nup->title_id = nup->parts[0].title_id;
+    u32 best_pi = 0;
+    bool have_best = false;
+    u32 layer_pis[NUP_MAX_ROMFS_LAYERS];
+    u32 layer_cnt = 0;
     for (u32 pi = 0; pi < nup->part_count; pi++) {
         const NupPartEntry* pe = &nup->parts[pi];
-        if (pe->exefs_dir_idx < nup->dir_count && pe->romfs_dir_idx < nup->dir_count) {
-            nup->title_id = pe->title_id ? pe->title_id : nup->title_id;
-            nup->romfs_dir_idx = pe->romfs_dir_idx;
-            nup->has_romfs = true;
-            break;
+        if (pe->exefs_dir_idx < nup->dir_count) {
+            if (!have_best || part_code_better(pe, pi, &nup->parts[best_pi], best_pi)) {
+                best_pi = pi;
+                have_best = true;
+                if (pe->title_id)
+                    nup->title_id = pe->title_id;
+            }
         }
+        // Include base (kind 0), updates (kind 1), and any code-bearing upgrade (e.g. Switch 2 Edition) in RomFS overlay
+        if (pe->romfs_dir_idx < nup->dir_count &&
+            (pe->kind == 0 || pe->kind == 1 || pe->exefs_dir_idx < nup->dir_count)) {
+            if (layer_cnt < NUP_MAX_ROMFS_LAYERS)
+                layer_pis[layer_cnt++] = pi;
+        }
+    }
+    // Sort RomFS layers newest-first (Switch 2 Edition / highest update version first, base game last)
+    for (u32 i = 1; i < layer_cnt; i++) {
+        u32 key = layer_pis[i];
+        int j = (int)i - 1;
+        while (j >= 0 && part_code_better(&nup->parts[key], key, &nup->parts[layer_pis[j]], layer_pis[j])) {
+            layer_pis[j + 1] = layer_pis[j];
+            j--;
+        }
+        layer_pis[j + 1] = key;
+    }
+    for (u32 i = 0; i < layer_cnt; i++)
+        nup->romfs_dirs[i] = nup->parts[layer_pis[i]].romfs_dir_idx;
+    nup->romfs_layer_count = layer_cnt;
+    if (layer_cnt > 0) {
+        nup->romfs_dir_idx = nup->romfs_dirs[0];
+        nup->has_romfs = true;
     }
     if (!nup->has_romfs) {
         u32 rom_idx = 0;
         if (find_named_dir_rec(nup, 0, "romfs", 0, &rom_idx)) {
             nup->romfs_dir_idx = rom_idx;
+            nup->romfs_dirs[0] = rom_idx;
+            nup->romfs_layer_count = 1;
             nup->has_romfs = true;
         }
     }
@@ -434,6 +487,10 @@ bool nupLookupRomfs(const NupArchive* nup, const char* rel_path,
                     bool* out_is_dir, u32* out_idx) {
     if (!nup || !nup->has_romfs)
         return false;
+    for (u32 i = 0; i < nup->romfs_layer_count; i++) {
+        if (nupLookupInDir(nup, nup->romfs_dirs[i], rel_path, out_is_dir, out_idx))
+            return true;
+    }
     return nupLookupInDir(nup, nup->romfs_dir_idx, rel_path, out_is_dir, out_idx);
 }
 
@@ -450,6 +507,29 @@ Result nupReadFile(NupArchive* nup, u32 file_idx, s64 offset, void* dst,
 
     u64 avail = fe->size - (u64)offset;
     u64 wanted = (u64)size < avail ? (u64)size : avail;
+
+    if (fe->codec == 1 && fe->comp_size > 0) {
+        u8* cbuf = (u8*)malloc((size_t)fe->comp_size);
+        if (!cbuf) return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+        Result rc = nupReadRaw(nup, fe->data_off, cbuf, (size_t)fe->comp_size);
+        if (R_FAILED(rc)) { free(cbuf); return rc; }
+        if (offset == 0 && wanted == fe->size) {
+            const bool ok = zbicDecompress(dst, (size_t)fe->size, cbuf, (size_t)fe->comp_size);
+            free(cbuf);
+            if (!ok) return MAKERESULT(Module_Libnx, LibnxError_IoError);
+            if (out_read) *out_read = (size_t)wanted;
+            return 0;
+        }
+        u8* ubuf = (u8*)malloc((size_t)fe->size);
+        if (!ubuf) { free(cbuf); return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory); }
+        const bool ok = zbicDecompress(ubuf, (size_t)fe->size, cbuf, (size_t)fe->comp_size);
+        free(cbuf);
+        if (!ok) { free(ubuf); return MAKERESULT(Module_Libnx, LibnxError_IoError); }
+        memcpy(dst, ubuf + offset, (size_t)wanted);
+        free(ubuf);
+        if (out_read) *out_read = (size_t)wanted;
+        return 0;
+    }
 
     nupSpinLock(&nup->io_lock);
     u64 total = 0;
@@ -587,8 +667,30 @@ Result nupOpenRaw(NupArchive* nup, FsFileSystem* sd, const char* dir_path) {
 Result nupReadExefs(NupArchive* nup, const NupFileInfo* fi, u64 offset, void* dst, size_t size) {
     if (!nup || !fi)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
-    if (!nup->is_raw)
+    if (!nup->is_raw) {
+        if (fi->codec == 1 && fi->comp_size > 0) {
+            if (offset + size > fi->size)
+                return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+            u8* cbuf = (u8*)malloc((size_t)fi->comp_size);
+            if (!cbuf) return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+            Result rc = nupReadRaw(nup, fi->offset, cbuf, (size_t)fi->comp_size);
+            if (R_FAILED(rc)) { free(cbuf); return rc; }
+            if (offset == 0 && size == fi->size) {
+                const bool ok = zbicDecompress(dst, (size_t)fi->size, cbuf, (size_t)fi->comp_size);
+                free(cbuf);
+                return ok ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
+            }
+            u8* ubuf = (u8*)malloc((size_t)fi->size);
+            if (!ubuf) { free(cbuf); return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory); }
+            const bool ok = zbicDecompress(ubuf, (size_t)fi->size, cbuf, (size_t)fi->comp_size);
+            free(cbuf);
+            if (!ok) { free(ubuf); return MAKERESULT(Module_Libnx, LibnxError_IoError); }
+            memcpy(dst, ubuf + offset, size);
+            free(ubuf);
+            return 0;
+        }
         return nupReadRaw(nup, fi->offset + offset, dst, size);
+    }
 
     char fpath[FS_MAX_PATH];
     snprintf(fpath, sizeof(fpath), "%s/exefs/%s", nup->raw_root, fi->name);

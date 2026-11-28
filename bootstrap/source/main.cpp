@@ -419,6 +419,7 @@ static void _launchConnectServices(LaunchState* args, bool plugin) {
 static void _launchFinishStartup(LaunchState* args) {
     Service hen = {};
     serviceCreate(&hen, args->hen_session);
+    args->mark(BootstrapOperation_ConnectRo);
     _launchConnectRo(args, args->hen_session);
     if (R_SUCCEEDED(args->result)) {
         args->result = _launchArmGame(args, &hen);
@@ -506,7 +507,7 @@ static void _launchOne(LaunchState* args, ounce::CompilerTlsScope& tls,
         }
     }
     if (R_SUCCEEDED(args->result)) {
-        args->mark(BootstrapOperation_Complete);
+        args->mark(plugin ? BootstrapOperation_PluginPackageClose : BootstrapOperation_Complete);
     }
     package.close();
 }
@@ -695,6 +696,7 @@ static void _launchPlugins(LaunchState* args, ounce::CompilerTlsScope& tls,
             break;
     }
     fsDirClose(&directory);
+    args->mark(BootstrapOperation_PluginStatus);
     _launchWritePluginStatus(args);
 
 close_sd:

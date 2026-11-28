@@ -3,6 +3,7 @@
 #include <optional>
 #include <switch.h>
 #include "../../common/game_arm.h"
+#include "../../libkaihen/include/kaihen/protocol.h"
 #include "../../common/domain_mount.hpp"
 #include "../../common/package.hpp"
 #include "../../common/loader_gate.hpp"
@@ -35,6 +36,9 @@ class GameArm {
     /// HEN lends it only to the named theme plugin.
     Handle borrowFilesystemProcess() const { return filesystem_process_; }
     Result start(Handle filesystem_root, Handle bootstrap_process);
+    Result setNextPackage(const HenNextPackage& next_package);
+    void clearNextPackage();
+    void armNextLaunch();
     void step();
     HenGameStatus status() const;
 
@@ -135,4 +139,7 @@ class GameArm {
     State recovery_target_ = State::Fault;
     Result last_restore_result_ = 0;
     u32 gate_failure_step_ = 0;
+    bool next_package_set_ = false;
+    char next_package_path_[HEN_NEXT_PACKAGE_PATH_SIZE] = {};
+    bool auto_arm_pending_ = false;
 };

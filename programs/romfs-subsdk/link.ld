@@ -29,12 +29,18 @@ SECTIONS
     .dynstr : { *(.dynstr) } :rodata
     .rela.dyn : { *(.rela.dyn) } :rodata
     .rela.plt : { *(.rela.plt) } :rodata
-    .rodata_pad : { . = ALIGN(0x1000); } :rodata
 
     . = ALIGN(0x1000);
     .dynamic : {
         *(.dynamic)
     } :data :dyn
+
+    .init_array : {
+        PROVIDE_HIDDEN(__init_array_start = .);
+        KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+        KEEP(*(.init_array))
+        PROVIDE_HIDDEN(__init_array_end = .);
+    } :data
 
     .data.rel.ro : { *(.data.rel.ro .data.rel.ro.*) } :data
     .got : { *(.got .got.*) } :data

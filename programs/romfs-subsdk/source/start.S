@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MIT
+// Freestanding AArch64 SVC/HIPC shim subsdk entry & private stack pool.
+// Works on both Switch 1 and Switch 2 native Loader launches (zero symbol hooks).
+
 .section .text.mod0, "ax"
 .global _start
 _start:
@@ -20,7 +23,8 @@ _start_end:
 .text
 .align 2
 
-// Result rawSvcConnectToNamedPort(u32* out_handle, const char* name)
+// --- Raw SVC wrappers used internally by the shim ---
+
 .global rawSvcConnectToNamedPort
 rawSvcConnectToNamedPort:
     str     x0, [sp, #-16]!
@@ -29,25 +33,21 @@ rawSvcConnectToNamedPort:
     str     w1, [x2]
     ret
 
-// Result rawSvcSendSyncRequest(u32 handle)
 .global rawSvcSendSyncRequest
 rawSvcSendSyncRequest:
     svc     #0x21
     ret
 
-// Result rawSvcCloseHandle(u32 handle)
+.global rawSvcSendSyncRequestWithUserBuffer
+rawSvcSendSyncRequestWithUserBuffer:
+    svc     #0x22
+    ret
+
 .global rawSvcCloseHandle
 rawSvcCloseHandle:
     svc     #0x16
     ret
 
-// Result rawSvcSleepThread(s64 ns)
-.global rawSvcSleepThread
-rawSvcSleepThread:
-    svc     #0x0b
-    ret
-
-// Result rawSvcQueryMemory(void* meminfo, u32* pageinfo, u64 addr)
 .global rawSvcQueryMemory
 rawSvcQueryMemory:
     str     x1, [sp, #-16]!
@@ -56,7 +56,6 @@ rawSvcQueryMemory:
     str     w1, [x2]
     ret
 
-// Result rawSvcGetInfo(u64* out, u32 id0, u32 handle, u64 id1)
 .global rawSvcGetInfo
 rawSvcGetInfo:
     str     x0, [sp, #-16]!
@@ -64,3 +63,139 @@ rawSvcGetInfo:
     ldr     x2, [sp], #16
     str     x1, [x2]
     ret
+
+.global rawGetTls
+rawGetTls:
+    mrs     x0, tpidrro_el0
+    ret
+
+// --- Private 16 x 64 KiB handler stack pool ---
+.section .bss
+.align 12
+subsdk_svc_stacks:
+    .space  16 * 0x10000
+.align 4
+subsdk_svc_stack_locks:
+    .space  16 * 4
+
+.text
+.align 2
+.global nup_subsdk_svc_entry
+.extern subsdkSvcDispatch
+
+// Entered from patched sdk SVC thunks: w16 = svc_num, x0..x7 = args
+nup_subsdk_svc_entry:
+    // Fixed 336-byte frame; regs[0..7] = x0..x7 in ascending order at [sp, #0..#63]
+    sub     sp, sp, #336
+    stp     x0,  x1,  [sp, #0]
+    stp     x2,  x3,  [sp, #16]
+    stp     x4,  x5,  [sp, #32]
+    stp     x6,  x7,  [sp, #48]
+    stp     x8,  x9,  [sp, #64]
+    stp     x10, x11, [sp, #80]
+    stp     x12, x13, [sp, #96]
+    stp     x14, x15, [sp, #112]
+    stp     x16, x17, [sp, #128]    // [sp, #128] = saved w16 (svc_num)
+    stp     x18, x19, [sp, #144]    // save caller callee-saved x19
+    stp     x20, x21, [sp, #160]    // save caller callee-saved x20, x21
+    stp     x29, x30, [sp, #176]
+    stp     q0,  q1,  [sp, #192]
+    stp     q2,  q3,  [sp, #224]
+    stp     q4,  q5,  [sp, #256]
+    stp     q6,  q7,  [sp, #288]
+
+    mov     x19, sp                 // x19 = frame base (&regs[0])
+
+    // Acquire a private 64 KiB stack slot (protects 4 KiB game threads)
+    adrp    x9, subsdk_svc_stack_locks
+    add     x9, x9, :lo12:subsdk_svc_stack_locks
+    mov     w10, #0
+1:
+    add     x11, x9, x10, lsl #2
+2:
+    ldaxr   w12, [x11]
+    cbnz    w12, 3f
+    mov     w12, #1
+    stlxr   w13, w12, [x11]
+    cbnz    w13, 2b
+    b       4f
+3:
+    add     w10, w10, #1
+    and     w10, w10, #15
+    b       1b
+4:
+    adrp    x12, subsdk_svc_stacks
+    add     x12, x12, :lo12:subsdk_svc_stacks
+    add     w13, w10, #1
+    add     x12, x12, x13, lsl #16
+    mov     sp, x12
+
+    mov     x20, x10
+    mov     x0, x19                 // &regs[0] (x0..x7 at [x19, #0..#56])
+    ldr     w1, [x19, #128]         // svc_num (saved x16)
+    bl      subsdkSvcDispatch
+    mov     w21, w0
+
+    // Release stack slot
+    adrp    x9, subsdk_svc_stack_locks
+    add     x9, x9, :lo12:subsdk_svc_stack_locks
+    add     x11, x9, x20, lsl #2
+    stlr    wzr, [x11]
+
+    // Restore caller stack pointer
+    mov     sp, x19
+
+    cbnz    w21, 5f
+
+    // Pass-through to real kernel SVC stub
+    ldp     q6,  q7,  [sp, #288]
+    ldp     q4,  q5,  [sp, #256]
+    ldp     q2,  q3,  [sp, #224]
+    ldp     q0,  q1,  [sp, #192]
+    ldp     x29, x30, [sp, #176]
+    ldp     x20, x21, [sp, #160]
+    ldp     x18, x19, [sp, #144]
+    ldr     w16,      [sp, #128]
+    ldp     x14, x15, [sp, #112]
+    ldp     x12, x13, [sp, #96]
+    ldp     x10, x11, [sp, #80]
+    ldp     x8,  x9,  [sp, #64]
+    ldp     x6,  x7,  [sp, #48]
+    ldp     x4,  x5,  [sp, #32]
+    ldp     x2,  x3,  [sp, #16]
+    ldp     x0,  x1,  [sp, #0]
+    add     sp,  sp,  #336
+    adrp    x17, subsdk_svc_stubs
+    add     x17, x17, :lo12:subsdk_svc_stubs
+    and     w16, w16, #0x7f
+    add     x17, x17, x16, lsl #3
+    br      x17
+
+5:
+    ldp     q6,  q7,  [sp, #288]
+    ldp     q4,  q5,  [sp, #256]
+    ldp     q2,  q3,  [sp, #224]
+    ldp     q0,  q1,  [sp, #192]
+    ldp     x29, x30, [sp, #176]
+    ldp     x20, x21, [sp, #160]
+    ldp     x18, x19, [sp, #144]
+    ldp     x16, x17, [sp, #128]
+    ldp     x14, x15, [sp, #112]
+    ldp     x12, x13, [sp, #96]
+    ldp     x10, x11, [sp, #80]
+    ldp     x8,  x9,  [sp, #64]
+    ldp     x6,  x7,  [sp, #48]
+    ldp     x4,  x5,  [sp, #32]
+    ldp     x2,  x3,  [sp, #16]
+    ldp     x0,  x1,  [sp, #0]
+    add     sp,  sp,  #336
+    ret
+
+.align 3
+subsdk_svc_stubs:
+.set _n, 0
+.rept 128
+    svc     #_n
+    ret
+.set _n, _n + 1
+.endr
