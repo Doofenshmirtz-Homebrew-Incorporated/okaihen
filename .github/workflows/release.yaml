@@ -27,11 +27,22 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       # The devkit's packages, as the [ounce] repository serves them now. The
       # release notes name their versions.
-      - name: Build the devkit image
+      - name: Build the devkit image (cached)
+        uses: docker/build-push-action@v6
+        with:
+          context: https://github.com/ouncebrew/ounce-devkit.git
+          tags: ounce-devkit:latest
+          load: true
+          cache-from: type=gha,scope=ounce-devkit
+          cache-to: type=gha,mode=max,scope=ounce-devkit
+
+      - name: Record devkit package versions
         run: |
-          docker build -t ounce-devkit https://github.com/ouncebrew/ounce-devkit.git
           docker run --rm ounce-devkit dkp-pacman -Q libounce ouncevk libkaihen > devkit-packages.txt
           cat devkit-packages.txt
 

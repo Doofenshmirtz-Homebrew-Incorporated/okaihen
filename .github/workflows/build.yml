@@ -21,8 +21,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build ounce-devkit image
-        run: docker build -t ounce-devkit https://github.com/ouncebrew/ounce-devkit.git
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build ounce-devkit image (cached)
+        uses: docker/build-push-action@v6
+        with:
+          context: https://github.com/ouncebrew/ounce-devkit.git
+          tags: ounce-devkit:latest
+          load: true
+          cache-from: type=gha,scope=ounce-devkit
+          cache-to: type=gha,mode=max,scope=ounce-devkit
 
       - name: Build okaihen
         run: |
@@ -45,7 +54,7 @@ jobs:
         run: |
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest --clobber \
-              out/okaihen-latest.zip out/bootstrap.bin out/SHA256SUMS.txt
+              out/okaihen-latest.zip out/SHA256SUMS.txt
             gh release edit latest \
               --title "okaihen latest (${GITHUB_SHA::7})" \
               --notes "Rolling build from commit ${GITHUB_SHA}."
@@ -54,5 +63,5 @@ jobs:
               --prerelease \
               --title "okaihen latest (${GITHUB_SHA::7})" \
               --notes "Rolling build from commit ${GITHUB_SHA}." \
-              out/okaihen-latest.zip out/bootstrap.bin out/SHA256SUMS.txt
+              out/okaihen-latest.zip out/SHA256SUMS.txt
           fi
