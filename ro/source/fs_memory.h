@@ -8,8 +8,11 @@
 #include "../../common/ro_dmnt.h"
 #include "../../libkaihen/include/kaihen/protocol.h"
 
+struct RoFsPatchSession {};
+
 /// Answers one request on an ro:dmnt session. The reply is left in @p message.
-void roFsMemoryDispatch(void* message);
+void roFsMemoryDispatch(void* message, RoFsPatchSession* owner);
+Result roFsMemoryClose(RoFsPatchSession* owner);
 
 /// The ldr:ro FS command handlers, which use the adopted FS process handle.
 /// @{

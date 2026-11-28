@@ -22,7 +22,7 @@ plugin, creates an SM proxy session and a clone of the FS root.
 Homebrew programs get a HEN session through RO
 (`kaihenOpenHomebrewSession` in `libkaihen/include/kaihen.h`). Its
 commands are declared in `libkaihen/include/kaihen/protocol.h`, protocol
-version 7:
+version 13:
 
 | Command | Returns |
 |---|---|
@@ -34,28 +34,23 @@ version 7:
 | 20, 21 `GetPluginCount`, `GetPluginName` | the plugins that publish IPC |
 | 22 `OpenPlugin` | a new session with a plugin |
 | 23 `GetLoaderRoot` | a new clone of the fsp-ldr root |
-| 24 `SendNotification` | posts a `HenNotification` to the home menu's `ovln` queue |
-| 25, 26 `GetNotificationSetting`, `SetNotificationSetting` | reads or persists `/kaihen/hen-settings.json` |
-| 27 `ProbeAdraw` | opens `adraw:a` and returns its applet-session result |
-
-HEN does **not** run the display probe at startup. `hen/source/display_probe.cpp`
-is retained for a lookup-only diagnostic. The live lookup showed `disp:s` and
-`vi2:*` resolve, but `disp:s` is the display/accessibility **settings** service:
-its command 0 toggles system color inversion, not a layer. The layer experiment
-was removed; the overlay path is VI2/GSV, which HEN cannot initialize.
-
-HEN owns `/kaihen/hen-settings.json`: command 25 reads the notification
-setting and command 26 persists it. A missing file means compiled defaults;
-the first command 26 creates it. Startup does not write it.
-
-When notifications are enabled, HEN posts a launch toast at startup with the
-verified operation `19000` (play-time notice, one minute). Its text is the
-fixed system message; custom text still needs the Overlay applet path.
-Command 24 is refused while notifications are off.
+| 24 `GetLayeredFsStatus` | the built-in LayeredFS resident's status |
+| 25 `GetApplicationLaunchStatus` | the application creation hook and the last resume |
+| 26 `GetCurrentGameProcessHandle` | a copy of the current application's retained process handle, when RO has supplied one |
+| 28, 29, 30 `SetNextPackage`, `ClearNextPackage`, `ArmNextLaunch` | one-shot next-package override and auto-arm |
+| 31 `SendNotification` | posts a `HenNotification` to the home menu's `ovln` queue |
+| 32, 33 `GetNotificationSetting`, `SetNotificationSetting` | reads or persists `/kaihen/hen-settings.json` |
+| 34 `ProbeAdraw` | opens `adraw:a` and returns its applet-session result |
 
 The FS root is already initialized. libounce installs it as the `fsp-srv`
 override and clones it without sending `SetCurrentProcess`, which would
 change the process identity that FS uses for every holder of the root.
+
+`GetCurrentGameProcessHandle` compares the live application PID from
+`pm:dmnt` with the handles that RO supplied to HEN. It returns NotFound for
+a stock game that has not opened a kaiHEN homebrew session. The copied handle
+identifies the target; memory mapping still depends on the caller's syscall
+permissions and the target memory region.
 
 The loader passes each libounce Switch 2 program a clone of the fsp-ldr
 root as its `fsp-ldr` override, so `fsldrInitialize` and

@@ -19,6 +19,8 @@ homebrew might write to your Switch 2 and brick it forever, so be warned.
 - `hen/`: HEN service. It starts the homebrew loader when a
   native game is opened with R held, gives each program its own session on
   an SM proxy, and serves the homebrew interface. See `hen/README.md`.
+- `layeredfs/`: game mods from the SD card. HEN installs it into the FS
+  process when it starts. See `layeredfs/README.md`.
 - `libkaihen/`: kaiHEN's homebrew API, with added JIT support, the plugin
   runtime (`pluginRuntimeInitialize*`), the plugin settings service and the
   in-process `.nro` payload loader. See `libkaihen/PLUGINS.md`.
@@ -35,6 +37,11 @@ package is on the SD card: its own at `/kaihen/bin/s1/<program ID>.nsp`, or
 the shared `/kaihen/bin/s1/default.nsp` built from another Switch 1 game (see
 `hen/README.md`). Without one it starts normally. A Switch 1 game does not
 need a native game to have been launched first.
+
+## Mods
+
+kaiHEN loads game mods from the SD card, in a layout like Atmosphère's
+LayeredFS. See [`layeredfs/README.md`](layeredfs/README.md).
 
 ## How the plugin system works
 

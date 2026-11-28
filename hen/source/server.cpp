@@ -20,9 +20,12 @@ bool hasBuffers(const HipcMetadata& meta) {
 
 } // namespace
 
-HenServer::HenServer() = default;
+HenServer::HenServer() : layeredfs_(game_, sm_proxy_) {}
 
 HenServer::~HenServer() {
+    // The installation's SD filesystem and RO session came through the FS
+    // root and SM session: release them first.
+    layeredfs_.closeInstallation();
     ounce::closeHandle(&fs_root_);
     ounce::closeHandle(&sm_session_);
     if (settings_ready_) {
@@ -122,9 +125,11 @@ void HenServer::collectWaits(WaitList& waits) const {
     }
 }
 
-/// Advances game arming between incoming requests.
+/// Advances LayeredFS and game arming between incoming requests.
 void HenServer::stepBetweenRequests() {
-    game_.step();
+    if (layeredfs_.step()) {
+        game_.step();
+    }
     svcSleepThread(IdleSleepNs);
 }
 
@@ -250,6 +255,12 @@ HenServer::CommandReply HenServer::serveRequest(const ReceivedRequest& request,
             reply.setData(game_.status());
         }
         return reply;
+    case HenControlCommand_GetApplicationLaunchStatus:
+        if (!request.num_copy_handles) {
+            reply.result = 0;
+            reply.setData(layeredfs_.launchStatus());
+        }
+        return reply;
     default:
         break;
     }
@@ -337,6 +348,12 @@ void HenServer::serveControlCommand(const ReceivedRequest& request, CommandReply
             reply.close_copy_after_send = R_SUCCEEDED(reply.result);
         }
         break;
+    case HenControlCommand_GetLayeredFsStatus:
+        if (!copies) {
+            reply.result = 0;
+            reply.setData(layeredfs_.status());
+        }
+        break;
     case HenControlCommand_AdoptPlugin:
         if (copies == 1 && request.data_size >= sizeof(HenPluginRecord)) {
             HenPluginRecord plugin;
@@ -366,6 +383,10 @@ void HenServer::serveHomebrewCommand(const ReceivedRequest& request, u32 index,
         reply.result = cmifCloneCurrentObject(fs_root_, &reply.copy_handle);
         reply.close_copy_after_send = R_SUCCEEDED(reply.result);
         break;
+    case HenHomebrewCommand_GetLayeredFsStatus:
+        reply.result = 0;
+        reply.setData(layeredfs_.status());
+        break;
     case HenHomebrewCommand_GetSettingsSession:
         reply.result = cmifCloneCurrentObject(setsysGetServiceSession()->session,
                                               &reply.copy_handle);
@@ -375,6 +396,9 @@ void HenServer::serveHomebrewCommand(const ReceivedRequest& request, u32 index,
         // The process that RO initialized this session for. HEN keeps it.
         reply.result = 0;
         reply.copy_handle = homebrew_processes_[index];
+        break;
+    case HenHomebrewCommand_GetCurrentGameProcessHandle:
+        reply.result = getCurrentGameProcessHandle(&reply.copy_handle);
         break;
     case HenHomebrewCommand_GetServiceManager:
         // A session of the program's own on the SM proxy, never the master:
@@ -551,6 +575,7 @@ Result HenServer::adoptFilesystemRoot(Handle copied_root) {
     // a read or write failure keeps the compiled defaults and does not stop
     // startup.
     settings_.load(fs_root_);
+    layeredfs_.setFilesystemRoot(fs_root_);
     return 0;
 }
 
@@ -560,6 +585,7 @@ Result HenServer::adoptServiceManager(Handle copied_session) {
     }
     sm_session_ = copied_session;
     sm_proxy_.setMaster(sm_session_);
+    layeredfs_.setServiceManager(sm_session_);
     // Launch toast: post a native overlay notification as soon as HEN owns
     // the FS SM session. The operation is a fixed system message; a failed
     // send must not stop HEN startup.
@@ -606,6 +632,35 @@ Result HenServer::adoptPlugin(const HenPluginRecord& plugin, Handle control_sess
 //-----------------------------------------------------------------------------
 // Homebrew commands
 //-----------------------------------------------------------------------------
+
+/// Returns HEN's retained handle only when it belongs to the application
+/// that pm:dmnt currently reports. The IPC reply makes the caller's COPY.
+Result HenServer::getCurrentGameProcessHandle(Handle* out_process) {
+    *out_process = INVALID_HANDLE;
+    if (!serviceIsActive(pmdmntGetServiceSession())) {
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    }
+
+    u64 current_pid = 0;
+    Result result = pmdmntGetApplicationProcessId(&current_pid);
+    if (R_FAILED(result)) return result;
+    if (!current_pid) return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+
+    for (u32 index = 0; index < MaxSessions; index++) {
+        if (homebrew_sessions_[index] == INVALID_HANDLE ||
+            homebrew_processes_[index] == INVALID_HANDLE) {
+            continue;
+        }
+
+        u64 retained_pid = 0;
+        result = svcGetProcessId(&retained_pid, homebrew_processes_[index]);
+        if (R_SUCCEEDED(result) && retained_pid == current_pid) {
+            *out_process = homebrew_processes_[index];
+            return 0;
+        }
+    }
+    return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+}
 
 /// Asks the named plugin for a new client session.
 Result HenServer::openPlugin(const HenPluginName& name, Handle* out_session) {

@@ -2,6 +2,8 @@
 #include <cstring>
 #include <switch.h>
 #include "game_arm.hpp"
+#include "layeredfs_heap_channel.hpp"
+#include "../../layeredfs/codefs_bindings.hpp"
 #include "../../common/package.hpp"
 #include "../../common/result.hpp"
 #include "../../libkaihen/source/cmif_server.hpp"
@@ -173,6 +175,57 @@ Result GameArm::start(Handle filesystem_root, Handle bootstrap_process) {
     state_ = State::OpenPackage;
     status_.phase = HenGamePhase_OpeningPackage;
     return 0;
+}
+
+Result GameArm::setLayeredFsBindingTable(u64 address) {
+    R_UNLESS(started_ && memory_ && state_ == State::WaitForInput,
+             UnexpectedState);
+    R_UNLESS(!layeredfs_binding_table_ && address && !(address & 7),
+             UnexpectedState);
+    layeredfs_binding_table_ = address;
+    return 0;
+}
+
+bool GameArm::canInstallLayeredFs() const {
+    return started_ && memory_ && state_ == State::WaitForInput;
+}
+
+Handle GameArm::filesystemProcessHandle() const {
+    return filesystem_process_;
+}
+
+u64 GameArm::filesystemDomainTable() const {
+    return mount_config_.table;
+}
+
+const ounce::RetainedMemoryConfig& GameArm::memoryChannel() const {
+    return memory_config_;
+}
+
+Result GameArm::publishCodeFsDonor(u64 object) {
+    if (!layeredfs_binding_table_) return 0;
+    const u64 address = layeredfs_binding_table_ +
+        offsetof(LayeredFs::CodeFsBindingTable, excluded_donor_object);
+    LayeredFsHeapChannel channel(memory_config_.storage,
+                                 memory_config_.pointer_offset,
+                                 memory_config_.data_offset);
+    R_TRY(channel.begin());
+
+    u64 observed = 0;
+    Result rc = channel.read(address, &observed, sizeof(observed));
+    if (R_SUCCEEDED(rc) && observed != published_donor_object_)
+        rc = UnexpectedState;
+    if (R_SUCCEEDED(rc))
+        rc = channel.write(address, &object, sizeof(object));
+    if (R_SUCCEEDED(rc)) {
+        rc = channel.read(address, &observed, sizeof(observed));
+        if (R_SUCCEEDED(rc) && observed != object)
+            rc = UnexpectedState;
+    }
+    const Result restore = channel.restore();
+    if (R_FAILED(restore)) return restore;
+    if (R_SUCCEEDED(rc)) published_donor_object_ = object;
+    return rc;
 }
 
 HenGameStatus GameArm::status() const {
@@ -628,6 +681,11 @@ Result GameArm::receiveGameMount() {
         // restored, the pending title can continue on its stock CodeFS.
         return restoreGate(rc, State::WaitProcess);
     }
+    rc = publishCodeFsDonor(current_mount_.donor_object);
+    if (R_FAILED(rc)) {
+        // No exchange has occurred. Leave the native CodeFS path intact.
+        return restoreGate(rc, State::WaitProcess);
+    }
     rc = mount_->exchange(code_);
     return restoreGate(rc, R_SUCCEEDED(rc) ? State::WaitProcess : State::Fault);
 }
@@ -880,7 +938,10 @@ void GameArm::endLaunch() {
     if (policy_package_) policy_package_->close();
     policy_package_.reset();
     boost_policy_pending_ = false;
-    if (package_) package_->close();
+    if (package_) {
+        package_->close();
+        (void)publishCodeFsDonor(0);
+    }
     package_.reset();
     mount_.reset();
     gate_.reset();
