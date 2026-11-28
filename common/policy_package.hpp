@@ -24,3 +24,9 @@ Result saveSignedPolicy(Handle fs_root, const char* path, const SignedPolicy& po
 // Build a flat ExeFS package with /main from SD and /main.npdm from policy.
 Result writeExeFsPackage(Handle fs_root, const char* executable_path,
                          const char* package_path, const SignedPolicy& policy);
+
+// Build a policy-only PFS0 containing /main.npdm with unsigned META
+// system_resource_size (+0x14) raised to at least min_sysres (leaving ACI0 and
+// RSA-signed ACID untouched), for Loader Mount #1 exchange.
+Result writePolicyOnlyPackage(Handle fs_root, const char* package_path,
+                              const SignedPolicy& policy, u32 min_sysres);

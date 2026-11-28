@@ -69,6 +69,7 @@ class GameArm {
     Result receiveGameMount();
     Result waitForProcess();
     Result capturePolicy();
+    void cacheBoostedPolicy();
     Result buildDonor();
     void endDonorBuild();
     Result pollProcessExit();
@@ -96,6 +97,7 @@ class GameArm {
     Handle loader_root_ = INVALID_HANDLE;
     ounce::DomainMountConfig current_mount_ = {};
     std::optional<GameMemory> memory_;
+    std::optional<GamePackage> policy_package_;
     std::optional<GamePackage> package_;
     std::optional<GameGate> gate_;
     std::optional<GameMount> mount_;
@@ -112,6 +114,8 @@ class GameArm {
     bool input_ready_ = false;
     u64 active_title_ = 0;
     u8 active_storage_ = 0;
+    u8 active_attributes_ = 0;
+    bool boost_policy_pending_ = false;
     bool configured_ = false;
     bool bootstrap_restore_pending_ = false;
     bool allow_bridge_process_ = false;

@@ -522,6 +522,10 @@ Result GameArm::receiveGameMount() {
 
     if (status_.mounts == 1 && !containsEntry(after, after_count, first_.address)) {
         first_closed_ = true;
+        if (policy_package_) {
+            policy_package_->close();
+            policy_package_.reset();
+        }
     }
     bool matching = false;
     u64 title = 0;
@@ -538,6 +542,7 @@ Result GameArm::receiveGameMount() {
     if (status_.mounts == 0) {
         active_title_ = title;
         active_storage_ = storage;
+        active_attributes_ = attributes;
         current_mount_.title = title;
         wait_request_tick_ = armGetSystemTick();
     } else if (title != active_title_ || storage != active_storage_) {
@@ -550,6 +555,24 @@ Result GameArm::receiveGameMount() {
     if (status_.mounts == 0) {
         first_ = added;
         status_.mounts = 1;
+        // Exchange Mount #1 with per-title boosted main.npdm PFS0 when cached on SD,
+        // so Loader applies raised unsigned META system_resource_size (+0x14) while
+        // keeping the title's own ACI0 and RSA-signed ACID intact.
+        const ounce::game::PolicyPackagePath policy_path(active_title_);
+        policy_package_.emplace(*memory_, filesystem_root_);
+        Result prc = policy_package_->open(policy_path.text, current_mount_, attributes);
+        if (R_SUCCEEDED(prc)) {
+            prc = mount_->exchange(first_);
+            if (R_FAILED(prc)) {
+                policy_package_->close();
+                policy_package_.reset();
+            }
+            boost_policy_pending_ = false;
+        } else {
+            policy_package_->close();
+            policy_package_.reset();
+            boost_policy_pending_ = true;
+        }
         return 0;
     }
     if (status_.mounts != 1 || !first_closed_ || added.object == first_.object) {
@@ -653,6 +676,10 @@ Result GameArm::waitForProcess() {
         active_title_ = title;
     }
     status_.process_id = pid;
+    if (boost_policy_pending_) {
+        boost_policy_pending_ = false;
+        cacheBoostedPolicy();
+    }
     if (donor_build_pending_ && ounce::game::isSwitch1Application(active_title_)) {
         donor_build_pending_ = false;
         status_.phase = HenGamePhase_WaitingForExit;
@@ -722,6 +749,32 @@ Result GameArm::capturePolicy() {
         state_ = State::WaitExit;
     }
     return 0;
+}
+
+void GameArm::cacheBoostedPolicy() {
+    if (!active_title_ || loader_root_ == INVALID_HANDLE || filesystem_root_ == INVALID_HANDLE)
+        return;
+    SignedPolicy policy = {};
+    if (R_FAILED(readSignedPolicy(loader_root_, active_title_, active_storage_,
+                                  active_attributes_, &policy))) {
+        return;
+    }
+    if (policy.size < 0x80 || std::memcmp(policy.bytes, "META", 4) != 0)
+        return;
+    const u8 flags0 = policy.bytes[0x0c];
+    const bool is64 = (flags0 & 1u) != 0;
+    const u8 as_type = (flags0 >> 1) & 7u;
+    if (!is64 || (as_type != 3u && as_type != 4u))
+        return;
+    u32 sysres = 0;
+    std::memcpy(&sysres, policy.bytes + 0x14, sizeof(sysres));
+    const u32 min_sysres = ounce::game::isSwitch1Application(active_title_)
+        ? 0x4000000u   // 64 MiB for Switch 1 donors (enables VAM)
+        : 0x6000000u;  // 96 MiB for Switch 2 donors
+    if (sysres >= min_sysres)
+        return;
+    const ounce::game::PolicyPackageFile file_path(active_title_);
+    (void)writePolicyOnlyPackage(filesystem_root_, file_path.text, policy, min_sysres);
 }
 
 Result GameArm::buildDonor() {
@@ -824,6 +877,9 @@ Result GameArm::pollSwitch1Refusal() {
 }
 
 void GameArm::endLaunch() {
+    if (policy_package_) policy_package_->close();
+    policy_package_.reset();
+    boost_policy_pending_ = false;
     if (package_) package_->close();
     package_.reset();
     mount_.reset();

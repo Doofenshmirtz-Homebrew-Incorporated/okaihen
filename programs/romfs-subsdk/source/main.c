@@ -389,7 +389,7 @@ static bool parse_req(const u8* m, bool sess_dom, ParsedReq* o) {
         if (aligned + 16 > 0x100) return false;
         o->is_domain = true;
         o->domain_cmd = m[aligned];
-        o->domain_obj = rd32(m + aligned + 8);
+        o->domain_obj = rd32(m + aligned + 4);
         if (o->domain_cmd == 2u) return true;
         if (aligned + 32 > 0x100 || rd32(m + aligned + 16) != CMIF_IN_MAGIC) return false;
         o->cmd = rd32(m + aligned + 24);

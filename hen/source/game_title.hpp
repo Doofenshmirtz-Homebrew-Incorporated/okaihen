@@ -73,4 +73,49 @@ struct Switch1PackagePath {
     }
 };
 
+constexpr char PolicyDirPath[] = "/kaihen/bin/policy";
+
+/// Per-title boosted main.npdm PFS0 for Loader Mount #1 exchange:
+/// "@Sdcard:/kaihen/bin/policy/<program ID, 16 lowercase hex digits>.nsp".
+struct PolicyPackagePath {
+    static constexpr char Prefix[] = "@Sdcard:/kaihen/bin/policy/";
+    static constexpr char Suffix[] = ".nsp";
+    char text[sizeof(Prefix) - 1 + 16 + sizeof(Suffix)] = {};
+
+    constexpr explicit PolicyPackagePath(u64 program_id) {
+        constexpr char Digits[] = "0123456789abcdef";
+        size_t length = 0;
+        for (size_t index = 0; index < sizeof(Prefix) - 1; index++) {
+            text[length++] = Prefix[index];
+        }
+        for (int shift = 60; shift >= 0; shift -= 4) {
+            text[length++] = Digits[(program_id >> shift) & 0xf];
+        }
+        for (size_t index = 0; index < sizeof(Suffix); index++) {
+            text[length++] = Suffix[index];
+        }
+    }
+};
+
+/// Same per-title boosted policy path on the SD filesystem itself.
+struct PolicyPackageFile {
+    static constexpr char Prefix[] = "/kaihen/bin/policy/";
+    static constexpr char Suffix[] = ".nsp";
+    char text[sizeof(Prefix) - 1 + 16 + sizeof(Suffix)] = {};
+
+    constexpr explicit PolicyPackageFile(u64 program_id) {
+        constexpr char Digits[] = "0123456789abcdef";
+        size_t length = 0;
+        for (size_t index = 0; index < sizeof(Prefix) - 1; index++) {
+            text[length++] = Prefix[index];
+        }
+        for (int shift = 60; shift >= 0; shift -= 4) {
+            text[length++] = Digits[(program_id >> shift) & 0xf];
+        }
+        for (size_t index = 0; index < sizeof(Suffix); index++) {
+            text[length++] = Suffix[index];
+        }
+    }
+};
+
 } // namespace ounce::game

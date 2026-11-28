@@ -39,7 +39,7 @@ constexpr u32 MinMainStackSize    = 0x100000u;   // 1 MiB
 
 /// Raises unsigned META header resource fields (system_resource_size +0x14,
 /// main_thread_stack_size +0x1C) while leaving ACI0 and RSA-signed ACID intact.
-void boostUnsignedMetaHeader(u8* meta, u32 size) {
+void boostUnsignedMetaHeader(u8* meta, u32 size, u32 min_sysres = MinNativeSysResSize) {
     if (!meta || size < 0x80 || std::memcmp(meta, "META", 4) != 0)
         return;
     const u8 flags0 = meta[0x0c];
@@ -49,9 +49,10 @@ void boostUnsignedMetaHeader(u8* meta, u32 size) {
     if (is64 && (as_type == 3u || as_type == 4u)) {
         u32 sysres = 0;
         std::memcpy(&sysres, meta + 0x14, sizeof(sysres));
-        if (sysres < MinNativeSysResSize) {
-            sysres = MinNativeSysResSize;
-        } else if (sysres > MaxNativeSysResSize) {
+        if (sysres < min_sysres) {
+            sysres = min_sysres;
+        }
+        if (sysres > MaxNativeSysResSize) {
             sysres = MaxNativeSysResSize;
         } else {
             sysres = (sysres + 0x1fffffu) & ~0x1fffffu;
@@ -171,6 +172,47 @@ Result writeExeFsPackage(Handle fs_root, const char* executable_path,
             u8 meta_hdr[0x80];
             std::memcpy(meta_hdr, policy.bytes, sizeof(meta_hdr));
             boostUnsignedMetaHeader(meta_hdr, policy.size);
+            rc = writer.write(meta_hdr, sizeof(meta_hdr));
+            if (R_SUCCEEDED(rc) && policy.size > sizeof(meta_hdr)) {
+                rc = writer.write(policy.bytes + sizeof(meta_hdr),
+                                  policy.size - sizeof(meta_hdr));
+            }
+        } else {
+            rc = writer.write(policy.bytes, policy.size);
+        }
+    }
+    if (R_SUCCEEDED(rc)) rc = writer.finish();
+    return rc;
+}
+
+Result writePolicyOnlyPackage(Handle fs_root, const char* package_path,
+                              const SignedPolicy& policy, u32 min_sysres) {
+    if (!policy.size || policy.size > SignedPolicy::Capacity) return InvalidPackage;
+
+    constexpr u64 BaseHeader = 16 + 24;
+    constexpr u64 HeaderSize = (BaseHeader + sizeof("main.npdm") + 0x1fu) & ~u64(0x1f);
+    constexpr u32 NamesSize = static_cast<u32>(HeaderSize - BaseHeader);
+    const u64 package_size = HeaderSize + policy.size;
+
+    SdWriter writer;
+    Result rc = writer.begin(fs_root, package_path, package_size);
+    if (R_FAILED(rc)) return rc;
+
+    u8 header[HeaderSize] = {};
+    std::memcpy(header, "PFS0", 4);
+    const u32 count = 1;
+    std::memcpy(header + 4, &count, sizeof(count));
+    std::memcpy(header + 8, &NamesSize, sizeof(NamesSize));
+    const u64 policy_size = policy.size;
+    std::memcpy(header + 16 + 8, &policy_size, sizeof(policy_size));
+    std::memcpy(header + BaseHeader, "main.npdm", sizeof("main.npdm"));
+    rc = writer.write(header, sizeof(header));
+
+    if (R_SUCCEEDED(rc)) {
+        if (policy.size >= 0x80) {
+            u8 meta_hdr[0x80];
+            std::memcpy(meta_hdr, policy.bytes, sizeof(meta_hdr));
+            boostUnsignedMetaHeader(meta_hdr, policy.size, min_sysres);
             rc = writer.write(meta_hdr, sizeof(meta_hdr));
             if (R_SUCCEEDED(rc) && policy.size > sizeof(meta_hdr)) {
                 rc = writer.write(policy.bytes + sizeof(meta_hdr),
