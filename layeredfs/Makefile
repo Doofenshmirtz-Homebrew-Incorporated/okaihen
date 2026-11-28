@@ -19,7 +19,7 @@ all: build/codefs-view-test build/codefs-scan-test \
      build/codefs-nso-test build/codefs-nso.a64.o \
      build/codefs-ips-test build/codefs-ips.a64.o \
      build/sd-tree-scan-test build/sd-tree-scan.a64.o \
-     build/romfs-compose-test \
+     build/romfs-compose-test build/romfs-image-test \
      build/fs-arena-test build/fs-arena.a64.o \
      build/sd-file-catalog-test build/sd-file-catalog.a64.o \
      build/romfs-mount-bindings-test build/romfs-mount-bindings.a64.o \
@@ -130,6 +130,14 @@ build/romfs-compose-test: romfs_compose.cpp romfs_compose.hpp \
                           resident_package.hpp build/romfs-path.host.o | build
 	$(CXX) $(CXXFLAGS) romfs_compose.cpp romfs_list.cpp romfs_compose_test.cpp \
 	    resident_package.cpp build/romfs-path.host.o -o $@
+
+build/romfs-image-test: romfs_image.cpp romfs_image.hpp romfs_image_test.cpp \
+                        romfs_compose.cpp romfs_compose.hpp \
+                        romfs_list.cpp romfs_list.hpp resident_package.cpp \
+                        resident_package.hpp build/romfs-path.host.o | build
+	$(CXX) $(CXXFLAGS) romfs_image.cpp romfs_compose.cpp romfs_list.cpp \
+	    romfs_image_test.cpp resident_package.cpp \
+	    build/romfs-path.host.o -o $@
 
 build/romfs-mount-plan-test: romfs_mount_plan.cpp romfs_mount_plan.hpp \
                              romfs_mount_plan_test.cpp sd_file_catalog.cpp \
@@ -287,6 +295,7 @@ build/storage-bindings-test: storage_bindings.cpp storage_bindings_test.cpp \
 
 test: all
 	./build/romfs-compose-test
+	./build/romfs-image-test
 	./build/codefs-nso-test
 	./build/codefs-ips-test
 	./build/codefs-view-test

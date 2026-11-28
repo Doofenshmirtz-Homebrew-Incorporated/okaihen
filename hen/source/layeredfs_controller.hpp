@@ -88,9 +88,12 @@ class LayeredFsController {
     u64 overlay_process_id_ = 0;
     u64 next_overlay_exit_check_ = 0;
     /// What the last launch's scan found, for the status file: its mod
-    /// folder's ID (zero before the first launch), its loose RomFS files and
-    /// whether it has a romfs.bin.
+    /// folder's ID (zero before the first launch), its loose RomFS files,
+    /// whether it has a romfs.bin, in how many parts (zero for one file),
+    /// and whether that image replaces the game's RomFS.
     u64 last_folder_id_ = 0;
     u32 last_loose_files_ = 0;
     bool last_has_image_ = false;
+    u32 last_image_parts_ = 0;
+    bool last_image_replaces_ = false;
 };
