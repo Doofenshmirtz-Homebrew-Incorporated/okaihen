@@ -14,6 +14,36 @@ permissions:
   packages: read
 
 jobs:
+  host-tests:
+    name: Host tests (hen, ro)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The tests build against libounce's headers, which test.sh looks for
+      # in $LIBOUNCE.
+      - name: Check out libounce
+        uses: actions/checkout@v4
+        with:
+          repository: ouncebrew/libounce
+          ref: 00c83479fa023404d71736eaa9afe95fbfc303e8
+          path: libounce
+          persist-credentials: false
+
+      - name: Run hen/test.sh
+        env:
+          LIBOUNCE: ${{ github.workspace }}/libounce/nx
+        run: sh hen/test.sh
+
+      - name: Run ro/test.sh
+        env:
+          LIBOUNCE: ${{ github.workspace }}/libounce/nx
+        run: sh ro/test.sh
+
   build:
     name: Build okaihen binaries
     runs-on: ubuntu-latest
