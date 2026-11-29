@@ -191,11 +191,22 @@ nup_subsdk_svc_entry:
     add     sp,  sp,  #336
     ret
 
+// Pass-through table: entry n (8 bytes, at subsdk_svc_stubs + n*8) is `svc #n; ret`.
+// Except 0x60-0x6d, the kernel debug SVCs: those entries are `mov w0, #0x4201; ret` and never
+// trap into the kernel. 0x4201 = KernelError NotImplemented (MAKERESULT(1, 33)). Unlike the
+// in-process loader's table, these entries are reachable: native_boot.c points every svc in
+// the game's sdk (except 0x36) at the handler above, and an id the dispatcher doesn't handle
+// lands here as (id & 0x7f), so a game's svc 0x60-0x6d or 0xE0-0xED would otherwise run a
+// debug SVC. Retail games don't use those ids.
 .align 3
 subsdk_svc_stubs:
 .set _n, 0
 .rept 128
+.if (_n >= 0x60) && (_n <= 0x6d)
+    mov     w0, #0x4201
+.else
     svc     #_n
+.endif
     ret
 .set _n, _n + 1
 .endr
