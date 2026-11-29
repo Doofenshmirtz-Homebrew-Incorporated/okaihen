@@ -107,6 +107,27 @@ bool formatRomfsImagePartName(std::size_t index,
     return true;
 }
 
+bool romfsHeaderFits(const std::uint8_t (&header)[RomfsHeaderSize],
+                     std::uint64_t image_size) {
+    std::uint64_t fields[RomfsHeaderSize / 8];
+    for (std::size_t index = 0; index < RomfsHeaderSize / 8; index++) {
+        fields[index] = 0;
+        for (std::size_t byte = 0; byte < 8; byte++)
+            fields[index] |= static_cast<std::uint64_t>(
+                header[index * 8 + byte]) << (byte * 8);
+    }
+    // The header's size, four tables as offset and size, the data's offset.
+    if (fields[0] != RomfsHeaderSize) return false;
+    for (std::size_t table = 1; table < 9; table += 2) {
+        const std::uint64_t offset = fields[table];
+        const std::uint64_t size = fields[table + 1];
+        if (offset < RomfsHeaderSize || offset > image_size ||
+            size > image_size - offset)
+            return false;
+    }
+    return fields[9] >= RomfsHeaderSize && fields[9] <= image_size;
+}
+
 int readRomfsImage(const RomfsImageLayout& layout,
                    RomfsImagePartRead read_part, void* context,
                    std::uint64_t offset, void* output, std::size_t size) {

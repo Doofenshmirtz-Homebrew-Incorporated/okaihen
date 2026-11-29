@@ -92,6 +92,17 @@ class ImageSource {
     Result last_result_ = 0;
 };
 
+/// An image is used only when its header fits its size. Nothing else reads
+/// an image that replaces the game's RomFS without loose files over it.
+Result checkRomfsImage(LayeredFsInstallation& installation, u64 program_id,
+                       const LayeredFs::RomfsImageLayout& layout) {
+    ImageSource source(installation, program_id, layout);
+    u8 header[LayeredFs::RomfsHeaderSize] = {};
+    const Result result = ImageSource::read(&source, 0, header, sizeof(header));
+    if (R_FAILED(result)) return result;
+    return LayeredFs::romfsHeaderFits(header, layout.size) ? 0 : InvalidInput;
+}
+
 /// Reads a RomFS for the composer or the image lister. Each path lookup
 /// reads several small pieces of the same metadata tables, and each read is
 /// an FS call; a few cached blocks serve most of them from HEN's memory.
@@ -438,6 +449,8 @@ Result buildLayeredFsSnapshot(LayeredFsInstallation& installation,
     if (R_SUCCEEDED(result) && image_layout &&
         !formatLayeredFsRomfsImagePath(program_id, sources.image_path))
         result = InvalidInput;
+    if (R_SUCCEEDED(result) && image_layout)
+        result = checkRomfsImage(installation, program_id, *image_layout);
     if (R_SUCCEEDED(result) && image_layout && !replaces)
         result = listRomfsImage(installation, program_id, *image_layout,
                                 image);

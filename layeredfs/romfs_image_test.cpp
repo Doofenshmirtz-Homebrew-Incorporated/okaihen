@@ -23,6 +23,8 @@ using LayeredFs::OverlayRangeSpec;
 using LayeredFs::RomfsImageLayout;
 using LayeredFs::RomfsImageNames;
 using LayeredFs::RomfsImageRole;
+using LayeredFs::RomfsHeaderSize;
+using LayeredFs::romfsHeaderFits;
 
 constexpr std::uint32_t NoEntry = 0xffffffffu;
 constexpr char ImagePath[] = "/kaihen/contents/0100000000010000/romfs.bin";
@@ -304,6 +306,43 @@ OverlayRangeSpec imageRange(std::uint64_t offset, std::size_t size,
     range.file_object = 9;
     range.file_offset = image_offset;
     return range;
+}
+
+void testHeaderFits() {
+    const std::vector<std::uint8_t> image =
+        buildFlatRomfs({{"a", "one"}, {"b", "two"}}, 3);
+    std::uint8_t header[RomfsHeaderSize];
+    std::memcpy(header, image.data(), sizeof(header));
+    assert(romfsHeaderFits(header, image.size()));
+
+    // The image without its end: a table, or the data, starts beyond it.
+    std::uint64_t last_table_end = 0;
+    for (std::size_t field = 0x08; field < 0x48; field += 0x10) {
+        std::uint64_t offset = 0, size = 0;
+        std::memcpy(&offset, header + field, 8);
+        std::memcpy(&size, header + field + 8, 8);
+        if (offset + size > last_table_end) last_table_end = offset + size;
+    }
+    assert(romfsHeaderFits(header, last_table_end));
+    assert(!romfsHeaderFits(header, last_table_end - 1));
+    std::uint64_t data_offset = 0;
+    std::memcpy(&data_offset, header + 0x48, 8);
+    assert(!romfsHeaderFits(header, data_offset - 1));
+
+    // Not a RomFS: another header size, a table inside the header, a size
+    // that wraps.
+    std::uint8_t other[RomfsHeaderSize];
+    std::memcpy(other, header, sizeof(other));
+    other[0] = 0x51;
+    assert(!romfsHeaderFits(other, image.size()));
+    std::memcpy(other, header, sizeof(other));
+    std::memset(other + 0x18, 0, 8);
+    assert(!romfsHeaderFits(other, image.size()));
+    std::memcpy(other, header, sizeof(other));
+    std::memset(other + 0x40, 0xff, 8);
+    assert(!romfsHeaderFits(other, image.size()));
+    std::memset(other, 0, sizeof(other));
+    assert(!romfsHeaderFits(other, image.size()));
 }
 
 void testOverlayRanges() {
@@ -649,6 +688,7 @@ void testReplacingView(const std::vector<std::size_t>& part_sizes,
 int main() {
     testLayout();
     testReadAcrossParts();
+    testHeaderFits();
     testOverlayRanges();
     testBaseRanges();
     for (const std::vector<std::size_t>& part_sizes :

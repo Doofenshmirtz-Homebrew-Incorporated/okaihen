@@ -39,6 +39,16 @@ constexpr std::size_t RomfsImagePartNameSize = 4;
 bool formatRomfsImagePartName(std::size_t index,
                               char (&name)[RomfsImagePartNameSize]);
 
+/// The size of a RomFS header.
+constexpr std::size_t RomfsHeaderSize = 0x50;
+
+/// True when a RomFS header's four tables and the start of its file data
+/// lie inside an image of image_size bytes. A file that is not a RomFS
+/// fails this, and so does an image that lost its end, where the tables
+/// usually are. The files' data is not checked.
+bool romfsHeaderFits(const std::uint8_t (&header)[RomfsHeaderSize],
+                     std::uint64_t image_size);
+
 /// Reads size bytes at part_offset of a part; part is zero for an image in
 /// one file. Returns zero on success.
 using RomfsImagePartRead = int (*)(void* context, std::size_t part,
