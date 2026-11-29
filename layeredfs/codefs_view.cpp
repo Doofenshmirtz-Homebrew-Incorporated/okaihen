@@ -196,9 +196,10 @@ class ViewBuilder {
 };
 
 /// Checks one source's names and puts its files into the view, skipping a
-/// policy of its own.
+/// policy of its own unless with_policy is set.
 CodeFsViewResult putFiles(ViewBuilder& view, const CodeFsFileSpec* files,
-                          size_t count, CodeFsSource source) {
+                          size_t count, CodeFsSource source,
+                          bool with_policy) {
     for (size_t index = 0; index < count; index++) {
         const CodeFsFileSpec& file = files[index];
         if (!validName(file.name)) {
@@ -207,7 +208,7 @@ CodeFsViewResult putFiles(ViewBuilder& view, const CodeFsFileSpec* files,
         if (repeatsEarlierName(files, index)) {
             return CodeFsViewResult::DuplicateName;
         }
-        if (sameName(file.name, SignedPolicyName)) {
+        if (!with_policy && sameName(file.name, SignedPolicyName)) {
             continue;
         }
         const CodeFsViewResult result =
@@ -254,7 +255,7 @@ CodeFsViewResult buildCodeFsView(const CodeFsViewSources& sources,
 
     CodeFsViewResult result = putFiles(view, sources.package,
                                        sources.package_count,
-                                       CodeFsSource::Package);
+                                       CodeFsSource::Package, false);
     if (result != CodeFsViewResult::Success) {
         return result;
     }
@@ -271,7 +272,7 @@ CodeFsViewResult buildCodeFsView(const CodeFsViewSources& sources,
     }
 
     result = putFiles(view, sources.loose, sources.loose_count,
-                      CodeFsSource::Loose);
+                      CodeFsSource::Loose, sources.loose_policy);
     if (result != CodeFsViewResult::Success) {
         return result;
     }

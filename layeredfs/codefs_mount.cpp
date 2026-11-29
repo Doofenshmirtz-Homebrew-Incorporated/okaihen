@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "codefs_mount.hpp"
 
+#include "signed_policy.hpp"
+
 #include "program_id.hpp"
 
 namespace LayeredFs {
@@ -144,6 +146,34 @@ void splitStubs(CodeFsMountWorkspace* workspace, size_t* loose_count,
             workspace->loose_specs[(*loose_count)++] = {file.name, file.size};
         }
     }
+}
+
+/// True when the exefs folder has a main.npdm with the native ACID and ACI0.
+bool hasLoosePolicy(void* native_filesystem, void* sd_filesystem,
+                    const CodeFsFileMethods& methods,
+                    const CodeFsMountWorkspace* workspace,
+                    size_t loose_count) {
+    constexpr char Name[] = "main.npdm";
+    bool found = false;
+    for (size_t index = 0; index < loose_count && !found; index++) {
+        const char* name = workspace->loose_specs[index].name;
+        size_t position = 0;
+        while (position < sizeof(Name) && name[position] == Name[position] &&
+               name[position])
+            position++;
+        found = position == sizeof(Name) - 1 && !name[position];
+    }
+    if (!found) return false;
+    char path[CodeFsModPathCapacity + sizeof(Name) + 1];
+    size_t used = 0;
+    for (; used < CodeFsModPathCapacity - 1 && workspace->loose_path[used];
+         used++)
+        path[used] = workspace->loose_path[used];
+    path[used++] = '/';
+    for (size_t index = 0; index < sizeof(Name); index++)
+        path[used++] = Name[index];
+    return sameSignedCodeFsPolicy(native_filesystem, sd_filesystem, path,
+                                  methods);
 }
 
 void makePackageSpecs(CodeFsMountWorkspace* workspace) {
@@ -334,6 +364,8 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
         workspace->has_package,
         workspace->loose_specs, loose_file_count,
         workspace->stub_names, stub_count,
+        hasLoosePolicy(native_filesystem, sd_filesystem, file_methods,
+                       workspace, loose_file_count),
     };
     size_t view_count = 0;
     const CodeFsViewResult view_result = buildCodeFsView(

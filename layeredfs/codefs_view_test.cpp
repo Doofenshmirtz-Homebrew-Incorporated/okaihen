@@ -220,7 +220,31 @@ void testInvalidSources() {
 
 } // namespace
 
+void loosePolicyNeedsItsFlag() {
+    const CodeFsFileSpec native[] = {{"main", 100}, {"main.npdm", 200}};
+    const CodeFsFileSpec loose[] = {{"main.npdm", 210}};
+    const char* const stubs[] = {"main.npdm"};
+    CodeFsViewEntry entries[4];
+    size_t count = 0;
+    CodeFsViewSources sources = {native, 2, nullptr, 0, false,
+                                 loose, 1, stubs, 1, false};
+    assert(buildCodeFsView(sources, entries, 4, &count) ==
+           CodeFsViewResult::Success);
+    const CodeFsViewEntry* npdm =
+        findCodeFsViewEntry(entries, count, "/main.npdm");
+    assert(count == 2 && npdm && npdm->size == 200 &&
+           npdm->source == CodeFsSource::Native);
+
+    sources.loose_policy = true;
+    assert(buildCodeFsView(sources, entries, 4, &count) ==
+           CodeFsViewResult::Success);
+    npdm = findCodeFsViewEntry(entries, count, "/main.npdm");
+    assert(count == 2 && npdm && npdm->size == 210 &&
+           npdm->source == CodeFsSource::Loose && npdm->source_index == 0);
+}
+
 int main() {
+    loosePolicyNeedsItsFlag();
     testLooseFiles();
     testPackage();
     testPrecedence();

@@ -38,8 +38,8 @@ struct CodeFsViewEntry {
 /// The files of one title's ExeFS, in Atmosphere's order of precedence:
 /// loose files over stubs, stubs over the package, the package over the
 /// native files. A package replaces the native ExeFS whole, and a stub hides
-/// the file it names. Loader always receives the native signed main.npdm,
-/// whatever the other sources hold.
+/// the file it names. Loader receives the native signed main.npdm whatever
+/// the package and the stubs hold, and a loose one only with loose_policy.
 struct CodeFsViewSources {
     const CodeFsFileSpec* native;
     size_t native_count;
@@ -54,6 +54,9 @@ struct CodeFsViewSources {
     /// The names that .stub files hide ("subsdk9" for "subsdk9.stub").
     const char* const* stubs;
     size_t stub_count;
+    /// True when the loose main.npdm may replace the native one: the caller
+    /// found the native ACID and ACI0 in it (sameSignedCodeFsPolicy).
+    bool loose_policy = false;
 };
 
 enum class CodeFsViewResult {

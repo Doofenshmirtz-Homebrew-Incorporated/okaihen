@@ -11,6 +11,8 @@ A64_RESIDENT_FLAGS := $(SWITCH2_CPU) -mtp=soft -std=gnu++20 -O2 \
     -Wall -Wextra -Werror -MMD -MP -ffreestanding -fno-builtin \
     -fno-exceptions -fno-rtti -fPIE -mbranch-protection=bti \
     -DLAYEREDFS_RESIDENT_CODE_SIZE=$(BUILTIN_CODE_SIZE)
+# For code that runs once when a game starts.
+A64_RESIDENT_SMALL_FLAGS := $(A64_RESIDENT_FLAGS) -Os
 
 .DEFAULT_GOAL := all
 
@@ -26,6 +28,7 @@ all: build/codefs-view-test build/codefs-scan-test \
      build/romfs-mount-plan-test \
      build/romfs-mount-plan.a64.o \
      build/codefs-identity-test build/codefs-mount-test \
+     build/signed-policy.a64.o \
      build/codefs-package-test build/codefs-package.a64.o \
      build/resident-image-test \
      build/codefs-bindings-test build/fs-sd-capture-test \
@@ -160,10 +163,11 @@ build/codefs-identity-test: codefs_identity.cpp codefs_identity.hpp \
 build/codefs-mount-test: codefs_mount.cpp codefs_mount.hpp \
                          codefs_mount_test.cpp codefs_identity.cpp \
                          codefs_package.cpp codefs_package.hpp \
-                         codefs_scan.cpp codefs_view.cpp sd_tree_scan.cpp | build
+                         codefs_scan.cpp codefs_view.cpp sd_tree_scan.cpp \
+                         signed_policy.cpp signed_policy.hpp | build
 	$(CXX) $(CXXFLAGS) codefs_mount.cpp codefs_identity.cpp \
 	    codefs_package.cpp codefs_scan.cpp codefs_view.cpp sd_tree_scan.cpp \
-	    codefs_mount_test.cpp -o $@
+	    signed_policy.cpp codefs_mount_test.cpp -o $@
 
 build/codefs-package-test: codefs_package.cpp codefs_package.hpp \
                            codefs_package_test.cpp | build
@@ -197,8 +201,13 @@ build/codefs-identity.a64.o: codefs_identity.cpp codefs_identity.hpp | build
 	    -Wall -Wextra -Werror -MMD -MP -ffreestanding -fno-builtin \
 	    -fno-exceptions -fno-rtti -fPIE -c $< -o $@
 
+build/signed-policy.a64.o: signed_policy.cpp signed_policy.hpp \
+                           codefs_identity.hpp | build
+	$(A64_PREFIX)g++ $(A64_RESIDENT_SMALL_FLAGS) -c $< -o $@
+
 build/codefs-mount.a64.o: codefs_mount.cpp codefs_mount.hpp \
-                          codefs_identity.hpp codefs_scan.hpp | build
+                          codefs_identity.hpp codefs_scan.hpp \
+                          signed_policy.hpp | build
 	$(A64_PREFIX)g++ $(SWITCH2_CPU) -mtp=soft -std=gnu++20 -O2 \
 	    -Wall -Wextra -Werror -MMD -MP -ffreestanding -fno-builtin \
 	    -fno-exceptions -fno-rtti -fPIE -c $< -o $@
@@ -363,6 +372,7 @@ build/builtin-resident.elf: build/builtin-resident-header.o \
                             build/codefs-view.a64.o build/codefs-scan.a64.o \
                             build/codefs-identity.a64.o \
                             build/codefs-mount.a64.o \
+                            build/signed-policy.a64.o \
                             build/sd-tree-scan.a64.o \
                             build/fs-arena.a64.o \
                             build/codefs-bindings.a64.o \

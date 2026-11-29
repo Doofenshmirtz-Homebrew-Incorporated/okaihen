@@ -30,12 +30,15 @@ In a game's folder:
 | `romfs/` | Each file replaces the game's RomFS file at the same path, or adds a new file. The game's installed update is applied first. A mod cannot remove a file. |
 | `romfs.bin` | A RomFS image. Its files replace or add to the game's, and files in `romfs/` take precedence over it. |
 | `romfs.bin/00`, `romfs.bin/01`, ... | The same image split into parts, for FAT32 cards: a folder named `romfs.bin` with the parts in order. Up to 64 parts, of any size. |
-| `romfs.replace` | An empty file. With it, `romfs.bin` replaces the game's RomFS instead of adding to it, so a mod can remove files. The image must be a complete RomFS. |
+| `romfs.replace` | An empty file. With it, `romfs.bin` replaces the game's RomFS instead of adding to it, so a mod can remove files. The image must be a complete RomFS. Only its header is checked. |
 | `exefs/` | Each file replaces the game's code file of that name (`main`, `rtld`, `sdk`, `subsdk0` and so on). A file named `<name>.stub` removes the game's `<name>`. A module of the mod's own (a `subsdk` the game does not have) can have any name from `subsdk0` to `subsdk9`, such as `subsdk9` as on Switch 1: LayeredFS gives it the next free slot (see below). |
 | `exefs.nsp` | An ExeFS package (PFS0) that replaces all of the game's code files. The files and stubs in `exefs/` apply over it. |
 
-The game's own `main.npdm` is always used. The system checks its
-signature, so a `main.npdm` in a mod is ignored and cannot be removed.
+The system checks the signature in `main.npdm`, so the game's own is used
+and cannot be removed. A `main.npdm` in `exefs/` replaces it only if its
+ACID and ACI0 are the same as the game's. Such a file can only change the
+fields before them, like the main thread's stack size. One in `exefs.nsp`
+is ignored.
 
 Patches named by build ID work as in Atmosphère:
 
@@ -165,8 +168,9 @@ game's code (`codefs_runtime.cpp`, `codefs_mount.cpp`). It reads the game's
 `/kaihen/exefs_patches/`, and lists the native files. For each name, the
 view takes, in order of precedence, a loose file, a stub that hides the
 name, a member of `exefs.nsp`, and the native file (`codefs_view.cpp`).
-`main.npdm` always comes from the game, because Loader checks its
-signature.
+`main.npdm` comes from the game, because Loader checks its signature. A
+loose one is taken only when its ACID and ACI0 are the native file's
+(`signed_policy.cpp`).
 
 Switch 2's Loader loads `subsdk0`, `subsdk1` and so on up to the first one
 that is missing, so a module in a later slot would never load. The view
