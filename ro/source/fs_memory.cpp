@@ -993,7 +993,8 @@ Result roPatchClientCode(Handle process, u64 address, u64 size, const void* expe
     const bool inside = address >= info.addr && size <= info.size &&
                         address - info.addr <= info.size - size;
     if (!inside || info.attr ||
-        (info.type != MemType_CodeStatic && info.type != MemType_CodeMutable))
+        (info.type != MemType_CodeStatic && info.type != MemType_CodeMutable &&
+         info.type != MemType_ModuleCodeStatic && info.type != MemType_ModuleCodeMutable))
         return RoResult_BadRequest;
 
     // The permission change needs whole pages that stay inside that block.

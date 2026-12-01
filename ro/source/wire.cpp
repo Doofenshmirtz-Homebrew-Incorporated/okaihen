@@ -181,8 +181,8 @@ RoParse roParseRequest(const void* base, RoRequest* out) {
         request.ranges_size = sendBufferSize(r, 0);
         request.input = sendBufferAddress(r, 1);
         request.input_size = sendBufferSize(r, 1);
-    } else if (header->command_id == RoCmd_FsPatch) {
-        // FsPatch sends the expected bytes, then the replacement.
+    } else if (header->command_id == RoCmd_FsPatch || header->command_id == RoCmd_PatchCode) {
+        // FsPatch and PatchCode send the expected bytes, then the replacement.
         request.input = sendBufferAddress(r, 0);
         request.input_size = sendBufferSize(r, 0);
         request.ranges = sendBufferAddress(r, 1);
