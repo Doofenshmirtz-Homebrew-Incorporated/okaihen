@@ -10,7 +10,7 @@
 #include <switch/types.h>
 
 /// The version of HEN's protocol, in HenStatus::protocol_version.
-#define HEN_PROTOCOL_VERSION 13
+#define HEN_PROTOCOL_VERSION 14
 
 #define HEN_PLUGIN_NAME_SIZE 64
 #define HEN_MAX_PLUGINS 16
@@ -226,6 +226,10 @@ typedef enum {
     /// Returns a COPY of the current application's process handle when RO
     /// has supplied that handle to HEN. Otherwise returns NotFound.
     HenHomebrewCommand_GetCurrentGameProcessHandle = 26,
+    /// Returns a COPY of FS's process handle, for kaihen/patch.h. Only a
+    /// plugin that HEN lists gets it; other callers get NotFound. Returns
+    /// NotInitialized until the bootstrap has given HEN the handle.
+    HenHomebrewCommand_GetFilesystemProcess = 27,
     /// Takes HenNextPackage. Overrides the next armed CodeFS swap with a
     /// one-shot @Sdcard:/... package path (auto-clears after one swap so
     /// hbmenu can never be locked out).
