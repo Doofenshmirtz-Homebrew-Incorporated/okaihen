@@ -997,25 +997,15 @@ Result roPatchClientCode(Handle process, u64 address, u64 size, const void* expe
          info.type != MemType_ModuleCodeStatic && info.type != MemType_ModuleCodeMutable))
         return RoResult_BadRequest;
 
-    // The permission change needs whole pages that stay inside that block.
-    const u64 page_mask = PageSize - 1;
-    const u64 page_address = address & ~page_mask;
-    const u64 page_size = ((address + size + page_mask) & ~page_mask) - page_address;
-    if (page_address < info.addr || page_size > info.size - (page_address - info.addr))
-        return RoResult_BadRequest;
-
-    rc = svcSetProcessMemoryPermission(process, page_address, page_size, Perm_Rw);
-    if (R_FAILED(rc))
-        return rc;
-
+    // Write through RO's own RW mapping (svcMapProcessMemory), matching code_write.cpp;
+    // svcSetProcessMemoryPermission fails with 0xd401 on MemType_ModuleCodeStatic.
     MappedRange range;
     rc = mapRange(process, address, size, &range);
     if (R_SUCCEEDED(rc)) {
         if (std::memcmp(range.bytes, expected, size)) {
             rc = RoResult_PatchMismatch; // The client's view of its text is stale.
         } else {
-            std::memcpy(range.bytes, replacement, size);
-            armDCacheFlush(range.bytes, size);
+            roStoreCode(range.bytes, replacement, size);
             if (std::memcmp(range.bytes, replacement, size))
                 rc = RoResult_PatchVerifyFailed;
         }
@@ -1023,10 +1013,5 @@ Result roPatchClientCode(Handle process, u64 address, u64 size, const void* expe
         if (R_SUCCEEDED(rc))
             rc = unmap_rc;
     }
-
-    const Result restored =
-        svcSetProcessMemoryPermission(process, page_address, page_size, Perm_Rx);
-    if (R_SUCCEEDED(rc))
-        rc = restored;
     return rc;
 }
