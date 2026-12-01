@@ -132,10 +132,26 @@ CodeFsDirectoryMethods directoryMethods() {
 } // namespace
 } // namespace LayeredFs
 
+struct CodeFsVerificationBuffer {
+    uint8_t* data;
+    uint64_t capacity;
+};
+
 extern "C" void layeredfsObserveCodeFsMount(
     uint32_t result, LayeredFs::CodeFsFileOutput* output,
-    uint64_t requested_program_id) {
+    uint64_t requested_program_id,
+    const CodeFsVerificationBuffer* verification) {
     using namespace LayeredFs;
+    if (!result && verification && verification->data && verification->capacity == 0x1a4) {
+        // Unsigned forwarder Program NCAs have a zeroed Sig2; clearing has_data (+0x1a0)
+        // lets Loader accept them without a Nintendo Sig2 (matching SeedSwap's codeinfo).
+        bool sig2_zero = true;
+        for (size_t i = 0; i < 32; i++) {
+            if (verification->data[i] != 0) { sig2_zero = false; break; }
+        }
+        if (sig2_zero)
+            verification->data[0x1a0] = 0;
+    }
     if (!layeredfsCodeFsBindings) return;
     if (result || !output || !output->value || !*output->value ||
         !layeredfsSdFilesystem ||
