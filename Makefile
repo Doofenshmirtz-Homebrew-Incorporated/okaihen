@@ -3,6 +3,7 @@
 #   ro/build/main                 RO
 #   hen/build/main                HEN
 #   bootstrap/build/bootstrap.bin the native bootstrap
+#   attach/build/subsdk           the attach module that LayeredFS adds to games
 #   libkaihen/build/            the homebrew API library the devkit ships
 #   programs/hen-settings/hen-settings.nro  the settings screen
 #   programs/system-dumper/system-dumper.nro  read-only BIS dumper
@@ -15,7 +16,7 @@ DEVKITPRO ?= /opt/devkitpro
 LIBOUNCE ?= $(DEVKITPRO)/libounce
 export DEVKITPRO LIBOUNCE
 
-COMPONENTS := libkaihen ro hen bootstrap programs/hen-settings programs/system-dumper
+COMPONENTS := libkaihen ro hen bootstrap attach programs/hen-settings programs/system-dumper
 
 all: $(COMPONENTS)
 

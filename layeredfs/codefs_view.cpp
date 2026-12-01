@@ -52,6 +52,92 @@ size_t findName(const CodeFsViewEntry* entries, size_t count, const char* name) 
     return count;
 }
 
+// Loader's module names: subsdk0 to subsdk9. On Switch 2, Loader stops at
+// the first of them that the ExeFS does not have.
+constexpr char ModulePrefix[] = "subsdk";
+constexpr size_t ModulePrefixLength = sizeof(ModulePrefix) - 1;
+constexpr uint32_t ModuleSlots = 10;
+
+/// The slot of a module name: 3 for "subsdk3". False for any other name.
+bool moduleSlot(const char* name, uint32_t* out_slot) {
+    for (size_t index = 0; index < ModulePrefixLength; index++) {
+        if (name[index] != ModulePrefix[index]) {
+            return false;
+        }
+    }
+    const char digit = name[ModulePrefixLength];
+    if (digit < '0' || digit > '9' || name[ModulePrefixLength + 1] != '\0') {
+        return false;
+    }
+    *out_slot = static_cast<uint32_t>(digit - '0');
+    return true;
+}
+
+void setModuleName(char (&name)[CodeFsNameCapacity], uint32_t slot) {
+    for (size_t index = 0; index < ModulePrefixLength; index++) {
+        name[index] = ModulePrefix[index];
+    }
+    name[ModulePrefixLength] = static_cast<char>('0' + slot);
+    name[ModulePrefixLength + 1] = '\0';
+}
+
+/// The view entry that a mod gives the module name of @p slot, or null.
+CodeFsViewEntry* findModModule(CodeFsViewEntry* entries, size_t count, uint32_t slot) {
+    for (size_t index = 0; index < count; index++) {
+        uint32_t entry_slot = 0;
+        if (entries[index].source != CodeFsSource::Native &&
+            moduleSlot(entries[index].name, &entry_slot) && entry_slot == slot) {
+            return &entries[index];
+        }
+    }
+    return nullptr;
+}
+
+/// Gives the mod's modules consecutive slots after the game's own, because
+/// Switch 2's Loader stops at the first missing slot. The game's modules
+/// keep their names. The mod's take the lowest free slots, in the order of
+/// their own numbers, so that a mod can name its module subsdk9 as on
+/// Switch 1. A slot never moves above the module's own number, so no
+/// renamed module takes a name that a later one still has.
+void numberModules(CodeFsViewEntry* entries, size_t count) {
+    bool taken[ModuleSlots] = {};
+    for (size_t index = 0; index < count; index++) {
+        uint32_t slot = 0;
+        if (entries[index].source == CodeFsSource::Native &&
+            moduleSlot(entries[index].name, &slot)) {
+            taken[slot] = true;
+        }
+    }
+    uint32_t free_slot = 0;
+    for (uint32_t slot = 0; slot < ModuleSlots; slot++) {
+        CodeFsViewEntry* module = findModModule(entries, count, slot);
+        if (!module) {
+            continue;
+        }
+        while (taken[free_slot]) {
+            free_slot++;
+        }
+        taken[free_slot] = true;
+        setModuleName(module->name, free_slot);
+    }
+}
+
+/// The lowest subsdk slot that no entry of the view holds, or ModuleSlots.
+uint32_t lowestFreeModuleSlot(const CodeFsViewEntry* entries, size_t count) {
+    bool taken[ModuleSlots] = {};
+    for (size_t index = 0; index < count; index++) {
+        uint32_t slot = 0;
+        if (moduleSlot(entries[index].name, &slot)) {
+            taken[slot] = true;
+        }
+    }
+    uint32_t slot = 0;
+    while (slot < ModuleSlots && taken[slot]) {
+        slot++;
+    }
+    return slot;
+}
+
 bool repeatsEarlierName(const CodeFsFileSpec* files, size_t index) {
     for (size_t previous = 0; previous < index; previous++) {
         if (sameName(files[previous].name, files[index].name)) {
@@ -189,8 +275,27 @@ CodeFsViewResult buildCodeFsView(const CodeFsViewSources& sources,
     if (result != CodeFsViewResult::Success) {
         return result;
     }
+    numberModules(entries, view.count());
     *out_count = view.count();
     return CodeFsViewResult::Success;
+}
+
+bool addCodeFsModule(CodeFsViewEntry* entries, size_t capacity, size_t* count,
+                     uint64_t size) {
+    if (!entries || !count || *count >= capacity) {
+        return false;
+    }
+    const uint32_t slot = lowestFreeModuleSlot(entries, *count);
+    if (slot == ModuleSlots) {
+        return false;
+    }
+    CodeFsViewEntry& entry = entries[*count];
+    setModuleName(entry.name, slot);
+    entry.size = size;
+    entry.source = CodeFsSource::Module;
+    entry.source_index = 0;
+    (*count)++;
+    return true;
 }
 
 const CodeFsViewEntry* findCodeFsViewEntry(const CodeFsViewEntry* entries,

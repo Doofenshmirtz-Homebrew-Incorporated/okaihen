@@ -39,6 +39,9 @@ class GameArm {
     Result setNextPackage(const HenNextPackage& next_package);
     void clearNextPackage();
     void armNextLaunch();
+    /// [hbloader] override_key of kaiHEN's configuration: the HidNpadButton
+    /// that, held at a game's launch, opens hbmenu.
+    void setOverrideButton(u64 button) { override_button_ = button; }
     /// The FS-owned table is published only after the built-in resident and
     /// its CodeFS hooks are installed. Zero means LayeredFS is not active.
     Result setLayeredFsBindingTable(u64 address);
@@ -90,7 +93,7 @@ class GameArm {
     Result inspectGameRequest(const u8 request[ounce::LoaderRequestSize], bool& game_mount,
                               u64& title, u8& storage, u8& attributes) const;
     Result initializeInput();
-    InputChoice sampleArm();
+    InputChoice sampleOverrideButton();
     void fault(Result result);
 
     HenGameConfig configuration_ = {};
@@ -122,6 +125,7 @@ class GameArm {
     State state_ = State::Inactive;
     bool first_closed_ = false;
     bool input_ready_ = false;
+    u64 override_button_ = HidNpadButton_R;
     u64 active_title_ = 0;
     u8 active_storage_ = 0;
     u8 active_attributes_ = 0;

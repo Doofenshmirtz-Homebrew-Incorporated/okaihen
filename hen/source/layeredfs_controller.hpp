@@ -7,6 +7,8 @@
 #include "game_arm.hpp"
 #include "launch_watchdog.hpp"
 #include "sm_proxy.hpp"
+#include "config.hpp"
+#include "../../layeredfs/codefs_bindings.hpp"
 
 class LayeredFsInstallation;
 
@@ -27,6 +29,10 @@ class LayeredFsController {
 
     /// HEN's FS root, once the bootstrap has given it to HEN.
     void setFilesystemRoot(Handle fs_root);
+    /// kaiHEN's configuration: [layeredfs] enabled, and the [modules]
+    /// attach settings that installation gives the resident. Set before
+    /// installation starts.
+    void setConfig(const KaihenConfig& config);
     /// FS's SM session, once the bootstrap has given it to HEN. Installation
     /// waits for it; services are opened through the SM proxy.
     void setServiceManager(Handle sm_session);
@@ -60,9 +66,9 @@ class LayeredFsController {
     void stepInstallation();
     Result prepareInstallation();
     void failInstallation(Result result);
+    Result publishModuleSettings(u64 binding_table);
 
     // Status
-    bool switchedOffByUser(Result* out_result) const;
     void disable(HenLayeredFsDisabledReason reason, Result result);
     void checkHealth();
     void writeStatusFile() const;
@@ -76,6 +82,8 @@ class LayeredFsController {
     LayeredFsInstallation* installation_ = nullptr;
     Service ro_ = {};
     HenLayeredFsStatus status_ = {HenLayeredFsPhase_Waiting, 0, 0};
+    bool enabled_ = true;
+    LayeredFs::CodeFsModuleSettings module_settings_ = {};
     u64 last_prepared_process_ = 0;
     u64 overlay_process_id_ = 0;
     u64 next_overlay_exit_check_ = 0;

@@ -363,6 +363,7 @@ void HenServer::serveControlCommand(const ReceivedRequest& request, CommandReply
         }
         break;
     default:
+        reply.result = KAIHEN_RESULT_UNKNOWN_COMMAND;
         break;
     }
 }
@@ -523,6 +524,7 @@ void HenServer::serveHomebrewCommand(const ReceivedRequest& request, u32 index,
         reply.result = 0;
         break;
     default:
+        reply.result = KAIHEN_RESULT_UNKNOWN_COMMAND;
         break;
     }
 }
@@ -576,6 +578,14 @@ Result HenServer::adoptFilesystemRoot(Handle copied_root) {
     // startup.
     settings_.load(fs_root_);
     layeredfs_.setFilesystemRoot(fs_root_);
+
+    // The configuration is read once, before game arming and LayeredFS
+    // start. A file that cannot be read leaves the defaults.
+    KaihenConfigProblems problems;
+    if (R_FAILED(loadKaihenConfig(fs_root_, &config_, &problems)))
+        config_ = KaihenConfig{};
+    layeredfs_.setConfig(config_);
+    game_.setOverrideButton(config_.hbloader_override_button);
     return 0;
 }
 

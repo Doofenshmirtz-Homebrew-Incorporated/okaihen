@@ -46,6 +46,10 @@ FakeDirectory patch_set = {};
 bool loader_exists = true;
 int loader_file = 3;
 constexpr int64_t LoaderSize = 0x12000;
+/// kaiHEN's attach module on SD, when present.
+bool module_exists = true;
+int module_file = 4;
+constexpr int64_t ModuleSize = 0x1000;
 
 /// The native policy, nx-hbloader, or the package on SD.
 uint32_t openFile(void* fs, CodeFsFileOutput* out, const char* path,
@@ -61,8 +65,14 @@ uint32_t openFile(void* fs, CodeFsFileOutput* out, const char* path,
         *out->value = &loader_file;
         return 0;
     }
-    assert(fs == &sd_fs && std::strcmp(path, PackagePath) == 0);
-    if (package.empty()) return 0x202;
+    if (fs == &sd_fs && std::strcmp(path, AttachModulePath) == 0) {
+        if (!module_exists) return 0x202;
+        *out->value = &module_file;
+        return 0;
+    }
+    assert(fs == &sd_fs);
+    // Another title's package, as a Switch 1 ID's folder has, is absent.
+    if (std::strcmp(path, PackagePath) != 0 || package.empty()) return 0x202;
     *out->value = &package;
     return 0;
 }
@@ -84,13 +94,18 @@ uint32_t sizeFile(void* file, int64_t* out) {
         *out = LoaderSize;
         return 0;
     }
+    if (file == &module_file) {
+        *out = ModuleSize;
+        return 0;
+    }
     assert(file == policy || file == &package);
     *out = file == policy ? sizeof(policy) : package.size();
     return 0;
 }
 
 void releaseFile(void* file) {
-    assert(file == policy || file == &package || file == &loader_file);
+    assert(file == policy || file == &package || file == &loader_file ||
+           file == &module_file);
 }
 
 /// A PFS0 holding the named members, each size bytes long.
@@ -174,6 +189,66 @@ void releaseDirectory(void* object) {
     directory->open = false;
 }
 
+/// kaiHEN's attach module: a 64-bit Switch 2 game gets a view with it even
+/// without mods, in the first subsdk slot after the mod's modules.
+void testAttachModule(const CodeFsFileMethods& file_methods,
+                      const CodeFsDirectoryMethods& directory_methods,
+                      uint64_t program_id) {
+    static CodeFsMountWorkspace workspace;
+    loose_folder_exists = false;
+    patch_folder_exists = false;
+    package.clear();
+    policy[0xc] = 1;
+    std::memcpy(policy + 0x90, &program_id, sizeof(program_id));
+
+    auto result = prepareCodeFsMount(&native_fs, &sd_fs, program_id, file_methods,
+                                     directory_methods, &workspace, true);
+    assert(result.status == CodeFsMountStatus::Ready && workspace.view_count == 4);
+    const auto* module = findCodeFsViewEntry(workspace.view, workspace.view_count,
+                                             "/subsdk0");
+    assert(module && module->source == CodeFsSource::Module && module->size == ModuleSize);
+    assert(std::strcmp(workspace.module_path, AttachModulePath) == 0);
+    assert(findCodeFsViewEntry(workspace.view, workspace.view_count, "/main")->source ==
+           CodeFsSource::Native);
+
+    // Without the setting, without the file, or for a 32-bit game, a game
+    // without mods keeps its native CodeFS.
+    result = prepareCodeFsMount(&native_fs, &sd_fs, program_id, file_methods,
+                                directory_methods, &workspace, false);
+    assert(result.status == CodeFsMountStatus::NativeOnly);
+    module_exists = false;
+    result = prepareCodeFsMount(&native_fs, &sd_fs, program_id, file_methods,
+                                directory_methods, &workspace, true);
+    assert(result.status == CodeFsMountStatus::NativeOnly);
+    module_exists = true;
+    policy[0xc] = 0;
+    result = prepareCodeFsMount(&native_fs, &sd_fs, program_id, file_methods,
+                                directory_methods, &workspace, true);
+    assert(result.status == CodeFsMountStatus::NativeOnly && !workspace.module_path[0]);
+    policy[0xc] = 1;
+
+    // Only Switch 2 games, which run with 04 program IDs.
+    const uint64_t switch1_id = 0x0100000000016001ull;
+    std::memcpy(policy + 0x90, &switch1_id, sizeof(switch1_id));
+    result = prepareCodeFsMount(&native_fs, &sd_fs, switch1_id, file_methods,
+                                directory_methods, &workspace, true);
+    assert(result.status == CodeFsMountStatus::NativeOnly);
+    std::memcpy(policy + 0x90, &program_id, sizeof(program_id));
+
+    // With a mod's module, kaiHEN's takes the next slot.
+    const CodeFsFileSpec mod_module[] = {{"subsdk9", 500}};
+    loose_folder_exists = true;
+    loose_files = mod_module;
+    loose_file_count = 1;
+    result = prepareCodeFsMount(&native_fs, &sd_fs, program_id, file_methods,
+                                directory_methods, &workspace, true);
+    assert(result.status == CodeFsMountStatus::Ready && workspace.view_count == 5);
+    const auto* mod = findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk0");
+    assert(mod && mod->source == CodeFsSource::Loose && mod->size == 500);
+    module = findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk1");
+    assert(module && module->source == CodeFsSource::Module);
+}
+
 } // namespace
 
 int main() {
@@ -238,13 +313,17 @@ int main() {
     assert(workspace.view_count == 3);
     main = findCodeFsViewEntry(workspace.view, workspace.view_count, "/main");
     assert(main && main->source == CodeFsSource::Loose && main->size == 210);
-    const auto* subsdk9 = findCodeFsViewEntry(workspace.view,
-                                              workspace.view_count, "/subsdk9");
-    assert(subsdk9 && subsdk9->source == CodeFsSource::Package &&
-           subsdk9->size == 60);
+    // The package's subsdk9 takes the first free module slot, subsdk0; its
+    // member keeps its own name.
+    const auto* module = findCodeFsViewEntry(workspace.view,
+                                             workspace.view_count, "/subsdk0");
+    assert(module && module->source == CodeFsSource::Package &&
+           module->size == 60);
     const CodeFsPackageFile& member =
-        workspace.package_files[subsdk9->source_index];
+        workspace.package_files[module->source_index];
     assert(std::strcmp(member.name, "subsdk9") == 0 && member.size == 60);
+    assert(!findCodeFsViewEntry(workspace.view, workspace.view_count,
+                                "/subsdk9"));
     npdm = findCodeFsViewEntry(workspace.view, workspace.view_count,
                                "/main.npdm");
     assert(npdm && npdm->source == CodeFsSource::Native);
@@ -352,4 +431,6 @@ int main() {
     assert(result.status == CodeFsMountStatus::NativeOnly);
     assert(result.identity_status ==
            CodeFsIdentityStatus::RequestedProgramMismatch);
+
+    testAttachModule(file_methods, directory_methods, program_id);
 }

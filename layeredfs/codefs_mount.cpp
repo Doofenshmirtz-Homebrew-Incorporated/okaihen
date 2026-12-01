@@ -162,14 +162,15 @@ void resetWorkspace(CodeFsMountWorkspace* workspace) {
     workspace->native_count = 0;
     workspace->program_id = 0;
     workspace->rtld_path[0] = '\0';
+    workspace->module_path[0] = '\0';
 }
 
-/// The size of nx-hbloader on SD, or false when it cannot be opened.
-bool homebrewLoaderSize(void* sd_filesystem, const CodeFsFileMethods& methods,
-                        uint64_t* size) {
+/// The size of a file on SD, or false when it cannot be opened.
+bool sdFileSize(void* sd_filesystem, const CodeFsFileMethods& methods,
+                const char* path, uint64_t* size) {
     void* file = nullptr;
     CodeFsFileOutput output = {&file};
-    if (methods.open(sd_filesystem, &output, HomebrewLoaderPath, 1) || !file)
+    if (methods.open(sd_filesystem, &output, path, 1) || !file)
         return false;
     int64_t signed_size = 0;
     const bool sized = !methods.get_size(file, &signed_size) && signed_size > 0;
@@ -206,7 +207,7 @@ CodeFsMountResult prepareCodeFsHomebrewMount(
     }
     uint64_t loader_size = 0;
     if (!identity.is_64bit ||
-        !homebrewLoaderSize(sd_filesystem, file_methods, &loader_size)) {
+        !sdFileSize(sd_filesystem, file_methods, HomebrewLoaderPath, &loader_size)) {
         return {CodeFsMountStatus::NativeOnly, identity.status, no_scan,
                 CodeFsViewResult::InvalidInput};
     }
@@ -254,7 +255,8 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
                                      uint64_t requested_program_id,
                                      const CodeFsFileMethods& file_methods,
                                      const CodeFsDirectoryMethods& directory_methods,
-                                     CodeFsMountWorkspace* workspace) {
+                                     CodeFsMountWorkspace* workspace,
+                                     bool add_module) {
     const CodeFsScanResult no_scan = {CodeFsScanStatus::InvalidInput, 0};
     if (!native_filesystem || !sd_filesystem || !workspace) {
         return {CodeFsMountStatus::InvalidInput,
@@ -285,7 +287,12 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
         sd_filesystem, workspace->package_path, file_methods,
         workspace->package_files, CodeFsMaxFiles, &package_count) ==
         CodeFsPackageStatus::Success;
-    if (!loose_count && !workspace->has_package && !workspace->patch_count) {
+    const bool has_mods = loose_count || workspace->has_package || workspace->patch_count;
+    // Switch 2 games run with 04 program IDs.
+    uint64_t module_size = 0;
+    const bool module = add_module && (requested_program_id >> 56) == 0x04 &&
+        sdFileSize(sd_filesystem, file_methods, AttachModulePath, &module_size);
+    if (!has_mods && !module) {
         return {CodeFsMountStatus::NativeOnly,
                 CodeFsIdentityStatus::NotChecked, loose_scan,
                 CodeFsViewResult::InvalidInput};
@@ -332,6 +339,19 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
     const CodeFsViewResult view_result = buildCodeFsView(
         sources, workspace->view, CodeFsMaxFiles, &view_count);
     if (view_result != CodeFsViewResult::Success) {
+        return {CodeFsMountStatus::NativeOnly, identity.status, native_scan,
+                view_result};
+    }
+
+    // The module is for 64-bit code: a 32-bit game keeps its own modules.
+    const bool module_added = module && identity.is_64bit &&
+        addCodeFsModule(workspace->view, CodeFsMaxFiles, &view_count, module_size);
+    if (module_added) {
+        size_t index = 0;
+        for (; AttachModulePath[index]; index++)
+            workspace->module_path[index] = AttachModulePath[index];
+        workspace->module_path[index] = '\0';
+    } else if (!has_mods) {
         return {CodeFsMountStatus::NativeOnly, identity.status, native_scan,
                 view_result};
     }

@@ -27,7 +27,8 @@ constexpr char GamePackageFile[] = "/kaihen/bin/game/exefs.nsp";
 /// a second, while the game runs.
 constexpr u32 CaptureAttempts = 20;
 constexpr u64 CaptureIntervalNs = 1000000000;
-/// How long sampleArm waits for each controller to post a new sample.
+/// How long sampleOverrideButton waits for each controller to post a new
+/// sample.
 constexpr u64 InputSampleIntervalNs = 50000000;
 /// How long an armed launch may take to complete its CodeFS mount train
 /// or produce its process before the arm cycle resets. A failed launch never
@@ -388,7 +389,7 @@ Result GameArm::waitForInput() {
     const bool auto_armed = auto_arm_pending_;
     if (auto_armed) {
         auto_arm_pending_ = false;
-    } else if (sampleArm() != InputChoice::Pressed) {
+    } else if (sampleOverrideButton() != InputChoice::Pressed) {
         return 0;
     }
     // R (or one-shot auto-arm) arms the next CodeFS swap.
@@ -474,7 +475,7 @@ Result GameArm::initializeInput() {
     return rc;
 }
 
-GameArm::InputChoice GameArm::sampleArm() {
+GameArm::InputChoice GameArm::sampleOverrideButton() {
     constexpr HidNpadIdType ids[] = {
         HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3,
         HidNpadIdType_No4, HidNpadIdType_No5, HidNpadIdType_No6,
@@ -510,7 +511,7 @@ GameArm::InputChoice GameArm::sampleArm() {
             continue;
         }
         fresh = true;
-        if (state.buttons & HidNpadButton_R) {
+        if (state.buttons & override_button_) {
             trace_.write(GameTracePoint_InputSample, 0, static_cast<u32>(index + 1));
             return InputChoice::Pressed;
         }

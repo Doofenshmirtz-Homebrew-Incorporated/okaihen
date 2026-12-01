@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // ldr:ro contexts and the homebrew services session against mocked kernel
 // calls and providers. Replies are checked word by word.
+#include "../source/code_write.h"
 #include "../source/session.h"
 #include "../../common/ro_dmnt.h"
 #include "switch/result.h"
@@ -12,7 +13,7 @@ extern "C" {
 #include <assert.h>
 #include <string.h>
 
-static Handle g_closed[8];
+static Handle g_closed[16];
 static u32 g_closeCount;
 static u32 g_mapCount, g_unmapCount;
 // roUnmapImage fails with this result for the image at this address.
@@ -156,6 +157,19 @@ extern "C" void armDCacheFlush(void* address, size_t size) {
     assert((address == g_aliasMemory || address == g_aliasMemory + 8) &&
            size == sizeof(u32));
     g_aliasFlushCount++;
+}
+
+// The WriteCode request that the test sends.
+static const KaihenCodeWrite* g_codeWrites;
+static const u32* g_codeBytes;
+static u32 g_codeWriteCount;
+Result roWriteProcessCode(Handle process, const RoCodeWriteRequest& request, u64* out_written) {
+    assert(process == 42 && request.count == 2);
+    assert(request.ranges == g_codeWrites && request.ranges_size == 2 * sizeof(KaihenCodeWrite));
+    assert(request.payload == g_codeBytes && request.payload_size == 2 * sizeof(u32));
+    g_codeWriteCount++;
+    *out_written = request.count;
+    return 0;
 }
 
 // Sends one of the JIT commands that take a destination, source and size.
@@ -376,6 +390,29 @@ int main(void) {
     assert(words[6] == RoResult_BadRequest && *(u32*)g_aliasMemory == 0x52800540 &&
            g_aliasFlushCount == 3);
 
+    // WriteCode passes its ranges and bytes to roWriteProcessCode for the
+    // context's process, and answers the number of ranges written.
+    static const KaihenCodeWrite code_writes[2] = {{0x7100000000, 4, 0}, {0x7100000010, 4, 0}};
+    static const u32 code_bytes[2] = {0xd503201f, 0xd65f03c0};
+    g_codeWrites = code_writes;
+    g_codeBytes = code_bytes;
+    memset(words, 0, sizeof(words));
+    HipcRequest write = hipcMakeRequestInline(words,
+        .type = CmifCommandType_RequestWithContext,
+        .num_send_buffers = 2,
+        .num_data_words = 12,
+        .send_pid = true);
+    words[3] = 213;
+    write.send_buffers[0] = hipcMakeBuffer(code_writes, sizeof(code_writes), HipcBufferMode_Normal);
+    write.send_buffers[1] = hipcMakeBuffer(code_bytes, sizeof(code_bytes), HipcBufferMode_Normal);
+    CmifInHeader* write_header = (CmifInHeader*)cmifGetAlignedDataStart(write.data_words, words);
+    write_header->magic = CMIF_IN_HEADER_MAGIC;
+    write_header->version = 1;
+    write_header->command_id = RoCmd_WriteCode;
+    ((u64*)(write_header + 1))[1] = 2;
+    roDispatch(sessions, 2, 0, words);
+    assert(words[6] == 0 && words[8] == 2 && g_codeWriteCount == 1);
+
     // Only a recorded mapping can be unmapped.
     jitRequest(words, RoCmd_UnmapJitCode, 0x56789000, 0x12345000, 0x1000);
     roDispatch(sessions, 2, 0, words);
@@ -404,25 +441,28 @@ int main(void) {
     roDispatch(sessions, 2, 0, words);
     assert(words[6] == 0 && words[8] == 0 && g_jitUnmapCount == 3);
 
-    // All RoMaxJit JIT slots can be used, the next map fails without
-    // touching the kernel, and ReleaseJitCode makes every slot reusable.
+    // One client can use RoMaxJitPerClient JIT slots, the next map fails
+    // without touching the kernel while the rest of the table stays free for
+    // other clients, and ReleaseJitCode makes every slot reusable.
     const u32 maps_before_capacity_test = g_jitMapCount;
-    for (u32 i = 0; i < RoMaxJit; i++) {
+    for (u32 i = 0; i < RoMaxJitPerClient; i++) {
         const u64 destination = 0x56789000ULL + i * 0x2000ULL;
         jitRequest(words, RoCmd_MapJitCode, destination,
                    destination - 0x44444000ULL, 0x2000);
         roDispatch(sessions, 2, 0, words);
         assert(words[6] == 0);
     }
-    assert(g_jitMapCount == maps_before_capacity_test + RoMaxJit);
+    assert(g_jitMapCount == maps_before_capacity_test + RoMaxJitPerClient);
     jitRequest(words, RoCmd_MapJitCode, 0x60000000, 0x1bbbc000, 0x2000);
     roDispatch(sessions, 2, 0, words);
     assert(words[6] == RoResult_OutOfAddressSpace &&
-           g_jitMapCount == maps_before_capacity_test + RoMaxJit);
+           g_jitMapCount == maps_before_capacity_test + RoMaxJitPerClient);
+    static_assert(RoMaxJitPerClient < RoMaxJit,
+                  "the cap, not a full table, refused that map");
 
     request(words, RoCmd_ReleaseJitCode, 10, 1, 0);
     roDispatch(sessions, 2, 0, words);
-    assert(words[6] == 0 && words[8] == RoMaxJit);
+    assert(words[6] == 0 && words[8] == RoMaxJitPerClient);
     jitRequest(words, RoCmd_MapJitCode, 0x56789000, 0x12345000, 0x2000);
     roDispatch(sessions, 2, 0, words);
     assert(words[6] == 0);
@@ -509,7 +549,7 @@ int main(void) {
 
     assert(R_SUCCEEDED(roSessionClose(&sessions[0])));
     assert(g_aliasUnmapCount == 3 &&
-           g_jitUnmapCount == 3 + RoMaxJit + 1);
+           g_jitUnmapCount == 3 + RoMaxJitPerClient + 1);
     assert(g_closeCount == 2 && g_closed[1] == 42);
     assert(sessions[0].process_handle == 0);
     request(words, RoCmd_ProvisionHenControl, 10, 3, 55);
@@ -560,6 +600,40 @@ int main(void) {
     request(words, RoCmd_ReleaseJitCode, 10, 1, 0);
     roDispatch(sessions, 2, 0, words);
     assert(words[6] == 0 && words[8] == 0 && g_jitUnmapCount == jit_unmaps_before_release);
+
+    // A module attaches the game: its session keeps the process handle
+    // without being the NRO context, so the game's own Initialize still
+    // succeeds on another session.
+    RoSession game[3] = {};
+    request(words, RoCmd_AttachProcess, 10, 3, 42);
+    roDispatch(game, 3, 0, words);
+    assert(words[6] == 0 && game[0].process_handle == 42 && game[0].attached);
+    request(words, RoCmd_Initialize, 10, 3, 43);
+    roDispatch(game, 3, 1, words);
+    assert(words[6] == 0 && game[1].process_handle == 43 && !game[1].attached);
+    // A second NRO context for the process is still refused.
+    request(words, RoCmd_Initialize, 10, 3, 42);
+    roDispatch(game, 3, 2, words);
+    assert(words[6] == RoResult_BadRequest && game[2].process_handle == 0);
+    // The attached session cannot load NROs, and stays attached.
+    request(words, RoCmd_LoadNrr, 14, 1, 0);
+    words[14] = 0x22345000;
+    words[16] = 0x1000;
+    roDispatch(game, 3, 0, words);
+    assert(words[6] == RoResult_BadRequest && game[0].nrr_size[0] == 0);
+    request(words, RoCmd_Initialize, 10, 3, 42);
+    roDispatch(game, 3, 0, words);
+    assert(words[6] == RoResult_BadRequest && game[0].attached);
+    // It can use kaiHEN's commands, and RO finds the process through it.
+    request(words, RoCmd_GetHomebrewSession, 10, 1, 0);
+    copied = roDispatch(game, 3, 0, words);
+    assert(words[6] == 0 && copied == 77);
+    svcCloseHandle(copied);
+    assert(roFindClientProcess(game, 3, 213) != INVALID_HANDLE);
+    roSessionClose(&game[0]);
+    roSessionClose(&game[1]);
+    assert(!game[0].attached && game[0].process_handle == 0 &&
+           roFindClientProcess(game, 3, 213) == INVALID_HANDLE);
     return 0;
 }
 

@@ -21,6 +21,8 @@ homebrew might write to your Switch 2 and brick it forever, so be warned.
   an SM proxy, and serves the homebrew interface. See `hen/README.md`.
 - `layeredfs/`: game mods from the SD card. HEN installs it into the FS
   process when it starts. See `layeredfs/README.md`.
+- `attach/`: a small module that LayeredFS adds to Switch 2 games, so that
+  plugins can reach the running game. See `attach/README.md`.
 - `libkaihen/`: kaiHEN's homebrew API, with added JIT support, the plugin
   runtime (`pluginRuntimeInitialize*`), the plugin settings service and the
   in-process `.nro` payload loader. See `libkaihen/PLUGINS.md`.
@@ -30,7 +32,8 @@ homebrew might write to your Switch 2 and brick it forever, so be warned.
 
 HEN is started from various acquisition tools available for Switch 2. Run a
 native game by holding R. The second launch and onwards will launch into
-hbmenu. Holding R on a 64-bit Switch 1 game, or on a Switch 2 Edition that
+hbmenu. `sdmc:/kaihen/config/kaihen.ini` can change the button and turn
+mods off; see [`hen/README.md`](hen/README.md#configuration). Holding R on a 64-bit Switch 1 game, or on a Switch 2 Edition that
 runs as one, opens hbmenu too, while LayeredFS is on.
 
 A Switch 1 game started with R held launches into hbmenu when a donor
@@ -117,8 +120,8 @@ With Docker (or Podman), in the devkit's image.
 docker build --output out .
 ```
 
-writes `out/ro/main`, `out/hen/main`, `out/bootstrap.bin` and
-`out/libkaihen/`.
+writes `out/ro/main`, `out/hen/main`, `out/attach/subsdk`,
+`out/bootstrap.bin` and `out/libkaihen/`.
 
 ```sh
 docker build --build-arg RELEASE=1 --output out .
@@ -127,7 +130,8 @@ docker build --build-arg RELEASE=1 --output out .
 writes the release, `out/kaiHEN.zip`. Its `sdcard/` folder is the SD card:
 nx-hbmenu (`sdcard/hbmenu.nro`), RO, kaiHEN and nx-hbloader
 (`sdcard/kaihen/bin/ro/main`, `sdcard/kaihen/bin/hen/main`,
-`sdcard/kaihen/bin/game/main`), OunceShell
+`sdcard/kaihen/bin/game/main`), the attach module
+(`sdcard/kaihen/bin/attach/subsdk`), OunceShell
 (`sdcard/switch/ounceshell/ounceshell.nro`, a file manager with an FTP server), and the
 shared libraries of dynamically linked programs from the devkit's packages
 (`sdcard/kaihen/lib/`), all built at the commits that the Dockerfile names.

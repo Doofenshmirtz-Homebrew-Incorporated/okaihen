@@ -17,3 +17,5 @@ $cxx $flags -I"$nx/include" tests/game_title_test.cpp -o build/tests/game_title
 build/tests/game_title
 $cxx $flags -I"$nx/include" tests/donor_layout_test.cpp -o build/tests/donor_layout
 build/tests/donor_layout
+$cxx $flags -I"$nx/include" source/config.cpp tests/config_test.cpp -o build/tests/config
+build/tests/config

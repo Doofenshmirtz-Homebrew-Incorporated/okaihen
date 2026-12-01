@@ -69,6 +69,15 @@ bool hiddenNatively(const CodeFsMountWorkspace& workspace, const char* path,
     return !entry && name && existedNatively(workspace, name);
 }
 
+/// The SD path of kaiHEN's attach module, into the slot's open path.
+bool makeModuleFilePath(CodeFsBinding* slot) {
+    const char* const path = slot->workspace.module_path;
+    size_t length = 0;
+    for (; path[length]; length++) slot->open_path[length] = path[length];
+    slot->open_path[length] = '\0';
+    return length != 0;
+}
+
 bool makeLooseFilePath(CodeFsBinding* slot, const char* name) {
     // An R launch of a Switch 1 game serves nx-hbloader as its rtld.
     const char* const rtld = slot->workspace.rtld_path;
@@ -150,7 +159,9 @@ extern "C" void layeredfsObserveCodeFsMount(
                                      directoryMethods(), &slot->workspace)
         : prepareCodeFsMount(filesystem, layeredfsSdFilesystem,
                              requested_program_id, fileMethods(),
-                             directoryMethods(), &slot->workspace);
+                             directoryMethods(), &slot->workspace,
+                             codeFsAttachesModule(layeredfsCodeFsBindings,
+                                                  requested_program_id));
     publishCodeFsBinding(slot,
         prepared.status == CodeFsMountStatus::Ready &&
         slot->workspace.program_id == requested_program_id);
@@ -188,11 +199,17 @@ extern "C" uint32_t layeredfsOpenCodeFsFile(
     uint32_t result = 0;
     uint32_t unlocked = 0;
     bool selected = false;
-    if (entry && entry->source == CodeFsSource::Loose &&
+    const bool from_sd = entry && (entry->source == CodeFsSource::Loose ||
+                                   entry->source == CodeFsSource::Module);
+    if (from_sd &&
         __atomic_compare_exchange_n(&slot->open_lock, &unlocked, 1,
                                     false, __ATOMIC_ACQUIRE,
                                     __ATOMIC_RELAXED)) {
-        if (makeLooseFilePath(slot, entry->name)) {
+        // A renumbered module keeps its own name on the SD card.
+        const bool path_ready = entry->source == CodeFsSource::Module
+            ? makeModuleFilePath(slot)
+            : makeLooseFilePath(slot, lease.workspace->loose_specs[entry->source_index].name);
+        if (path_ready) {
             void* replacement = nullptr;
             CodeFsFileOutput replacement_output = {&replacement};
             result = methods.open(layeredfsSdFilesystem,

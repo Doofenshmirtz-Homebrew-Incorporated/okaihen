@@ -29,7 +29,7 @@ In a game's folder:
 | --- | --- |
 | `romfs/` | Each file replaces the game's RomFS file at the same path, or adds a new file. The game's installed update is applied first. A mod cannot remove a file. |
 | `romfs.bin` | A RomFS image. Its files replace or add to the game's, and files in `romfs/` take precedence over it. |
-| `exefs/` | Each file replaces the game's code file of that name (`main`, `rtld`, `sdk`, `subsdk0` and so on). A file named `<name>.stub` removes the game's `<name>`. |
+| `exefs/` | Each file replaces the game's code file of that name (`main`, `rtld`, `sdk`, `subsdk0` and so on). A file named `<name>.stub` removes the game's `<name>`. A module of the mod's own (a `subsdk` the game does not have) can have any name from `subsdk0` to `subsdk9`, such as `subsdk9` as on Switch 1: LayeredFS gives it the next free slot (see below). |
 | `exefs.nsp` | An ExeFS package (PFS0) that replaces all of the game's code files. The files and stubs in `exefs/` apply over it. |
 
 The game's own `main.npdm` is always used. The system checks its
@@ -54,9 +54,9 @@ time an NRO loads.
 
 ## Turning mods off and checking them
 
-- To turn mods off, create the empty file
-  `sdmc:/kaihen/layeredfs/disabled`. LayeredFS stays off from HEN's next
-  start until you delete it.
+- To turn mods off, set `enabled = 0` in the `[layeredfs]` section of
+  `sdmc:/kaihen/config/kaihen.ini` (see `../hen/README.md`). LayeredFS
+  stays off from HEN's next start until you set it back.
 - `sdmc:/kaihen/layeredfs/status.txt` says whether LayeredFS is on, why
   not if it is off, and where the last game's mods were read from.
 
@@ -160,6 +160,20 @@ view takes, in order of precedence, a loose file, a stub that hides the
 name, a member of `exefs.nsp`, and the native file (`codefs_view.cpp`).
 `main.npdm` always comes from the game, because Loader checks its
 signature.
+
+Switch 2's Loader loads `subsdk0`, `subsdk1` and so on up to the first one
+that is missing, so a module in a later slot would never load. The view
+therefore renumbers the mod's `subsdk` modules: the game's own keep their
+slots, and the mod's take the lowest free ones, in the order of their own
+numbers (`codefs_view.cpp`). With a game that has `subsdk0`, a mod's
+`subsdk9` is served as `subsdk1`. Its file keeps its name on the SD card.
+
+With `[modules] attach` on (`../hen/README.md`), the view of a 64-bit Switch 2
+game also gets kaiHEN's attach module, `sdmc:/kaihen/bin/attach/subsdk`, in
+the next free slot after the game's and the mod's modules (`../attach/`).
+Such a game then has a view even without mods. HEN writes the setting and
+the games that override it into the resident's binding table before it
+turns forwarding on.
 
 The view is bound to that CodeFS object (`codefs_bindings`) until its final
 release. A package member is a window into `exefs.nsp`

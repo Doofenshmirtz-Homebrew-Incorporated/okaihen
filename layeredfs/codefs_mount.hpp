@@ -36,6 +36,8 @@ struct CodeFsMountWorkspace {
     /// For an R launch of a Switch 1 game (prepareCodeFsHomebrewMount): the
     /// SD file served as the game's rtld. Empty for a mod view.
     char rtld_path[CodeFsModPathCapacity];
+    /// The SD file of kaiHEN's attach module when the view has it, else empty.
+    char module_path[CodeFsModPathCapacity];
     char package_path[CodeFsModPathCapacity];
     char patch_scan_path[SdTreePathCapacity];
     size_t loose_count;
@@ -60,16 +62,24 @@ struct CodeFsMountResult {
     CodeFsViewResult view_result;
 };
 
+/// kaiHEN's attach module on the SD card, as the release installs it.
+inline constexpr char AttachModulePath[] = "/kaihen/bin/attach/subsdk";
+static_assert(sizeof(AttachModulePath) <= CodeFsModPathCapacity);
+
 /// Prepare an ExeFS view for one *already qualified native* CodeFS object.
 /// This function does not install a hook or publish the workspace to readers.
 /// The caller owns its FS-heap allocation and must retain it for the object's
 /// full lifetime. It must call the unhooked FS methods to avoid recursion.
+/// With @p add_module, a 64-bit Switch 2 game's view also gets kaiHEN's
+/// attach module (AttachModulePath), when that file exists: such a game gets
+/// a view even without mods.
 CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
                                      void* sd_filesystem,
                                      uint64_t requested_program_id,
                                      const CodeFsFileMethods& file_methods,
                                      const CodeFsDirectoryMethods& directory_methods,
-                                     CodeFsMountWorkspace* workspace);
+                                     CodeFsMountWorkspace* workspace,
+                                     bool add_module = false);
 
 /// nx-hbloader on the SD card, as the release installs it.
 inline constexpr char HomebrewLoaderPath[] = "/kaihen/bin/game/main";
