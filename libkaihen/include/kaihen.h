@@ -338,6 +338,8 @@ NX_INLINE Result henClearNextPackage(Service* s) {
 /// Auto-arms the next game launch without holding R.
 NX_INLINE Result henArmNextLaunch(Service* s) {
     return serviceDispatch(s, HenHomebrewCommand_ArmNextLaunch);
+}
+
 //-----------------------------------------------------------------------------
 // The running application's memory, through RO's ro:dmnt service, as
 // Atmosphère's dmnt:cht gives a cheat program. RO answers only for an

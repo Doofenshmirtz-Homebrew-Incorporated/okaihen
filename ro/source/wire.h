@@ -40,6 +40,8 @@ enum RoCmd : u32 {
     RoCmd_MapJitImage = KaihenRoCommand_MapJitImage,
     RoCmd_WriteCode = KaihenRoCommand_WriteCode,
     RoCmd_AttachProcess = KaihenRoCommand_AttachProcess,
+    /// Text patch of the calling process (libkaihen/include/kaihen/protocol.h).
+    RoCmd_PatchCode = KaihenRoCommand_PatchCode,
 };
 
 /// A decoded ldr:ro request.

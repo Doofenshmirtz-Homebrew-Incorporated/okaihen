@@ -91,6 +91,12 @@ typedef enum {
     KaihenRoCommand_FsPatch = 65032,
     /// Reports whether RO holds the adopted FS process: reply KaihenFsStatus.
     KaihenRoCommand_FsStatus = 65033,
+    /// Patches executable text of the calling process in place: input the
+    /// address and size, two send buffers with the expected and the
+    /// replacement bytes. RO makes the covering pages writable, verifies the
+    /// expected bytes, writes, flushes the data cache and maps the pages
+    /// executable again. The caller invalidates its instruction cache.
+    KaihenRoCommand_PatchCode = 65021,
 } KaihenRoCommand;
 
 /// The most ranges, bytes per range and bytes in all that one

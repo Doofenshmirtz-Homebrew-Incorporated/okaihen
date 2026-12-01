@@ -84,24 +84,6 @@ bool checkAdoptedRequest(const RoProcessMemoryRequest& request, u64 limit, u64 c
            request.address <= UINT64_MAX - request.size;
 }
 
-// The earlier live FS patch endpoint used this exact publication sequence.
-// Keep it for executable aliases until a separate remote I-cache test
-// qualifies a different cache helper on native Switch 2.
-void publishFsCode(const void* address, u64 size) {
-#if defined(__aarch64__)
-    const u64 base = reinterpret_cast<u64>(address);
-    for (u64 offset = 0; offset < size; offset += sizeof(u32))
-        asm volatile("dc cvau, %0" :: "r"(base + offset) : "memory");
-    asm volatile("dsb ish" ::: "memory");
-    for (u64 offset = 0; offset < size; offset += sizeof(u32))
-        asm volatile("ic ivau, %0" :: "r"(base + offset) : "memory");
-    asm volatile("dsb ish; isb" ::: "memory");
-#else
-    armDCacheClean(const_cast<void*>(address), size);
-    armICacheInvalidate(const_cast<void*>(address), size);
-#endif
-}
-
 struct PatchRecord {
     PatchRecord* next;
     RoFsPatchSession* owner;
@@ -985,4 +967,65 @@ Result roFsMemoryClose(RoFsPatchSession* owner) {
         }
     }
     return result;
+}
+
+//-----------------------------------------------------------------------------
+// Patching the calling process's own executable text
+//-----------------------------------------------------------------------------
+
+/// Patches executable text of the client process in place. The covering pages
+/// are made writable, the expected bytes verified, the replacement written and
+/// the pages mapped executable again. The client invalidates its own
+/// instruction cache afterwards.
+Result roPatchClientCode(Handle process, u64 address, u64 size, const void* expected,
+                         u64 expected_size, const void* replacement, u64 replacement_size) {
+    constexpr u64 MaximumPatchSize = 0x1000;
+    if (!process || !size || size > MaximumPatchSize || (size & 3) || (address & 3) ||
+        address > UINT64_MAX - size || replacement_size != size || expected_size != size ||
+        !replacement || !expected)
+        return RoResult_BadRequest;
+
+    MemoryInfo info = {};
+    u32 page = 0;
+    Result rc = svcQueryProcessMemory(&info, &page, process, address);
+    if (R_FAILED(rc))
+        return rc;
+    const bool inside = address >= info.addr && size <= info.size &&
+                        address - info.addr <= info.size - size;
+    if (!inside || info.attr ||
+        (info.type != MemType_CodeStatic && info.type != MemType_CodeMutable))
+        return RoResult_BadRequest;
+
+    // The permission change needs whole pages that stay inside that block.
+    const u64 page_mask = PageSize - 1;
+    const u64 page_address = address & ~page_mask;
+    const u64 page_size = ((address + size + page_mask) & ~page_mask) - page_address;
+    if (page_address < info.addr || page_size > info.size - (page_address - info.addr))
+        return RoResult_BadRequest;
+
+    rc = svcSetProcessMemoryPermission(process, page_address, page_size, Perm_Rw);
+    if (R_FAILED(rc))
+        return rc;
+
+    MappedRange range;
+    rc = mapRange(process, address, size, &range);
+    if (R_SUCCEEDED(rc)) {
+        if (std::memcmp(range.bytes, expected, size)) {
+            rc = RoResult_PatchMismatch; // The client's view of its text is stale.
+        } else {
+            std::memcpy(range.bytes, replacement, size);
+            armDCacheFlush(range.bytes, size);
+            if (std::memcmp(range.bytes, replacement, size))
+                rc = RoResult_PatchVerifyFailed;
+        }
+        const Result unmap_rc = unmapRange(process, range);
+        if (R_SUCCEEDED(rc))
+            rc = unmap_rc;
+    }
+
+    const Result restored =
+        svcSetProcessMemoryPermission(process, page_address, page_size, Perm_Rx);
+    if (R_SUCCEEDED(rc))
+        rc = restored;
+    return rc;
 }

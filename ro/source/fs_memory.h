@@ -21,4 +21,7 @@ Result roFsQuery(const RoProcessMemoryRequest& request, RoProcessQueryResult* ou
 Result roFsRead(const RoProcessMemoryRequest& request, void* output, u64 capacity);
 Result roFsPatch(const RoProcessMemoryRequest& request, const void* expected, u64 expected_size,
                  const void* replacement, u64 replacement_size, RoProcessPatchResult* out);
+/// Patches executable text of the calling process; see KaihenRoCommand_PatchCode.
+Result roPatchClientCode(Handle process, u64 address, u64 size, const void* expected,
+                         u64 expected_size, const void* replacement, u64 replacement_size);
 /// @}
