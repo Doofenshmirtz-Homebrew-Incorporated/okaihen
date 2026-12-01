@@ -71,7 +71,7 @@ version 14:
 | 24 `GetLayeredFsStatus` | the built-in LayeredFS resident's status |
 | 25 `GetApplicationLaunchStatus` | the application creation hook and the last resume |
 | 26 `GetCurrentGameProcessHandle` | a copy of the current application's retained process handle, when RO has supplied one |
-| 27 `GetFilesystemProcess` | a copy of FS's process handle, for a listed plugin only |
+| 27 `GetFilesystemProcess` | a copy of FS's process handle, for `kaihen/patch.h` |
 | 28, 29, 30 `SetNextPackage`, `ClearNextPackage`, `ArmNextLaunch` | one-shot next-package override and auto-arm |
 | 31 `SendNotification` | posts a `HenNotification` to the home menu's `ovln` queue |
 | 32, 33 `GetNotificationSetting`, `SetNotificationSetting` | reads or persists `/kaihen/hen-settings.json` |

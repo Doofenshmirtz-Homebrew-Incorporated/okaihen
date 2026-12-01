@@ -402,7 +402,7 @@ void HenServer::serveHomebrewCommand(const ReceivedRequest& request, u32 index,
         reply.result = getCurrentGameProcessHandle(&reply.copy_handle);
         break;
     case HenHomebrewCommand_GetFilesystemProcess:
-        reply.result = getFilesystemProcess(index, &reply.copy_handle);
+        reply.result = getFilesystemProcess(&reply.copy_handle);
         break;
     case HenHomebrewCommand_GetServiceManager:
         // A session of the program's own on the SM proxy, never the master:
@@ -675,29 +675,16 @@ Result HenServer::getCurrentGameProcessHandle(Handle* out_process) {
     return MAKERESULT(Module_Libnx, LibnxError_NotFound);
 }
 
-/// Returns HEN's FS process handle to a listed plugin, so that it can use
-/// RO's FS patch commands (kaihen/patch.h). The session's process is the
-/// one RO bound it to, so a program cannot pass for another. HEN keeps the
-/// handle; the IPC reply makes the caller's COPY.
-Result HenServer::getFilesystemProcess(u32 index, Handle* out_process) {
-    *out_process = INVALID_HANDLE;
-    const Handle fs_process = game_.filesystemProcessHandle();
-    if (fs_process == INVALID_HANDLE) {
+/// Returns HEN's FS process handle, so that a plugin or a program can use
+/// RO's FS patch commands (kaihen/patch.h). Every HEN client gets it, as it
+/// gets FS's root and Loader's root. HEN keeps the handle; the IPC reply
+/// makes the caller's COPY.
+Result HenServer::getFilesystemProcess(Handle* out_process) {
+    *out_process = game_.filesystemProcessHandle();
+    if (*out_process == INVALID_HANDLE) {
         return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
     }
-
-    u64 caller_pid = 0;
-    Result result = svcGetProcessId(&caller_pid, homebrew_processes_[index]);
-    if (R_FAILED(result)) return result;
-
-    removeExitedPlugins();
-    for (u32 plugin = 0; plugin < plugin_count_; plugin++) {
-        if (plugins_[plugin].process_id == caller_pid) {
-            *out_process = fs_process;
-            return 0;
-        }
-    }
-    return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    return 0;
 }
 
 /// Asks the named plugin for a new client session.

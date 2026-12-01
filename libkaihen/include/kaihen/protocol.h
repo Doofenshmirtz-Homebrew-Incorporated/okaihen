@@ -226,8 +226,7 @@ typedef enum {
     /// Returns a COPY of the current application's process handle when RO
     /// has supplied that handle to HEN. Otherwise returns NotFound.
     HenHomebrewCommand_GetCurrentGameProcessHandle = 26,
-    /// Returns a COPY of FS's process handle, for kaihen/patch.h. Only a
-    /// plugin that HEN lists gets it; other callers get NotFound. Returns
+    /// Returns a COPY of FS's process handle, for kaihen/patch.h. Returns
     /// NotInitialized until the bootstrap has given HEN the handle.
     HenHomebrewCommand_GetFilesystemProcess = 27,
     /// Takes HenNextPackage. Overrides the next armed CodeFS swap with a

@@ -43,11 +43,9 @@ handle is open, the exited game's memory stays allocated.
 
 A plugin that patches FS's code with `kaihen/patch.h` needs FS's process
 handle. It opens `ldr:ro`, sends `kaihenAttachProcess`, gets HEN's session
-with `kaihenOpenHomebrewSession` and calls `henGetFilesystemProcess`. HEN
-answers only a plugin it lists, so the plugin must publish a service
-(`pluginRuntimeInitializeWithService`). Startup gives HEN the handle after
-the plugins are ready, so the plugin asks again after NotInitialized, from
-a thread of its own or between requests.
+with `kaihenOpenHomebrewSession` and calls `henGetFilesystemProcess`.
+Startup gives HEN the handle after the plugins are ready, so the plugin asks
+again after NotInitialized, from a thread of its own or between requests.
 
 ## Optional IPC service
 

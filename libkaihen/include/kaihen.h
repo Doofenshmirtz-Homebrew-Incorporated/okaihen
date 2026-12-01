@@ -256,10 +256,8 @@ NX_INLINE Result henGetCurrentGameProcessHandle(Service* s, Handle* out) {
 }
 
 /// Gets a COPY of FS's process handle, which kaihen/patch.h's functions take.
-/// The caller owns it. Only a plugin that HEN lists (one that publishes a
-/// service) gets it; HEN answers NotFound to other programs and
-/// NotInitialized while startup has not given it the handle yet. Protocol
-/// version 14.
+/// The caller owns it. HEN answers NotInitialized while startup has not
+/// given it the handle yet. Protocol version 14.
 NX_INLINE Result henGetFilesystemProcess(Service* s, Handle* out) {
     return serviceDispatch(s, HenHomebrewCommand_GetFilesystemProcess,
         .out_handle_attrs = { SfOutHandleAttr_HipcCopy },
