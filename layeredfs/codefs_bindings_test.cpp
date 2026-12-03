@@ -49,6 +49,19 @@ static void testModuleSettings() {
     // A count beyond the array is bounded.
     table.modules.override_count = 1000;
     assert(!codeFsAttachesModule(&table, 0x0400000000016000ull));
+
+    // Multi-module bitmask overrides + base-ID matching (0400...001 matches 0400...000).
+    table.modules.attach = CodeFsModule_LibInject | CodeFsModule_DropIn;
+    table.modules.override_count = 1;
+    table.modules.overrides[0] = {
+        0x0400f43008c44000ull,
+        CodeFsModule_Attach,
+        CodeFsModule_Attach | CodeFsModule_DropIn
+    };
+    const uint32_t f_za = codeFsModuleFlags(&table, 0x0400f43008c44001ull);
+    assert((f_za & CodeFsModule_Attach) != 0);
+    assert((f_za & CodeFsModule_LibInject) != 0); // inherited from global
+    assert((f_za & CodeFsModule_DropIn) == 0);    // overridden off
 }
 
 int main() {

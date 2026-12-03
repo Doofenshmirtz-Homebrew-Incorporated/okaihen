@@ -122,7 +122,8 @@ Result saveSignedPolicy(Handle fs_root, const char* path, const SignedPolicy& po
 }
 
 Result writeExeFsPackage(Handle fs_root, const char* executable_path,
-                         const char* package_path, const SignedPolicy& policy) {
+                         const char* package_path, const SignedPolicy& policy,
+                         bool boost_meta) {
     if (!policy.size || policy.size > SignedPolicy::Capacity) return InvalidPackage;
     SdReader reader;
     u64 main_size = 0;
@@ -168,7 +169,7 @@ Result writeExeFsPackage(Handle fs_root, const char* executable_path,
         rc = writer.write(padding, policy_offset - main_size);
     }
     if (R_SUCCEEDED(rc)) {
-        if (policy.size >= 0x80) {
+        if (boost_meta && policy.size >= 0x80) {
             u8 meta_hdr[0x80];
             std::memcpy(meta_hdr, policy.bytes, sizeof(meta_hdr));
             boostUnsignedMetaHeader(meta_hdr, policy.size);

@@ -9,8 +9,18 @@
 namespace LayeredFs {
 
 constexpr size_t CodeFsMaxFiles = 64;
-constexpr size_t CodeFsModPathCapacity = 80;
+constexpr size_t CodeFsModPathCapacity = 128;
 constexpr size_t CodeFsMaxPatches = 64;
+/// Horizon's Loader scans subsdk0..subsdk9 (10 slots total).
+constexpr size_t CodeFsMaxExtraModules = 10;
+
+/// Bitmask of auto-injected LayeredFS module groups.
+enum CodeFsModuleFlags : uint32_t {
+    CodeFsModule_None      = 0,
+    CodeFsModule_Attach    = 1u << 0, ///< /kaihen/bin/attach/subsdk (Switch 2 04 titles)
+    CodeFsModule_LibInject = 1u << 1, ///< /kaihen/mangohud/subsdk9 (64-bit 01/04 titles)
+    CodeFsModule_DropIn    = 1u << 2, ///< /kaihen/modules/*.nso (64-bit 01/04 titles)
+};
 
 struct CodeFsPatchFile {
     char path[SdTreePathCapacity];
@@ -36,10 +46,13 @@ struct CodeFsMountWorkspace {
     /// For an R launch of a Switch 1 game (prepareCodeFsHomebrewMount): the
     /// SD file served as the game's rtld. Empty for a mod view.
     char rtld_path[CodeFsModPathCapacity];
-    /// The SD file of kaiHEN's attach module when the view has it, else empty.
-    char module_path[CodeFsModPathCapacity];
+    /// The SD paths of auto-injected modules (attach, libinject, /kaihen/modules/*.nso).
+    char module_paths[CodeFsMaxExtraModules][CodeFsModPathCapacity];
+    /// Scratch list for scanning /kaihen/modules without consuming worker stack.
+    CodeFsScannedFile dropin_files[CodeFsMaxExtraModules];
     char package_path[CodeFsModPathCapacity];
     char patch_scan_path[SdTreePathCapacity];
+    size_t module_count;
     size_t loose_count;
     size_t package_count;
     bool has_package;
@@ -65,21 +78,28 @@ struct CodeFsMountResult {
 /// kaiHEN's attach module on the SD card, as the release installs it.
 inline constexpr char AttachModulePath[] = "/kaihen/bin/attach/subsdk";
 static_assert(sizeof(AttachModulePath) <= CodeFsModPathCapacity);
+/// libinject subsdk host on the SD card (primary + legacy mangohud fallback).
+inline constexpr char LibInjectModulePath[] = "/kaihen/libinject/subsdk9";
+inline constexpr char LibInjectLegacyPath[] = "/kaihen/mangohud/subsdk9";
+static_assert(sizeof(LibInjectModulePath) <= CodeFsModPathCapacity);
+static_assert(sizeof(LibInjectLegacyPath) <= CodeFsModPathCapacity);
+/// Drop-in global exlaunch NSO modules directory on the SD card.
+inline constexpr char DropInModulesDir[] = "/kaihen/modules";
+static_assert(sizeof(DropInModulesDir) <= CodeFsModPathCapacity);
 
 /// Prepare an ExeFS view for one *already qualified native* CodeFS object.
 /// This function does not install a hook or publish the workspace to readers.
 /// The caller owns its FS-heap allocation and must retain it for the object's
 /// full lifetime. It must call the unhooked FS methods to avoid recursion.
-/// With @p add_module, a 64-bit Switch 2 game's view also gets kaiHEN's
-/// attach module (AttachModulePath), when that file exists: such a game gets
-/// a view even without mods.
+/// @p module_flags is a bitmask of CodeFsModuleFlags (passing bool true sets
+/// CodeFsModule_Attach for compatibility).
 CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
                                      void* sd_filesystem,
                                      uint64_t requested_program_id,
                                      const CodeFsFileMethods& file_methods,
                                      const CodeFsDirectoryMethods& directory_methods,
                                      CodeFsMountWorkspace* workspace,
-                                     bool add_module = false);
+                                     uint32_t module_flags = CodeFsModule_None);
 
 /// nx-hbloader on the SD card, as the release installs it.
 inline constexpr char HomebrewLoaderPath[] = "/kaihen/bin/game/main";

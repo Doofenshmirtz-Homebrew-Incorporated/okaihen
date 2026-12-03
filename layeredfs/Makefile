@@ -208,9 +208,7 @@ build/signed-policy.a64.o: signed_policy.cpp signed_policy.hpp \
 build/codefs-mount.a64.o: codefs_mount.cpp codefs_mount.hpp \
                           codefs_identity.hpp codefs_scan.hpp \
                           signed_policy.hpp | build
-	$(A64_PREFIX)g++ $(SWITCH2_CPU) -mtp=soft -std=gnu++20 -O2 \
-	    -Wall -Wextra -Werror -MMD -MP -ffreestanding -fno-builtin \
-	    -fno-exceptions -fno-rtti -fPIE -c $< -o $@
+	$(A64_PREFIX)g++ $(A64_RESIDENT_SMALL_FLAGS) -c $< -o $@
 
 build/codefs-bindings.a64.o: codefs_bindings.cpp codefs_bindings.hpp \
                              codefs_mount.hpp | build
@@ -333,7 +331,7 @@ test: all
 # The built-in resident has BUILTIN_CODE_SIZE code pages and is installed by
 # HEN.
 build/builtin-resident-entry.o: resident_entry.S \
-                                resident_memory_layout.h | build
+                                resident_memory_layout.h Makefile | build
 	$(A64_PREFIX)gcc -DLAYEREDFS_MAPPED_RESIDENT -DLAYEREDFS_BUILTIN \
 	    -DLAYEREDFS_RESIDENT_CODE_SIZE=$(BUILTIN_CODE_SIZE) -c $< -o $@
 
@@ -397,12 +395,12 @@ build/builtin-resident.bin: build/builtin-resident.elf
 # aligned place in an FS text tail.
 build/builtin-tail-adapter.o: resident_adapter.cpp \
                               resident_adapter.hpp \
-                              resident_memory_layout.h | build
+                              resident_memory_layout.h Makefile | build
 	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) -mcmodel=tiny \
 	    -DLAYEREDFS_BOOTSTRAP_ONLY -c $< -o $@
 
 build/builtin-tail-entry.o: resident_entry.S \
-                            resident_memory_layout.h | build
+                            resident_memory_layout.h Makefile | build
 	$(A64_PREFIX)gcc -DLAYEREDFS_RESIDENT_CODE_SIZE=$(BUILTIN_CODE_SIZE) \
 	    -c $< -o $@
 

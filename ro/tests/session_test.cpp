@@ -73,6 +73,17 @@ Result roFsPatch(const RoProcessMemoryRequest& request, const void* expected, u6
     memset(out, 0, sizeof(*out));
     return 0;
 }
+Result roPatchClientCode(Handle process, u64 address, u64 size, const void* expected,
+                         u64 expected_size, const void* replacement, u64 replacement_size) {
+    (void)process;
+    (void)address;
+    (void)size;
+    (void)expected;
+    (void)expected_size;
+    (void)replacement;
+    (void)replacement_size;
+    return 0;
+}
 Result svcCloseHandle(Handle handle) {
     g_closed[g_closeCount++] = handle;
     return 0;

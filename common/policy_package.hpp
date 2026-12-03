@@ -22,8 +22,13 @@ Result readSavedPolicy(Handle fs_root, const char* path, SignedPolicy* out);
 Result saveSignedPolicy(Handle fs_root, const char* path, const SignedPolicy& policy);
 
 // Build a flat ExeFS package with /main from SD and /main.npdm from policy.
+/// Writes an ExeFS PFS0 containing `main` (copied from @p executable_path) and
+/// `main.npdm` (@p policy). Only sets game-sized system_resource_size when
+/// @p boost_meta is true (never for HEN or plugins, which share the small
+/// system/applet pool).
 Result writeExeFsPackage(Handle fs_root, const char* executable_path,
-                         const char* package_path, const SignedPolicy& policy);
+                         const char* package_path, const SignedPolicy& policy,
+                         bool boost_meta = false);
 
 // Build a policy-only PFS0 containing /main.npdm with unsigned META
 // system_resource_size (+0x14) raised to at least min_sysres (leaving ACI0 and

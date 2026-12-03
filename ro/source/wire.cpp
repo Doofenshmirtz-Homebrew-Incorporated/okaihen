@@ -41,7 +41,7 @@ bool getCommandShape(u32 cmd_id, CommandShape* out) {
         *out = {40, 0, 0, 0};
         return true;
     case RoCmd_MapJitImage:
-        *out = {40, 0, 1};
+        *out = {40, 0, 1, 0};
         return true;
     case RoCmd_PatchCode:
         // address and size, plus the expected and replacement buffers.

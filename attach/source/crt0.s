@@ -8,8 +8,17 @@
 .global __module_start
 .hidden __module_start
 __module_start:
-    b .
+    b __module_entry
     .word __nx_mod0 - __module_start
+
+// Switch 2's nn::ro::detail::FindModuleHeader reads the first word as the
+// module header format and accepts only 0, 0xEA000000 or 0x14000002 (b +8)
+// as the format without a version record.
+__module_entry:
+.if __module_entry - __module_start != 8
+.error "__module_entry must follow the MOD0 offset"
+.endif
+    b .
 
 .section ".rodata.mod0", "a"
 .align 2

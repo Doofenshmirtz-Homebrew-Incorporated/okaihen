@@ -3,7 +3,6 @@
 
 #include <atomic>
 #include <cstring>
-#include <switch.h>
 #include "results.h"
 #include <cstdlib>
 #include <switch/result.h>

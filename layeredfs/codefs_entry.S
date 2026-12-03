@@ -43,10 +43,9 @@ codefs_call layeredfsCodeFsFileReleaseEntry, layeredfsReleaseCodeFsFile
 layeredfsCodeFsMountEntry:
     bti jc
     pacibsp
-    stp x29, x30, [sp, #-64]!
+    stp x29, x30, [sp, #-48]!
     mov x29, sp
     str x1, [sp, #16]
-    str x2, [sp, #40]
     str x4, [sp, #32]
     ldr x16, layeredfsCodeFsMountOriginal
     cbz x16, 1f
@@ -54,12 +53,11 @@ layeredfsCodeFsMountEntry:
     str x0, [sp, #24]
     ldr x1, [sp, #16]
     ldr x2, [sp, #32]
-    ldr x3, [sp, #40]
     bl layeredfsObserveCodeFsMount
     ldr x0, [sp, #24]
     b 2f
 1:  mov w0, #0x401
-2:  ldp x29, x30, [sp], #64
+2:  ldp x29, x30, [sp], #48
     retab
 .size layeredfsCodeFsMountEntry, . - layeredfsCodeFsMountEntry
 

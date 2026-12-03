@@ -11,15 +11,17 @@ constexpr size_t CodeFsFileCapacity = 16;
 /// The most games whose own setting overrides [modules] attach.
 constexpr size_t CodeFsModuleOverrideCapacity = 64;
 
-/// A game whose own section of kaiHEN's configuration sets attach.
+/// A game whose own section of kaiHEN's configuration overrides [modules].
 struct CodeFsModuleOverride {
     uint64_t program_id;
+    /// Value bits (CodeFsModuleFlags: bit 0=attach, bit 1=libinject, bit 2=dropin).
     uint32_t attach;
-    uint32_t reserved;
+    /// Override bitmask (CodeFsModuleFlags). Zero means legacy attach-only override.
+    uint32_t mask;
 };
 
-/// [modules] attach of kaiHEN's configuration: whether a Switch 2 game's
-/// view gets kaiHEN's attach module, and the games that override it.
+/// [modules] settings of kaiHEN's configuration: global CodeFsModuleFlags
+/// bitmask (stored in attach for ABI compatibility) and per-game overrides.
 struct CodeFsModuleSettings {
     uint32_t attach;
     uint32_t override_count;
@@ -138,6 +140,10 @@ void releaseCodeFsBinding(CodeFsBindingLease* lease);
 /// Called before the FS object's final release. No slot is reused until all
 /// readers that entered before retirement have left.
 bool retireCodeFsBinding(CodeFsBindingTable* table, void* filesystem);
+
+/// Returns the effective CodeFsModuleFlags bitmask for @p program_id:
+/// exact program-ID override, else base-ID (id & ~0xFFF) override, else global.
+uint32_t codeFsModuleFlags(const CodeFsBindingTable* table, uint64_t program_id);
 
 /// Whether a game's view gets kaiHEN's attach module: the game's override,
 /// or else the default.

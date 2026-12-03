@@ -46,6 +46,12 @@ struct KaihenGameSettings {
     /// attach: whether the section sets it, and its value.
     bool has_attach;
     bool attach;
+    /// libinject: whether the section sets it, and its value.
+    bool has_libinject;
+    bool libinject;
+    /// dropin: whether the section sets it, and its value.
+    bool has_dropin;
+    bool dropin;
 };
 
 struct KaihenConfig {
@@ -56,6 +62,12 @@ struct KaihenConfig {
     /// a plugin that reaches the running game needs it. A game's section can
     /// override it.
     bool modules_attach = false;
+    /// [modules] libinject: whether LayeredFS auto-injects /kaihen/mangohud/subsdk9
+    /// into 64-bit games. Can be overridden per [game.<program ID>].
+    bool modules_libinject = false;
+    /// [modules] dropin: whether LayeredFS auto-injects /kaihen/modules/*.nso
+    /// into 64-bit games. Can be overridden per [game.<program ID>].
+    bool modules_dropin = false;
     KaihenGameSettings games[KaihenMaxGameSections] = {};
     size_t game_count = 0;
     /// [hbloader] override_key: the button that, held at a game's launch,

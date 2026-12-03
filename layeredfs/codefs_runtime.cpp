@@ -69,9 +69,10 @@ bool hiddenNatively(const CodeFsMountWorkspace& workspace, const char* path,
     return !entry && name && existedNatively(workspace, name);
 }
 
-/// The SD path of kaiHEN's attach module, into the slot's open path.
-bool makeModuleFilePath(CodeFsBinding* slot) {
-    const char* const path = slot->workspace.module_path;
+/// The SD path of an auto-injected module, into the slot's open path.
+bool makeModuleFilePath(CodeFsBinding* slot, uint32_t module_index) {
+    if (module_index >= slot->workspace.module_count) return false;
+    const char* const path = slot->workspace.module_paths[module_index];
     size_t length = 0;
     for (; path[length]; length++) slot->open_path[length] = path[length];
     slot->open_path[length] = '\0';
@@ -132,26 +133,10 @@ CodeFsDirectoryMethods directoryMethods() {
 } // namespace
 } // namespace LayeredFs
 
-struct CodeFsVerificationBuffer {
-    uint8_t* data;
-    uint64_t capacity;
-};
-
 extern "C" void layeredfsObserveCodeFsMount(
     uint32_t result, LayeredFs::CodeFsFileOutput* output,
-    uint64_t requested_program_id,
-    const CodeFsVerificationBuffer* verification) {
+    uint64_t requested_program_id) {
     using namespace LayeredFs;
-    if (!result && verification && verification->data && verification->capacity == 0x1a4) {
-        // Unsigned forwarder Program NCAs have a zeroed Sig2; clearing has_data (+0x1a0)
-        // lets Loader accept them without a Nintendo Sig2 (matching SeedSwap's codeinfo).
-        bool sig2_zero = true;
-        for (size_t i = 0; i < 32; i++) {
-            if (verification->data[i] != 0) { sig2_zero = false; break; }
-        }
-        if (sig2_zero)
-            verification->data[0x1a0] = 0;
-    }
     if (!layeredfsCodeFsBindings) return;
     if (result || !output || !output->value || !*output->value ||
         !layeredfsSdFilesystem ||
@@ -176,8 +161,8 @@ extern "C" void layeredfsObserveCodeFsMount(
         : prepareCodeFsMount(filesystem, layeredfsSdFilesystem,
                              requested_program_id, fileMethods(),
                              directoryMethods(), &slot->workspace,
-                             codeFsAttachesModule(layeredfsCodeFsBindings,
-                                                  requested_program_id));
+                             codeFsModuleFlags(layeredfsCodeFsBindings,
+                                               requested_program_id));
     publishCodeFsBinding(slot,
         prepared.status == CodeFsMountStatus::Ready &&
         slot->workspace.program_id == requested_program_id);
@@ -223,7 +208,7 @@ extern "C" uint32_t layeredfsOpenCodeFsFile(
                                     __ATOMIC_RELAXED)) {
         // A renumbered module keeps its own name on the SD card.
         const bool path_ready = entry->source == CodeFsSource::Module
-            ? makeModuleFilePath(slot)
+            ? makeModuleFilePath(slot, entry->source_index)
             : makeLooseFilePath(slot, lease.workspace->loose_specs[entry->source_index].name);
         if (path_ready) {
             void* replacement = nullptr;

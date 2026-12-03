@@ -14,7 +14,7 @@ SECTIONS
     . = 0;
 
     .text : {
-        __code_start = .;
+        HIDDEN(__code_start = .);
         KEEP(*(.text.mod0))
         *(.text .text.*)
         *(.plt .plt.*)
@@ -22,7 +22,10 @@ SECTIONS
     } :code
 
     . = ALIGN(0x1000);
-    .rodata : { *(.rodata .rodata.*) } :rodata
+    .rodata : {
+        KEEP(*(.rodata.mod0))
+        *(.rodata .rodata.*)
+    } :rodata
     .note.gnu.build-id : { *(.note.gnu.build-id) } :rodata
     .hash : { *(.hash) } :rodata
     .dynsym : { *(.dynsym) } :rodata
@@ -51,10 +54,10 @@ SECTIONS
     } :data
 
     .bss : {
-        __bss_start = .;
+        HIDDEN(__bss_start = .);
         *(.bss .bss.* COMMON)
         . = ALIGN(0x1000);
-        __bss_end = .;
+        HIDDEN(__bss_end = .);
     } :data
 
     /DISCARD/ : {

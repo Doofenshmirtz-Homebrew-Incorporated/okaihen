@@ -185,6 +185,7 @@ void makePackageSpecs(CodeFsMountWorkspace* workspace) {
 
 void resetWorkspace(CodeFsMountWorkspace* workspace) {
     workspace->view_count = 0;
+    workspace->module_count = 0;
     workspace->loose_count = 0;
     workspace->package_count = 0;
     workspace->has_package = false;
@@ -192,7 +193,68 @@ void resetWorkspace(CodeFsMountWorkspace* workspace) {
     workspace->native_count = 0;
     workspace->program_id = 0;
     workspace->rtld_path[0] = '\0';
-    workspace->module_path[0] = '\0';
+    workspace->module_paths[0][0] = '\0';
+}
+
+/// True when a filename in /kaihen/modules is an enabled .nso module.
+bool isDropInModuleName(const char* name) {
+    if (!name || !name[0] || name[0] == '.') return false;
+    size_t len = 0;
+    while (len < CodeFsNameCapacity && name[len]) len++;
+    if (len < 5) return false;
+    const char c0 = name[len - 4];
+    const char c1 = name[len - 3];
+    const char c2 = name[len - 2];
+    const char c3 = name[len - 1];
+    return c0 == '.' &&
+           (c1 == 'n' || c1 == 'N') &&
+           (c2 == 's' || c2 == 'S') &&
+           (c3 == 'o' || c3 == 'O');
+}
+
+/// Appends one module path into workspace->module_paths and registers it in
+/// the next free subsdk slot of the ExeFS view.
+bool appendExtraModule(CodeFsMountWorkspace* workspace, size_t* view_count,
+                       const char* dir_prefix, const char* name_or_full,
+                       uint64_t size) {
+    if (workspace->module_count >= CodeFsMaxExtraModules || size == 0)
+        return false;
+    char* dst = workspace->module_paths[workspace->module_count];
+    size_t pos = 0;
+    if (dir_prefix) {
+        for (; dir_prefix[pos]; pos++) {
+            if (pos + 2 >= CodeFsModPathCapacity) return false;
+            dst[pos] = dir_prefix[pos];
+        }
+        dst[pos++] = '/';
+    }
+    for (size_t i = 0; name_or_full[i]; i++) {
+        if (pos + 1 >= CodeFsModPathCapacity) return false;
+        dst[pos++] = name_or_full[i];
+    }
+    dst[pos] = '\0';
+    if (!addCodeFsModule(workspace->view, CodeFsMaxFiles, view_count, size,
+                         static_cast<uint32_t>(workspace->module_count))) {
+        dst[0] = '\0';
+        return false;
+    }
+    workspace->module_count++;
+    return true;
+}
+
+/// True when the title's loose exefs already carries a subsdk9 of identical
+/// size (avoids double-loading libinject during migration from manual copy).
+bool hasDuplicateLooseSubsdk9(const CodeFsMountWorkspace* workspace,
+                              size_t loose_file_count, uint64_t libinject_size) {
+    constexpr char Name[] = "subsdk9";
+    for (size_t i = 0; i < loose_file_count; i++) {
+        const CodeFsFileSpec& spec = workspace->loose_specs[i];
+        if (spec.size != libinject_size) continue;
+        size_t p = 0;
+        while (p < sizeof(Name) && spec.name[p] == Name[p] && spec.name[p]) p++;
+        if (p == sizeof(Name) - 1 && !spec.name[p]) return true;
+    }
+    return false;
 }
 
 /// The size of a file on SD, or false when it cannot be opened.
@@ -286,7 +348,7 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
                                      const CodeFsFileMethods& file_methods,
                                      const CodeFsDirectoryMethods& directory_methods,
                                      CodeFsMountWorkspace* workspace,
-                                     bool add_module) {
+                                     uint32_t module_flags) {
     const CodeFsScanResult no_scan = {CodeFsScanStatus::InvalidInput, 0};
     if (!native_filesystem || !sd_filesystem || !workspace) {
         return {CodeFsMountStatus::InvalidInput,
@@ -318,11 +380,46 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
         workspace->package_files, CodeFsMaxFiles, &package_count) ==
         CodeFsPackageStatus::Success;
     const bool has_mods = loose_count || workspace->has_package || workspace->patch_count;
-    // Switch 2 games run with 04 program IDs.
-    uint64_t module_size = 0;
-    const bool module = add_module && (requested_program_id >> 56) == 0x04 &&
-        sdFileSize(sd_filesystem, file_methods, AttachModulePath, &module_size);
-    if (!has_mods && !module) {
+
+    // Auto-injected modules:
+    //  - attach: Switch 2 games (04 program IDs)
+    //  - libinject & drop-in (/kaihen/modules/*.nso): any 64-bit game (01/04)
+    uint64_t attach_size = 0;
+    const bool want_attach =
+        (module_flags & CodeFsModule_Attach) != 0 &&
+        (requested_program_id >> 56) == 0x04 &&
+        sdFileSize(sd_filesystem, file_methods, AttachModulePath, &attach_size);
+    uint64_t libinject_size = 0;
+    const char* libinject_path = nullptr;
+    if ((module_flags & CodeFsModule_LibInject) != 0) {
+        if (sdFileSize(sd_filesystem, file_methods, LibInjectModulePath, &libinject_size)) {
+            libinject_path = LibInjectModulePath;
+        } else if (sdFileSize(sd_filesystem, file_methods, LibInjectLegacyPath, &libinject_size)) {
+            libinject_path = LibInjectLegacyPath;
+        }
+    }
+    const bool want_libinject = (libinject_path != nullptr);
+    size_t dropin_count = 0;
+    bool want_dropin = false;
+    if ((module_flags & CodeFsModule_DropIn) != 0) {
+        const CodeFsScanResult dropin_scan = scanCodeFsDirectory(
+            sd_filesystem, DropInModulesDir, directory_methods,
+            &workspace->directory_entry, workspace->dropin_files,
+            CodeFsMaxExtraModules, &dropin_count);
+        if (dropin_scan.status == CodeFsScanStatus::Success) {
+            for (size_t i = 0; i < dropin_count; i++) {
+                if (isDropInModuleName(workspace->dropin_files[i].name) &&
+                    workspace->dropin_files[i].size > 0) {
+                    want_dropin = true;
+                    break;
+                }
+            }
+        } else {
+            dropin_count = 0;
+        }
+    }
+
+    if (!has_mods && !want_attach && !want_libinject && !want_dropin) {
         return {CodeFsMountStatus::NativeOnly,
                 CodeFsIdentityStatus::NotChecked, loose_scan,
                 CodeFsViewResult::InvalidInput};
@@ -375,15 +472,29 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
                 view_result};
     }
 
-    // The module is for 64-bit code: a 32-bit game keeps its own modules.
-    const bool module_added = module && identity.is_64bit &&
-        addCodeFsModule(workspace->view, CodeFsMaxFiles, &view_count, module_size);
-    if (module_added) {
-        size_t index = 0;
-        for (; AttachModulePath[index]; index++)
-            workspace->module_path[index] = AttachModulePath[index];
-        workspace->module_path[index] = '\0';
-    } else if (!has_mods) {
+    // Auto-injected modules are 64-bit AArch64 NSOs: a 32-bit game keeps its
+    // own modules. Order: attach, then libinject, then /kaihen/modules/*.nso.
+    if (identity.is_64bit) {
+        if (want_attach) {
+            appendExtraModule(workspace, &view_count, nullptr,
+                              AttachModulePath, attach_size);
+        }
+        if (want_libinject &&
+            !hasDuplicateLooseSubsdk9(workspace, loose_file_count, libinject_size)) {
+            appendExtraModule(workspace, &view_count, nullptr,
+                              libinject_path, libinject_size);
+        }
+        if (want_dropin) {
+            for (size_t i = 0; i < dropin_count; i++) {
+                const CodeFsScannedFile& f = workspace->dropin_files[i];
+                if (!isDropInModuleName(f.name) || f.size == 0) continue;
+                appendExtraModule(workspace, &view_count, DropInModulesDir,
+                                  f.name, f.size);
+            }
+        }
+    }
+
+    if (workspace->module_count == 0 && !has_mods) {
         return {CodeFsMountStatus::NativeOnly, identity.status, native_scan,
                 view_result};
     }

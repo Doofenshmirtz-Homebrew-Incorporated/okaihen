@@ -75,7 +75,8 @@ Result pluginRuntimeInitializeWithService(Handle* out_ready_event,
                                           Handle* out_control_session);
 
 /// Maximum scalar request and reply size supported by PluginService.
-#define KAIHEN_PLUGIN_MESSAGE_SIZE 64
+/// Must exceed 64 bytes to accommodate CMIF alignment padding on 64-byte structs.
+#define KAIHEN_PLUGIN_MESSAGE_SIZE 128
 
 /**
  * @brief Handles one scalar CMIF command. The request data is copied before

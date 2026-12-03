@@ -4,10 +4,22 @@
 
 .section .text.mod0, "ax"
 .global _start
+.hidden _start
 _start:
     b       _start_end
     .word   _mod0_header - _start
 
+// Switch 2's nn::ro::detail::FindModuleHeader reads the first word as the
+// module header format and accepts only 0, 0xEA000000 or 0x14000002 (b +8)
+// as the format without a version record.
+_start_end:
+.if _start_end - _start != 8
+.error "_start_end must follow the MOD0 offset"
+.endif
+    ret
+
+.section .rodata.mod0, "a"
+.align 2
 _mod0_header:
     .ascii  "MOD0"
     .word   _DYNAMIC - _mod0_header
@@ -15,10 +27,12 @@ _mod0_header:
     .word   __bss_end - _mod0_header
     .word   0
     .word   0
-    .word   0
+    .word   subsdk_module_object - _mod0_header
 
-_start_end:
-    ret
+.section .bss
+.align 4
+subsdk_module_object:
+    .space  0x400
 
 .text
 .align 2

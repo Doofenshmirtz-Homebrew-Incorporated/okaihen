@@ -79,14 +79,32 @@ void LayeredFsController::setFilesystemRoot(Handle fs_root) {
 void LayeredFsController::setConfig(const KaihenConfig& config) {
     enabled_ = config.layeredfs_enabled;
     module_settings_ = {};
-    module_settings_.attach = config.modules_attach;
+    uint32_t global_flags = 0;
+    if (config.modules_attach)    global_flags |= LayeredFs::CodeFsModule_Attach;
+    if (config.modules_libinject) global_flags |= LayeredFs::CodeFsModule_LibInject;
+    if (config.modules_dropin)    global_flags |= LayeredFs::CodeFsModule_DropIn;
+    module_settings_.attach = global_flags;
     static_assert(KaihenMaxGameSections <= LayeredFs::CodeFsModuleOverrideCapacity);
     for (size_t index = 0; index < config.game_count; index++) {
         const KaihenGameSettings& game = config.games[index];
-        if (!game.has_attach) continue;
+        uint32_t mask = 0;
+        uint32_t vals = 0;
+        if (game.has_attach) {
+            mask |= LayeredFs::CodeFsModule_Attach;
+            if (game.attach) vals |= LayeredFs::CodeFsModule_Attach;
+        }
+        if (game.has_libinject) {
+            mask |= LayeredFs::CodeFsModule_LibInject;
+            if (game.libinject) vals |= LayeredFs::CodeFsModule_LibInject;
+        }
+        if (game.has_dropin) {
+            mask |= LayeredFs::CodeFsModule_DropIn;
+            if (game.dropin) vals |= LayeredFs::CodeFsModule_DropIn;
+        }
+        if (!mask) continue;
         LayeredFs::CodeFsModuleOverride& entry =
             module_settings_.overrides[module_settings_.override_count++];
-        entry = {game.program_id, game.attach, 0};
+        entry = {game.program_id, vals, mask};
     }
 }
 

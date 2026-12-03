@@ -161,15 +161,32 @@ bool retireCodeFsBinding(CodeFsBindingTable* table, void* filesystem) {
     return false;
 }
 
-bool codeFsAttachesModule(const CodeFsBindingTable* table, uint64_t program_id) {
+uint32_t codeFsModuleFlags(const CodeFsBindingTable* table, uint64_t program_id) {
     const CodeFsModuleSettings& settings = table->modules;
+    uint32_t flags = settings.attach;
     const uint32_t count = settings.override_count < CodeFsModuleOverrideCapacity
         ? settings.override_count : static_cast<uint32_t>(CodeFsModuleOverrideCapacity);
+    const CodeFsModuleOverride* base_match = nullptr;
+    const uint64_t base_id = program_id & ~0xfffull;
     for (uint32_t index = 0; index < count; index++) {
-        if (settings.overrides[index].program_id == program_id)
-            return settings.overrides[index].attach != 0;
+        const CodeFsModuleOverride& ov = settings.overrides[index];
+        if (ov.program_id == program_id) {
+            const uint32_t mask = ov.mask ? ov.mask : static_cast<uint32_t>(CodeFsModule_Attach);
+            return (flags & ~mask) | (ov.attach & mask);
+        }
+        if (!base_match && ov.program_id == base_id)
+            base_match = &ov;
     }
-    return settings.attach != 0;
+    if (base_match) {
+        const uint32_t mask = base_match->mask ? base_match->mask
+                                               : static_cast<uint32_t>(CodeFsModule_Attach);
+        return (flags & ~mask) | (base_match->attach & mask);
+    }
+    return flags;
+}
+
+bool codeFsAttachesModule(const CodeFsBindingTable* table, uint64_t program_id) {
+    return (codeFsModuleFlags(table, program_id) & CodeFsModule_Attach) != 0;
 }
 
 bool isCodeFsPackageDonor(const CodeFsBindingTable* table,

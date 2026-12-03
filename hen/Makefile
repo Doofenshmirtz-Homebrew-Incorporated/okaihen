@@ -42,7 +42,7 @@ $(OUT):
 	mkdir -p $@
 
 $(OUT)/switch.specs: $(LIBOUNCE)/switch.specs | $(OUT)
-	sed 's|%:getenv(DEVKITPRO /libnx/switch.ld)|$(abspath $(LIBOUNCE))/switch.ld|' $< > $@
+	sed 's|%:getenv(DEVKITPRO /lib\(nx\|ounce\)/switch.ld)|$(abspath $(LIBOUNCE))/switch.ld|' $< > $@
 
 $(OUT)/%.o: source/%.cpp | $(OUT)
 	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@

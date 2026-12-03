@@ -123,7 +123,7 @@ KaihenGameSettings* openGameSection(Text section, KaihenConfig* config) {
     if (config->game_count == KaihenMaxGameSections)
         return nullptr;
     KaihenGameSettings* game = &config->games[config->game_count++];
-    *game = KaihenGameSettings{program_id, false, false};
+    *game = KaihenGameSettings{program_id, false, false, false, false, false, false};
     return game;
 }
 
@@ -132,6 +132,16 @@ bool applyGameSetting(Text key, Text value, KaihenGameSettings* game) {
     if (key.equals("attach")) {
         const bool parsed = parseBool(value, &game->attach);
         game->has_attach = game->has_attach || parsed;
+        return parsed;
+    }
+    if (key.equals("libinject")) {
+        const bool parsed = parseBool(value, &game->libinject);
+        game->has_libinject = game->has_libinject || parsed;
+        return parsed;
+    }
+    if (key.equals("dropin")) {
+        const bool parsed = parseBool(value, &game->dropin);
+        game->has_dropin = game->has_dropin || parsed;
         return parsed;
     }
     return true;
@@ -144,6 +154,10 @@ bool applySetting(Text section, Text key, Text value, KaihenConfig* config) {
         return parseBool(value, &config->layeredfs_enabled);
     if (section.equals("modules") && key.equals("attach"))
         return parseBool(value, &config->modules_attach);
+    if (section.equals("modules") && key.equals("libinject"))
+        return parseBool(value, &config->modules_libinject);
+    if (section.equals("modules") && key.equals("dropin"))
+        return parseBool(value, &config->modules_dropin);
     if (section.equals("hbloader") && key.equals("override_key"))
         return parseButton(value, &config->hbloader_override_button);
     return true;

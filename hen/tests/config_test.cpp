@@ -91,11 +91,27 @@ void testModulesAndGames() {
         "attach = 0\n",
         &problems);
     assert(config.modules_attach && config.game_count == 2);
+    assert(!config.modules_libinject && !config.modules_dropin);
     assert(config.games[0].program_id == 0x0400486024dec000ull &&
            config.games[0].has_attach && !config.games[0].attach);
     assert(config.games[1].program_id == 0x0400f2c0115b6001ull &&
            !config.games[1].has_attach);
     assert(!problems.invalid_values && !problems.ignored_game_sections);
+
+    // libinject & dropin global and per-game keys.
+    problems = {};
+    config = parse(
+        "[modules]\n"
+        "libinject = true\n"
+        "dropin = 1\n"
+        "[game.0400f43008c44000]\n"
+        "libinject = 0\n"
+        "dropin = false\n",
+        &problems);
+    assert(config.modules_libinject && config.modules_dropin && config.game_count == 1);
+    assert(config.games[0].has_libinject && !config.games[0].libinject);
+    assert(config.games[0].has_dropin && !config.games[0].dropin);
+    assert(!problems.invalid_values && !problems.malformed_lines);
 
     // A game section's keys never change the global ones, and a section
     // whose ID does not parse is ignored.

@@ -54,6 +54,19 @@ constexpr int64_t LoaderSize = 0x12000;
 bool module_exists = true;
 int module_file = 4;
 constexpr int64_t ModuleSize = 0x1000;
+/// libinject module on SD, when present.
+bool libinject_exists = true;
+int libinject_file = 5;
+constexpr int64_t LibInjectSize = 0x2000;
+/// Drop-in /kaihen/modules directory on SD, when present.
+bool dropin_folder_exists = false;
+const CodeFsFileSpec dropin_entries[] = {
+    {"cheat_mod.nso", 0x3000},
+    {"disabled.nso.bak", 0x4000},
+    {".hidden.nso", 0x5000},
+    {"fps_cap.NSO", 0x6000},
+};
+FakeDirectory dropin_directory = {};
 
 /// The native policy, nx-hbloader, the attach module, the loose policy or
 /// the package on SD.
@@ -73,6 +86,11 @@ uint32_t openFile(void* fs, CodeFsFileOutput* out, const char* path,
     if (fs == &sd_fs && std::strcmp(path, AttachModulePath) == 0) {
         if (!module_exists) return 0x202;
         *out->value = &module_file;
+        return 0;
+    }
+    if (fs == &sd_fs && std::strcmp(path, LibInjectModulePath) == 0) {
+        if (!libinject_exists) return 0x202;
+        *out->value = &libinject_file;
         return 0;
     }
     assert(fs == &sd_fs);
@@ -118,6 +136,10 @@ uint32_t sizeFile(void* file, int64_t* out) {
         *out = ModuleSize;
         return 0;
     }
+    if (file == &libinject_file) {
+        *out = LibInjectSize;
+        return 0;
+    }
     size_t length = 0;
     fileBytes(file, &length);
     *out = length;
@@ -125,7 +147,7 @@ uint32_t sizeFile(void* file, int64_t* out) {
 }
 
 void releaseFile(void* file) {
-    if (file == &loader_file || file == &module_file) return;
+    if (file == &loader_file || file == &module_file || file == &libinject_file) return;
     size_t length = 0;
     fileBytes(file, &length);
 }
@@ -178,6 +200,10 @@ uint32_t openDirectory(void* fs, CodeFsDirectoryOutput* out,
             *directory = {patch_files, 1, 0, true, false};
         } else if (std::strcmp(path, "/kaihen/exefs_patches") == 0) {
             return 0x202;
+        } else if (std::strcmp(path, DropInModulesDir) == 0) {
+            if (!dropin_folder_exists) return 0x202;
+            directory = &dropin_directory;
+            *directory = {dropin_entries, 4, 0, true, false};
         } else {
             std::strcpy(observed_loose_path, path);
             if (!loose_folder_exists) return 0x202;
@@ -229,7 +255,8 @@ void testAttachModule(const CodeFsFileMethods& file_methods,
     const auto* module = findCodeFsViewEntry(workspace.view, workspace.view_count,
                                              "/subsdk0");
     assert(module && module->source == CodeFsSource::Module && module->size == ModuleSize);
-    assert(std::strcmp(workspace.module_path, AttachModulePath) == 0);
+    assert(workspace.module_count == 1 &&
+           std::strcmp(workspace.module_paths[0], AttachModulePath) == 0);
     assert(findCodeFsViewEntry(workspace.view, workspace.view_count, "/main")->source ==
            CodeFsSource::Native);
 
@@ -246,16 +273,45 @@ void testAttachModule(const CodeFsFileMethods& file_methods,
     policy[0xc] = 0;
     result = prepareCodeFsMount(&native_fs, &sd_fs, program_id, file_methods,
                                 directory_methods, &workspace, true);
-    assert(result.status == CodeFsMountStatus::NativeOnly && !workspace.module_path[0]);
+    assert(result.status == CodeFsMountStatus::NativeOnly && workspace.module_count == 0);
     policy[0xc] = 1;
 
-    // Only Switch 2 games, which run with 04 program IDs.
+    // Attach alone is only Switch 2 games (04 program IDs), while libinject +
+    // drop-in /kaihen/modules/*.nso also inject into 64-bit Switch 1 (01) games.
     const uint64_t switch1_id = 0x0100000000016001ull;
     std::memcpy(policy + 0x90, &switch1_id, sizeof(switch1_id));
     result = prepareCodeFsMount(&native_fs, &sd_fs, switch1_id, file_methods,
                                 directory_methods, &workspace, true);
     assert(result.status == CodeFsMountStatus::NativeOnly);
+
+    dropin_folder_exists = true;
+    result = prepareCodeFsMount(&native_fs, &sd_fs, switch1_id, file_methods,
+                                directory_methods, &workspace,
+                                CodeFsModule_Attach | CodeFsModule_LibInject | CodeFsModule_DropIn);
+    assert(result.status == CodeFsMountStatus::Ready);
+    // Attach skipped on 01; libinject + 2 valid .nso drop-ins injected (3 modules).
+    assert(workspace.module_count == 3);
+    assert(std::strcmp(workspace.module_paths[0], LibInjectModulePath) == 0);
+    assert(std::strcmp(workspace.module_paths[1], "/kaihen/modules/cheat_mod.nso") == 0);
+    assert(std::strcmp(workspace.module_paths[2], "/kaihen/modules/fps_cap.NSO") == 0);
+    const auto* m0 = findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk0");
+    const auto* m1 = findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk1");
+    const auto* m2 = findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk2");
+    assert(m0 && m0->source == CodeFsSource::Module && m0->source_index == 0 && m0->size == LibInjectSize);
+    assert(m1 && m1->source == CodeFsSource::Module && m1->source_index == 1 && m1->size == 0x3000);
+    assert(m2 && m2->source == CodeFsSource::Module && m2->source_index == 2 && m2->size == 0x6000);
+    dropin_folder_exists = false;
     std::memcpy(policy + 0x90, &program_id, sizeof(program_id));
+
+    // With a loose subsdk9 matching libinject size, libinject is not double-injected.
+    const CodeFsFileSpec dup_libinject[] = {{"subsdk9", LibInjectSize}};
+    loose_folder_exists = true;
+    loose_files = dup_libinject;
+    loose_file_count = 1;
+    result = prepareCodeFsMount(&native_fs, &sd_fs, program_id, file_methods,
+                                directory_methods, &workspace, CodeFsModule_LibInject);
+    assert(result.status == CodeFsMountStatus::Ready && workspace.module_count == 0);
+    assert(workspace.view_count == 4);
 
     // With a mod's module, kaiHEN's takes the next slot.
     const CodeFsFileSpec mod_module[] = {{"subsdk9", 500}};

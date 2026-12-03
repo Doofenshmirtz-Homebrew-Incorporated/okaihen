@@ -163,7 +163,7 @@ Result GameArm::start(Handle filesystem_root, Handle bootstrap_process) {
     SignedPolicy saved = {};
     Result rc = readSavedPolicy(filesystem_root, GamePolicyPath, &saved);
     if (R_SUCCEEDED(rc)) {
-        R_TRY(writeExeFsPackage(filesystem_root, GameMainPath, GamePackageFile, saved));
+        R_TRY(writeExeFsPackage(filesystem_root, GameMainPath, GamePackageFile, saved, true));
         policy_ready_ = true;
         trace_.write(GameTracePoint_SavedPolicyReady);
     } else if (rc != PathNotFound) {
@@ -787,7 +787,7 @@ Result GameArm::capturePolicy() {
         rc = readSignedPolicy(loader_root_, active_title_, storage,
                               ounce::game::NativeCodeAttributes, &policy);
         if (R_SUCCEEDED(rc)) {
-            rc = writeExeFsPackage(filesystem_root_, GameMainPath, GamePackageFile, policy);
+            rc = writeExeFsPackage(filesystem_root_, GameMainPath, GamePackageFile, policy, true);
             if (R_SUCCEEDED(rc)) {
                 rc = saveSignedPolicy(filesystem_root_, GamePolicyPath, policy);
             }
