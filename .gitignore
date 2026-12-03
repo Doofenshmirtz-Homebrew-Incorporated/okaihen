@@ -3,6 +3,7 @@
 /bootstrap/build/
 /libkaihen/build/
 /programs/*/build/
+/out/
 **/build/
 *.o
 *.d
