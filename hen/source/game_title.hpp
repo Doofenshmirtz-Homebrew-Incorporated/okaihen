@@ -35,9 +35,12 @@ constexpr bool isSwitch1Application(u64 program_id) {
 }
 
 /// Whether Loader's OpenCodeFileSystem arguments mount a game's code.
+/// A Switch 1 application (01 ID) may mount with attributes 0 (plain Switch 1)
+/// or attributes 1 (Switch 2 Edition running its Switch 1 program); both use
+/// the Switch 1 rtld path. Native 04 titles require NativeCodeAttributes (1).
 constexpr bool isGameCodeMount(u64 program_id, u8 content_attributes) {
     return (content_attributes == NativeCodeAttributes && isNativeApplication(program_id)) ||
-           (content_attributes == Switch1CodeAttributes && isSwitch1Application(program_id));
+           isSwitch1Application(program_id);
 }
 
 /// The donor package used by every Switch 1 title whose own package does not

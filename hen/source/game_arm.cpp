@@ -229,6 +229,29 @@ Result GameArm::publishCodeFsDonor(u64 object) {
     return rc;
 }
 
+Result GameArm::publishHomebrewProgram(u64 program_id) {
+    if (!layeredfs_binding_table_) {
+        return program_id ? MAKERESULT(Module_Libnx, LibnxError_NotInitialized) : 0;
+    }
+    const u64 address = layeredfs_binding_table_ +
+        offsetof(LayeredFs::CodeFsBindingTable, homebrew_program_id);
+    LayeredFsHeapChannel channel(memory_config_.storage,
+                                 memory_config_.pointer_offset,
+                                 memory_config_.data_offset);
+    R_TRY(channel.begin());
+    Result rc = channel.write(address, &program_id, sizeof(program_id));
+    if (R_SUCCEEDED(rc)) {
+        u64 observed = 0;
+        rc = channel.read(address, &observed, sizeof(observed));
+        if (R_SUCCEEDED(rc) && observed != program_id) rc = UnexpectedState;
+    }
+    const Result restore = channel.restore();
+    if (R_FAILED(rc)) return rc;
+    if (R_FAILED(restore)) return restore;
+    published_homebrew_program_ = program_id;
+    return 0;
+}
+
 HenGameStatus GameArm::status() const {
     return status_;
 }
@@ -345,6 +368,9 @@ Result GameArm::openPackage() {
     }
 
     trace_.write(GameTracePoint_CycleEntered);
+    // A launch that never made its process must not leave the next launch
+    // of that game running nx-hbloader.
+    if (published_homebrew_program_) R_TRY(publishHomebrewProgram(0));
     status_.phase = HenGamePhase_OpeningPackage;
     status_.result = 0;
     status_.mounts = 0;
@@ -591,6 +617,13 @@ Result GameArm::receiveGameMount() {
         return restoreGate(rc);
     }
     if (!matching) {
+        if (status_.mounts == 0 && title &&
+            (ounce::game::isNativeApplication(title) ||
+             ounce::game::isSwitch1Application(title))) {
+            active_title_ = title;
+            active_storage_ = storage;
+            return restoreGate(0, State::WaitProcess);
+        }
         return 0;
     }
     if (status_.mounts == 0) {
@@ -627,9 +660,24 @@ Result GameArm::receiveGameMount() {
             policy_package_.reset();
             boost_policy_pending_ = true;
         }
+        // Switch 1 R-launch (without one-shot next_package): let LayeredFS
+        // serve nx-hbloader as rtld inside the title's own native ExeFS
+        // (prepareCodeFsHomebrewMount) instead of swapping a cross-title
+        // s1/default.nsp donor, then unpark Loader immediately.
+        if (!next_package_set_ &&
+            ounce::game::isSwitch1Application(active_title_) &&
+            layeredfs_binding_table_) {
+            capture_pending_ = false;
+            if (R_SUCCEEDED(publishHomebrewProgram(active_title_))) {
+                return restoreGate(0, State::WaitProcess);
+            }
+        }
         return 0;
     }
-    if (status_.mounts != 1 || !first_closed_ || added.object == first_.object) {
+    // first_closed_ proves the first CodeFS object is gone. Loader may reuse
+    // the same address for the second object, so added.object == first_.object
+    // is not a duplicate-mount signal.
+    if (status_.mounts != 1 || !first_closed_) {
         return restoreGate(UnexpectedState);
     }
 
@@ -735,6 +783,8 @@ Result GameArm::waitForProcess() {
         active_title_ = title;
     }
     status_.process_id = pid;
+    // Loader has made the process: its code mounts are done.
+    if (published_homebrew_program_) R_TRY(publishHomebrewProgram(0));
     if (boost_policy_pending_) {
         boost_policy_pending_ = false;
         cacheBoostedPolicy();
@@ -783,21 +833,27 @@ Result GameArm::capturePolicy() {
         NcmStorageId_SdCard,
         NcmStorageId_GameCard,
     };
+    const u8 attributes[] = {
+        ounce::game::NativeCodeAttributes,
+        ounce::game::Switch1CodeAttributes,
+    };
     for (u8 storage : storages) {
-        rc = readSignedPolicy(loader_root_, active_title_, storage,
-                              ounce::game::NativeCodeAttributes, &policy);
-        if (R_SUCCEEDED(rc)) {
-            rc = writeExeFsPackage(filesystem_root_, GameMainPath, GamePackageFile, policy, true);
+        for (u8 attr : attributes) {
+            rc = readSignedPolicy(loader_root_, active_title_, storage, attr, &policy);
             if (R_SUCCEEDED(rc)) {
-                rc = saveSignedPolicy(filesystem_root_, GamePolicyPath, policy);
-            }
-            if (R_SUCCEEDED(rc)) {
-                policy_ready_ = true;
-                active_storage_ = storage;
-                trace_.write(GameTracePoint_PolicyCaptured, 0, storage);
-                break;
+                rc = writeExeFsPackage(filesystem_root_, GameMainPath, GamePackageFile, policy, true);
+                if (R_SUCCEEDED(rc)) {
+                    rc = saveSignedPolicy(filesystem_root_, GamePolicyPath, policy);
+                }
+                if (R_SUCCEEDED(rc)) {
+                    policy_ready_ = true;
+                    active_storage_ = storage;
+                    trace_.write(GameTracePoint_PolicyCaptured, 0, storage);
+                    break;
+                }
             }
         }
+        if (policy_ready_) break;
     }
     if (policy_ready_ || capture_attempts_ >= CaptureAttempts) {
         if (!policy_ready_) {
@@ -936,6 +992,7 @@ Result GameArm::pollSwitch1Refusal() {
 }
 
 void GameArm::endLaunch() {
+    if (published_homebrew_program_) (void)publishHomebrewProgram(0);
     if (policy_package_) policy_package_->close();
     policy_package_.reset();
     boost_policy_pending_ = false;

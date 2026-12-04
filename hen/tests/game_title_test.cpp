@@ -45,8 +45,8 @@ constexpr Mount Mounts[] = {
     {0x0100000000001000ull, 0, false, "Switch 1 system program"},
     {0x0200000000000000ull, 0, false, "above the Switch 1 range"},
     {0x00ffffffffffffffull, 0, false, "below the Switch 1 range"},
-    {0x0100000000100000ull, 1, false, "Switch 1 application with native attributes"},
-    {0x0100000000100000ull, 2, false, "Switch 1 application, other attributes"},
+    {0x0100000000100000ull, 1, true, "Switch 1 application with native attributes (Switch 2 Edition)"},
+    {0x0100000000100000ull, 2, true, "Switch 1 application, other attributes"},
     {0x0400000000001000ull, 0, false, "native system program without attributes"},
     {0, 0, false, "program 0 without attributes"},
 };

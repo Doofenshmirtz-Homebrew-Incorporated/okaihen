@@ -88,6 +88,7 @@ class GameArm {
     void resetAfterFault();
     Result recoverFault();
     Result publishCodeFsDonor(u64 object);
+    Result publishHomebrewProgram(u64 program_id);
     Result restoreGate(Result result, State on_success = State::WaitProcess);
     void resumeAfterRestore(State target);
     Result inspectGameRequest(const u8 request[ounce::LoaderRequestSize], bool& game_mount,
@@ -108,6 +109,7 @@ class GameArm {
     Handle loader_root_ = INVALID_HANDLE;
     u64 layeredfs_binding_table_ = 0;
     u64 published_donor_object_ = 0;
+    u64 published_homebrew_program_ = 0;
     ounce::DomainMountConfig current_mount_ = {};
     std::optional<GameMemory> memory_;
     std::optional<GamePackage> policy_package_;

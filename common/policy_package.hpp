@@ -28,7 +28,7 @@ Result saveSignedPolicy(Handle fs_root, const char* path, const SignedPolicy& po
 /// system/applet pool).
 Result writeExeFsPackage(Handle fs_root, const char* executable_path,
                          const char* package_path, const SignedPolicy& policy,
-                         bool boost_meta = false);
+                         bool boost_meta = true);
 
 // Build a policy-only PFS0 containing /main.npdm with unsigned META
 // system_resource_size (+0x14) raised to at least min_sysres (leaving ACI0 and
