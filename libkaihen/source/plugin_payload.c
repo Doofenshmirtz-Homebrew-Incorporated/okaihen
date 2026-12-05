@@ -118,6 +118,10 @@ Result kaihenPayloadUnload(KaihenPayload *payload) {
     /* The payload's registered teardown MUST have returned already: this
      * host thread must not execute mapped payload code afterwards. */
     const Result rc = ldrRoUnloadNro(payload->base);
+    /* While the image stays mapped, RO owns its source pages: returning them
+     * to the heap would corrupt it. Keep the payload loaded instead. */
+    if (R_FAILED(rc))
+        return rc;
     free(payload->nro_buffer);
     free(payload->bss_buffer);
     memset(payload, 0, sizeof(*payload));

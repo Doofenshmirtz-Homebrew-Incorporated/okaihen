@@ -5,6 +5,7 @@ kaiHEN改変 is a homebrew environment and minimal custom firmware for Switch 2.
 ## Warning
 
 It's still a work in progress, and might have bugs.
+This is also a bleeding-edge/test build for me to try out dumb shit.
 
 We allow full access to the system, including the system NAND. A malicious
 homebrew might write to your Switch 2 and brick it forever, so be warned.

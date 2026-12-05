@@ -302,6 +302,13 @@ typedef struct {
     bool has_romfs;
     u32 dlc_dir_idx;
     bool has_dlc;
+
+    // The last compressed file that a partial read decompressed, keyed by
+    // its data offset, so a streamed file is decompressed once.
+    NupSpinLock cache_lock;
+    u64 cache_key;
+    u64 cache_size;
+    u8* cache_buf;
 } NupArchive;
 
 const char* nupLastProbeError(void);

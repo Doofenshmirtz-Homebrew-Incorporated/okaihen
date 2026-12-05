@@ -75,7 +75,8 @@ KaihenPayloadEntry kaihenPayloadEntry(const KaihenPayload *payload);
 Result kaihenPayloadCall(KaihenPayload *payload, KaihenPayloadHost *host);
 
 /// Unmaps the payload. The host MUST have called the payload's registered
-/// teardown and observed its return before this. Frees the buffers.
+/// teardown and observed its return before this. Frees the buffers. When RO
+/// cannot unmap it, the payload stays loaded and keeps its buffers.
 Result kaihenPayloadUnload(KaihenPayload *payload);
 
 #ifdef __cplusplus

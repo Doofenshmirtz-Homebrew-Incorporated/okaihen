@@ -224,6 +224,10 @@ static Result load_one_nso(NupArchive* nup, const NupFileInfo* fi, u32 index, Lo
 
     if (tm != 0 || rm == 0 || dm <= rm || (rm & 0xfff) || (dm & 0xfff))
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    // Each segment is written at its memory offset with its decompressed
+    // size; it must fit before the next segment starts.
+    if (ts > rm || rs > dm - rm)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
 
     const u64 text_seg_sz = rm;
     const u64 ro_seg_sz = dm - rm;

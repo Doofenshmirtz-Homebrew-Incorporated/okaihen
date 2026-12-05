@@ -332,13 +332,20 @@ Result nupOpenFull(NupArchive* nup, FsFileSystem* sd, const char* path) {
     memcpy(&nup->str_off, nup->toc_buf + 0x18, 8);
     memcpy(&nup->str_size, nup->toc_buf + 0x20, 8);
 
+    // The counts are bounded by the TOC size first, so the offsets below
+    // cannot overflow.
+    if (nup->part_count == 0 || nup->part_count > 128 || nup->dir_count < 2 ||
+        nup->dir_count > nup->toc_size / sizeof(NupDirEntry) ||
+        nup->file_count > nup->toc_size / sizeof(NupFileEntry) ||
+        nup->str_off > nup->toc_size ||
+        nup->str_size > nup->toc_size - nup->str_off) {
+        nupClose(nup);
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
     const u64 dir_rel = 0x30 + (u64)nup->part_count * sizeof(NupPartEntry);
     const u64 file_rel = dir_rel + nup->dir_count * sizeof(NupDirEntry);
     const u64 child_rel = file_rel + nup->file_count * sizeof(NupFileEntry);
-    if (nup->part_count == 0 || nup->part_count > 128 || nup->dir_count < 2 ||
-        nup->str_off > nup->toc_size ||
-        nup->str_size > nup->toc_size - nup->str_off ||
-        child_rel > nup->str_off) {
+    if (child_rel > nup->str_off) {
         nupClose(nup);
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     }
@@ -348,6 +355,26 @@ Result nupOpenFull(NupArchive* nup, FsFileSystem* sd, const char* path) {
     nup->files = (const NupFileEntry*)(nup->toc_buf + file_rel);
     nup->children = (const u32*)(nup->toc_buf + child_rel);
     nup->strings = (const char*)(nup->toc_buf + nup->str_off);
+
+    // Lookups index the child table and the string table with these fields
+    // directly; check every entry once here. Empty ranges are never read,
+    // so their offsets are not checked.
+    const u64 child_total = (nup->str_off - child_rel) / sizeof(u32);
+    for (u64 i = 0; i < nup->dir_count; i++) {
+        const NupDirEntry* d = &nup->dirs[i];
+        if ((d->child_count && (u64)d->first_child + d->child_count > child_total) ||
+            (d->name_len && (u64)d->name_off + d->name_len > nup->str_size)) {
+            nupClose(nup);
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        }
+    }
+    for (u64 i = 0; i < nup->file_count; i++) {
+        const NupFileEntry* f = &nup->files[i];
+        if (f->name_len && (u64)f->name_off + f->name_len > nup->str_size) {
+            nupClose(nup);
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        }
+    }
 
     nup->title_id = nup->parts[0].title_id;
     u32 best_pi = 0;
@@ -407,6 +434,9 @@ Result nupOpenFull(NupArchive* nup, FsFileSystem* sd, const char* path) {
 }
 
 void nupClose(NupArchive* nup) {
+    free(nup->cache_buf);
+    nup->cache_buf = NULL;
+    nup->cache_size = 0;
     if (nup->toc_buf) {
         free(nup->toc_buf);
         nup->toc_buf = NULL;
@@ -494,6 +524,61 @@ bool nupLookupRomfs(const NupArchive* nup, const char* rel_path,
     return nupLookupInDir(nup, nup->romfs_dir_idx, rel_path, out_is_dir, out_idx);
 }
 
+/// Reads @p wanted bytes at @p offset of a compressed file, whose range the
+/// caller has checked. A whole-file read decompresses into @p dst. A partial
+/// read decompresses the file once into the archive's cache and copies from
+/// it, so a file streamed in chunks is not decompressed again for each one.
+static Result read_compressed(NupArchive* nup, u64 data_off, u64 comp_size, u64 size,
+                              u64 offset, void* dst, size_t wanted) {
+    if (offset != 0 || wanted != size) {
+        nupSpinLock(&nup->cache_lock);
+        const bool hit = nup->cache_buf && nup->cache_key == data_off && nup->cache_size == size;
+        if (hit)
+            memcpy(dst, nup->cache_buf + offset, wanted);
+        nupSpinUnlock(&nup->cache_lock);
+        if (hit)
+            return 0;
+    }
+
+    u8* cbuf = (u8*)malloc((size_t)comp_size);
+    if (!cbuf)
+        return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    const Result rc = nupReadRaw(nup, data_off, cbuf, (size_t)comp_size);
+    if (R_FAILED(rc)) {
+        free(cbuf);
+        return rc;
+    }
+    if (offset == 0 && wanted == size) {
+        const bool ok = zbicDecompress(dst, (size_t)size, cbuf, (size_t)comp_size);
+        free(cbuf);
+        return ok ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
+    }
+
+    u8* ubuf = (u8*)malloc((size_t)size);
+    if (!ubuf) {
+        free(cbuf);
+        return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    }
+    const bool ok = zbicDecompress(ubuf, (size_t)size, cbuf, (size_t)comp_size);
+    free(cbuf);
+    if (!ok) {
+        free(ubuf);
+        return MAKERESULT(Module_Libnx, LibnxError_IoError);
+    }
+    memcpy(dst, ubuf + offset, wanted);
+
+    // Decompression ran unlocked; readers copy from the cache under the
+    // lock, so the buffer it replaces can be freed once swapped out.
+    nupSpinLock(&nup->cache_lock);
+    u8* old = nup->cache_buf;
+    nup->cache_buf = ubuf;
+    nup->cache_key = data_off;
+    nup->cache_size = size;
+    nupSpinUnlock(&nup->cache_lock);
+    free(old);
+    return 0;
+}
+
 Result nupReadFile(NupArchive* nup, u32 file_idx, s64 offset, void* dst,
                    size_t size, size_t* out_read) {
     if (out_read)
@@ -509,26 +594,10 @@ Result nupReadFile(NupArchive* nup, u32 file_idx, s64 offset, void* dst,
     u64 wanted = (u64)size < avail ? (u64)size : avail;
 
     if (fe->codec == 1 && fe->comp_size > 0) {
-        u8* cbuf = (u8*)malloc((size_t)fe->comp_size);
-        if (!cbuf) return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
-        Result rc = nupReadRaw(nup, fe->data_off, cbuf, (size_t)fe->comp_size);
-        if (R_FAILED(rc)) { free(cbuf); return rc; }
-        if (offset == 0 && wanted == fe->size) {
-            const bool ok = zbicDecompress(dst, (size_t)fe->size, cbuf, (size_t)fe->comp_size);
-            free(cbuf);
-            if (!ok) return MAKERESULT(Module_Libnx, LibnxError_IoError);
-            if (out_read) *out_read = (size_t)wanted;
-            return 0;
-        }
-        u8* ubuf = (u8*)malloc((size_t)fe->size);
-        if (!ubuf) { free(cbuf); return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory); }
-        const bool ok = zbicDecompress(ubuf, (size_t)fe->size, cbuf, (size_t)fe->comp_size);
-        free(cbuf);
-        if (!ok) { free(ubuf); return MAKERESULT(Module_Libnx, LibnxError_IoError); }
-        memcpy(dst, ubuf + offset, (size_t)wanted);
-        free(ubuf);
-        if (out_read) *out_read = (size_t)wanted;
-        return 0;
+        const Result rc = read_compressed(nup, fe->data_off, fe->comp_size, fe->size,
+                                          (u64)offset, dst, (size_t)wanted);
+        if (R_SUCCEEDED(rc) && out_read) *out_read = (size_t)wanted;
+        return rc;
     }
 
     nupSpinLock(&nup->io_lock);
@@ -669,25 +738,9 @@ Result nupReadExefs(NupArchive* nup, const NupFileInfo* fi, u64 offset, void* ds
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     if (!nup->is_raw) {
         if (fi->codec == 1 && fi->comp_size > 0) {
-            if (offset + size > fi->size)
+            if (offset > fi->size || size > fi->size - offset)
                 return MAKERESULT(Module_Libnx, LibnxError_BadInput);
-            u8* cbuf = (u8*)malloc((size_t)fi->comp_size);
-            if (!cbuf) return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
-            Result rc = nupReadRaw(nup, fi->offset, cbuf, (size_t)fi->comp_size);
-            if (R_FAILED(rc)) { free(cbuf); return rc; }
-            if (offset == 0 && size == fi->size) {
-                const bool ok = zbicDecompress(dst, (size_t)fi->size, cbuf, (size_t)fi->comp_size);
-                free(cbuf);
-                return ok ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
-            }
-            u8* ubuf = (u8*)malloc((size_t)fi->size);
-            if (!ubuf) { free(cbuf); return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory); }
-            const bool ok = zbicDecompress(ubuf, (size_t)fi->size, cbuf, (size_t)fi->comp_size);
-            free(cbuf);
-            if (!ok) { free(ubuf); return MAKERESULT(Module_Libnx, LibnxError_IoError); }
-            memcpy(dst, ubuf + offset, size);
-            free(ubuf);
-            return 0;
+            return read_compressed(nup, fi->offset, fi->comp_size, fi->size, offset, dst, size);
         }
         return nupReadRaw(nup, fi->offset + offset, dst, size);
     }

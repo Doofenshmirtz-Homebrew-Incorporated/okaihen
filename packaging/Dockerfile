@@ -5,7 +5,7 @@
 #   docker build -f packaging/Dockerfile --build-arg VERSION=20261118 --output out .
 # writes out/libkaihen-20261118-1-any.pkg.tar.zst. The release workflow
 # publishes it with kaiHEN's zip.
-FROM docker.io/devkitpro/devkita64:20260219 AS build
+FROM docker.io/devkitpro/devkita64:latest AS build
 
 ARG VERSION
 # The libounce release that libkaihen builds against.
