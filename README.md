@@ -164,5 +164,7 @@ this exemption, or the permissive license of the part they change.
 
 Thanks to
 
+- [ouncebrew/kaihen](https://github.com/ouncebrew/kaihen) for upstream kaiHEN, HEN/RO hot-reload ([PR #65](https://github.com/ouncebrew/kaihen/pull/65)), and [kaihen-updater](https://github.com/ouncebrew/kaihen-updater).
+- [Malev0](https://github.com/Malev0) for live plugin start/stop/restart ([PR #63](https://github.com/ouncebrew/kaihen/pull/63)).
 - All kaiHEN改変 private beta testers.
 - r/switch2hacks discord for a place to do and share research.
