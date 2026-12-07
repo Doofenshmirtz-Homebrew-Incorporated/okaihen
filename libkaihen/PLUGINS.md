@@ -47,6 +47,32 @@ with `kaihenOpenHomebrewSession` and calls `henGetFilesystemProcess`.
 Startup gives HEN the handle after the plugins are ready, so the plugin asks
 again after NotInitialized, from a thread of its own or between requests.
 
+## Starting, stopping and restarting
+
+Homebrew does this with `henRunPluginAction`, and follows the action with
+`henGetPluginActionStatus`. Restart uses the `.nso` that is on the SD card at that
+moment. HEN checks the file and writes its package first, so an incomplete
+file leaves the old plugin running. Stopping lasts until the plugin is
+started again or the console restarts.
+
+Before HEN stops a plugin, it asks it to close. A plugin that has something
+to clean up, such as a patch or a setting, calls `pluginServiceAcceptExit`
+after `pluginServiceStart`, waits on the event, cleans up and returns from
+`main`. It can take as long as it needs. When it still runs after 5 seconds,
+the action ends with `KAIHEN_RESULT_PLUGIN_STILL_RUNNING` and the plugin goes
+on closing. The caller can repeat the action to wait 5 seconds more, force
+it, or leave it. `HenPluginAction_ForceStop` and `_ForceRestart` end a plugin
+at once and work at any time.
+
+HEN ends a plugin at once when it has no service or does not accept the
+request. A change that it made in another process can then outlast it.
+
+HEN and every plugin have the same program ID, so HEN ends a plugin by its
+process ID. The bootstrap tells HEN only about plugins with a service. HEN
+finds the others by their program ID and the order of `plugin-status.txt`.
+When one of those has exited before HEN looks, the rest are "unknown", and
+cannot be stopped or restarted until the console restarts.
+
 ## Optional IPC service
 
 The ordinary `pluginRuntimeInitialize(&ready)` path does not publish a

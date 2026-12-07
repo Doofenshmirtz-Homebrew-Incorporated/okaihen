@@ -76,6 +76,15 @@ version 14:
 | 31 `SendNotification` | posts a `HenNotification` to the home menu's `ovln` queue |
 | 32, 33 `GetNotificationSetting`, `SetNotificationSetting` | reads or persists `/kaihen/hen-settings.json` |
 | 34 `ProbeAdraw` | opens `adraw:a` and returns its applet-session result |
+| 100 `RunPluginAction` | nothing; HEN starts, stops or restarts a plugin |
+| 101 `GetPluginActionStatus` | the progress and result of the last plugin action |
+| 102 `GetRunningPluginName` | the running plugins, with or without IPC |
+| 103 `GetPluginProcess` | whether a plugin runs, and its process ID |
+| 105 `GetReloadStatus` | the progress and result of the last reload |
+| 106 `CancelReload` | nothing; withdraws a reload that still waits |
+| 107 `ReloadHenFromApplication` | a session with the new HEN, which replaces this one while the calling application stays open |
+
+A HEN without commands 100 to 103 or 105 to 107 answers `KAIHEN_RESULT_UNKNOWN_COMMAND`.
 
 The FS root is already initialized. libounce installs it as the `fsp-srv`
 override and clones it without sending `SetCurrentProcess`, which would
@@ -98,6 +107,33 @@ root as its `fsp-ldr` override, so `fsldrInitialize` and
 `SetCurrentProcess` on the override either: every clone shares the system
 Loader's object. A program without libounce's Switch 2 mark gets no
 override.
+
+## Reloading HEN
+
+HEN can replace itself without a restart of the console
+(`source/hen_reloader.cpp`). A homebrew app asks for it with
+`ReloadHenFromApplication` and stays open meanwhile. It must then close to
+the HOME Menu: hbmenu's sessions with the old HEN are gone.
+
+1. HEN starts the new HEN beside itself, as it starts a plugin, and copies it
+   every handle that the bootstrap gave. Up to here a failure ends the new
+   process and the old HEN goes on.
+2. With Loader's FS requests held, it removes LayeredFS's entry branches from
+   FS, waits until no FS worker is in the resident, and removes the rest. The
+   6 MiB that LayeredFS added to FS's heap stay, and the new HEN uses them
+   again, so FS does not grow with each reload.
+3. It stops the plugins, points RO at the new HEN and exits.
+4. The new HEN replaces RO (`source/ro_reloader.cpp`): it starts
+   `/kaihen/bin/ro/main` beside the running RO, ends that one, and connects to
+   the new one. Up to the old RO's end a failure leaves it running.
+5. It reads `kaihen.ini`, installs its own LayeredFS and starts
+   `/kaihen/plugins`.
+
+When LayeredFS cannot be removed completely, the new HEN runs without mods
+until the console restarts. `/kaihen/hen-reload.txt` has the last reload's
+result. The bootstrap only runs when the console starts, so there is nothing
+of it to reload. The first installation of a HEN that can reload needs a
+restart.
 
 ## SM proxy
 

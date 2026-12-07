@@ -8,6 +8,9 @@
 #include "settings.hpp"
 #include "sm_proxy.hpp"
 #include "layeredfs_controller.hpp"
+#include "plugin_launcher.hpp"
+#include "hen_reloader.hpp"
+#include "ro_reloader.hpp"
 #include "config.hpp"
 #include "../../libkaihen/source/cmif_server.hpp"
 
@@ -26,7 +29,7 @@ class HenServer {
     /// Registers mig:usr.
     Result initialize();
 
-    /// Serves requests until a kernel call fails.
+    /// Serves requests until a kernel call fails, or a new HEN takes over.
     Result run();
 
   private:
@@ -91,6 +94,20 @@ class HenServer {
         Handle control_session = INVALID_HANDLE;
     };
 
+    /// A plugin's process, whether or not the plugin has a service. The ID
+    /// is zero when findStartupPlugins could not tell which process it is.
+    struct PluginProcess {
+        HenPluginName name = {};
+        u64 process_id = 0;
+        /// It was asked to exit. Its service is no longer listed: a request
+        /// to a plugin that is closing could block HEN. The control session
+        /// is kept here until the process is gone.
+        bool closing = false;
+        Handle closing_control = INVALID_HANDLE;
+    };
+    /// As many as the bootstrap records in plugin-status.txt.
+    static constexpr u32 MaxPluginProcesses = 2 * HEN_MAX_PLUGINS;
+
     // The loop
     void collectWaits(WaitList& waits) const;
     void stepBetweenRequests();
@@ -120,6 +137,47 @@ class HenServer {
     void removePlugin(u32 index);
     void removeExitedPlugins();
 
+    // Plugin actions
+    void findStartupPlugins();
+    void addPluginProcess(const HenPluginName& name, u64 process_id);
+    void removePluginProcess(const HenPluginName& name);
+    PluginProcess* findPluginProcess(const HenPluginName& name);
+    Result requestPluginAction(const HenPluginActionRequest& request);
+    void stepPluginAction();
+    void beginPluginAction();
+    void finishPluginAction(const PluginLauncher::Outcome& outcome);
+    HenPluginActionStatus pluginActionStatus() const;
+
+    // HEN reloads, in the old HEN
+    Result requestReload();
+    Result requestReloadFromApplication(u32 index, Handle* out_client);
+    void closeReloadClient();
+    void stepReload();
+    Result beginReload();
+    Result openOwnSession(Handle* out_client);
+    /// PM may not answer while a plugin's launch or a reload holds Loader.
+    bool launchesProcess() const {
+        return launcher_.ownsGate() || reloader_.busy() || ro_reloader_.busy();
+    }
+    HenReloadStatus reloadStatus() const;
+    void writeReloadFile() const;
+
+    // HEN reloads, in the new HEN
+    Result prepareTakeover(const HenReloadBegin& begin);
+    Result adoptReloadClient(Handle session, Handle process);
+    Result finishTakeover(const HenReloadFinish& finish);
+    void stepTakeover();
+    void beginRoReload();
+    void stepRoReload();
+    /// The old RO is gone and the new one does not answer.
+    bool roLost() const {
+        return reload_status_.phase == HenReloadPhase_Failed &&
+            reload_status_.stage == HenReloadStage_ReplaceRo;
+    }
+    void continueTakeover();
+    void findReloadPlugins();
+    void stepReloadPlugins();
+
     Handle port_ = INVALID_HANDLE;
     Handle fs_root_ = INVALID_HANDLE;
     /// FS's SM session. Only the SM proxy uses it: programs get proxy
@@ -140,4 +198,39 @@ class HenServer {
     /// Borrows game_ and sm_proxy_, so it is declared after them. The adopt
     /// commands also lend it fs_root_ and sm_session_.
     LayeredFsController layeredfs_;
+    /// Borrows game_ and sm_proxy_ as well.
+    PluginLauncher launcher_;
+    PluginProcess processes_[MaxPluginProcesses] = {};
+    u32 process_count_ = 0;
+    bool startup_plugins_found_ = false;
+    HenPluginActionRequest action_ = {};
+    HenPluginActionStatus action_status_ = {};
+    u64 action_deadline_ = 0;
+    /// Borrows the members above it.
+    HenReloader reloader_;
+    RoReloader ro_reloader_;
+    RoReloader::Outcome ro_outcome_ = {};
+    HenReloadStatus reload_status_ = {};
+    u64 reload_next_check_ = 0;
+    bool exit_requested_ = false;
+    /// The application that stays open during the reload, or zero. The old
+    /// HEN also has the server end of its session with the new one, and the
+    /// index of its session with this one.
+    u64 reload_client_process_ = 0;
+    Handle reload_client_session_ = INVALID_HANDLE;
+    u32 reload_client_index_ = 0;
+    /// The HEN that this one replaces, until it has exited.
+    u64 old_hen_process_ = 0;
+    bool takeover_finished_ = false;
+    u64 takeover_deadline_ = 0;
+    /// The old HEN left nothing in FS that its RO still has to undo.
+    bool takeover_clean_ = false;
+    /// The plugins to start after a reload, or null.
+    HenPluginName* reload_plugins_ = nullptr;
+    u32 reload_plugin_count_ = 0;
+    u32 reload_plugin_next_ = 0;
+    u32 reload_plugin_attempts_ = 0;
+    bool reload_plugin_starting_ = false;
+    bool boot_guard_armed_ = false;
+    u64 boot_guard_clear_at_ = 0;
 };

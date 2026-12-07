@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <cstdio>
 #include <cstring>
+#include <new>
+#include <switch/arm/counter.h>
 #include "server.hpp"
+#include "plugin_image.hpp"
+#include "../../common/plugin_boot_guard.hpp"
+#include "../../common/sd_writer.hpp"
 
 namespace {
 
@@ -8,6 +14,30 @@ namespace {
 constexpr u32 MigrationServiceSpace = 1;
 /// How long the loop sleeps when no request is waiting.
 constexpr u64 IdleSleepNs = 1000000;
+/// How long a plugin action waits for a game launch or the installation of
+/// LayeredFS to finish.
+constexpr u64 ActionWaitNs = 10000000000;
+/// How many process IDs after HEN's own can belong to the plugins that the
+/// bootstrap started.
+constexpr u64 StartupProcessRange = 128;
+constexpr size_t PluginStatusCapacity = 4096;
+/// How often a waiting reload looks whether an application still runs, and a
+/// new HEN whether the old one does.
+constexpr u64 ReloadPollNs = 100000000;
+/// How long the new HEN lets the old one take to exit, and then how long it
+/// waits for LayeredFS before it starts the plugins.
+constexpr u64 TakeoverNs = 10000000000;
+/// How often a plugin's start is tried again while a game is being launched.
+constexpr u32 ReloadPluginAttempts = 30;
+/// What the last reload did, for the user.
+constexpr char ReloadFilePath[] = "/kaihen/hen-reload.txt";
+/// How long HEN must stay healthy before clearing the plugin boot guard.
+constexpr u64 BootGuardGraceNs = 10000000000ULL;
+
+bool validPluginName(const HenPluginName& name) {
+    return name.name[0] && std::memchr(name.name, '\0', sizeof(name.name)) &&
+        !std::strpbrk(name.name, "/\\:");
+}
 
 bool isRequest(u32 type) {
     return type == CmifCommandType_Request || type == CmifCommandType_RequestWithContext;
@@ -20,7 +50,10 @@ bool hasBuffers(const HipcMetadata& meta) {
 
 } // namespace
 
-HenServer::HenServer() : layeredfs_(game_, sm_proxy_) {}
+HenServer::HenServer()
+    : layeredfs_(game_, sm_proxy_), launcher_(game_, sm_proxy_),
+      reloader_(game_, sm_proxy_, layeredfs_, launcher_),
+      ro_reloader_(game_, sm_proxy_, launcher_) {}
 
 HenServer::~HenServer() {
     // The installation's SD filesystem and RO session came through the FS
@@ -41,6 +74,8 @@ HenServer::~HenServer() {
         ounce::closeHandle(&process);
     }
     ounce::closeHandle(&port_);
+    ounce::closeHandle(&reload_client_session_);
+    delete[] reload_plugins_;
     for (PluginRecord& plugin : plugins_) {
         ounce::closeHandle(&plugin.control_session);
     }
@@ -77,6 +112,9 @@ Result HenServer::run() {
         if (index < 0 || index >= waits.count) {
             if (rc == KERNELRESULT(TimedOut)) {
                 stepBetweenRequests();
+                if (exit_requested_) {
+                    return 0;
+                }
                 continue;
             }
             if (R_FAILED(rc)) {
@@ -125,9 +163,34 @@ void HenServer::collectWaits(WaitList& waits) const {
     }
 }
 
-/// Advances LayeredFS and game arming between incoming requests.
+/// Advances plugin actions, LayeredFS and game arming between incoming
+/// requests. An action that starts a plugin has the Loader gate and FS's
+/// memory to itself.
 void HenServer::stepBetweenRequests() {
-    if (layeredfs_.step()) {
+    stepReload();
+    if (ro_reloader_.busy() || roLost()) {
+        stepRoReload();
+        svcSleepThread(IdleSleepNs);
+        return;
+    }
+    if (old_hen_process_ || reloader_.busy() || exit_requested_) {
+        stepTakeover();
+        svcSleepThread(IdleSleepNs);
+        return;
+    }
+    if (!startup_plugins_found_ && game_.started()) {
+        findStartupPlugins();
+        boot_guard_armed_ = true;
+        boot_guard_clear_at_ = armGetSystemTick() + armNsToTicks(BootGuardGraceNs);
+    }
+    if (boot_guard_armed_ && !reload_plugins_ && !reloader_.busy() &&
+        armGetSystemTick() >= boot_guard_clear_at_) {
+        ounce::clearPluginBootGuard(fs_root_);
+        boot_guard_armed_ = false;
+    }
+    stepPluginAction();
+    stepReloadPlugins();
+    if (!launcher_.ownsGate() && layeredfs_.step()) {
         game_.step();
     }
     svcSleepThread(IdleSleepNs);
@@ -185,6 +248,11 @@ Handle& HenServer::sessionHandle(SessionRef session) {
 void HenServer::closeSession(SessionRef session) {
     ounce::closeHandle(&sessionHandle(session));
     if (session.kind == SessionKind::Homebrew) {
+        // The reloader's thread copies this one to the new HEN.
+        if (reloader_.busy() && reload_client_process_ &&
+            session.index == reload_client_index_) {
+            return;
+        }
         ounce::closeHandle(&homebrew_processes_[session.index]);
     }
 }
@@ -346,6 +414,26 @@ void HenServer::serveControlCommand(const ReceivedRequest& request, CommandReply
         if (!copies && fs_root_ != INVALID_HANDLE) {
             reply.result = cmifCloneCurrentObject(fs_root_, &reply.copy_handle);
             reply.close_copy_after_send = R_SUCCEEDED(reply.result);
+        }
+        break;
+    case HenControlCommand_BeginReload:
+        if (!copies && request.data_size >= sizeof(HenReloadBegin)) {
+            HenReloadBegin begin;
+            std::memcpy(&begin, request.data, sizeof(begin));
+            reply.result = prepareTakeover(begin);
+        }
+        break;
+    case HenControlCommand_AdoptReloadClient:
+        if (copies == 2) {
+            reply.result = adoptReloadClient(handles[0], handles[1]);
+            reply.keeps_request_handles = R_SUCCEEDED(reply.result);
+        }
+        break;
+    case HenControlCommand_FinishReload:
+        if (!copies && request.data_size >= sizeof(HenReloadFinish)) {
+            HenReloadFinish finish;
+            std::memcpy(&finish, request.data, sizeof(finish));
+            reply.result = finishTakeover(finish);
         }
         break;
     case HenControlCommand_GetLayeredFsStatus:
@@ -526,6 +614,74 @@ void HenServer::serveHomebrewCommand(const ReceivedRequest& request, u32 index,
         game_.armNextLaunch();
         reply.result = 0;
         break;
+    case HenHomebrewCommand_RunPluginAction: {
+        HenPluginActionRequest action;
+        if (request.data_size < sizeof(action)) {
+            break;
+        }
+        std::memcpy(&action, request.data, sizeof(action));
+        // After a reload HEN first starts the plugins itself.
+        reply.result = reload_plugins_ || reloader_.busy() ? KAIHEN_RESULT_PLUGIN_BUSY
+                                                           : requestPluginAction(action);
+        break;
+    }
+    case HenHomebrewCommand_GetPluginActionStatus:
+        reply.result = 0;
+        reply.setData(pluginActionStatus());
+        break;
+    case HenHomebrewCommand_GetRunningPluginName: {
+        u32 process = 0;
+        if (request.data_size < sizeof(process)) {
+            break;
+        }
+        std::memcpy(&process, request.data, sizeof(process));
+        if (!process) {
+            removeExitedPlugins();
+        }
+        if (process >= process_count_) {
+            reply.result = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+            break;
+        }
+        reply.result = 0;
+        reply.setData(processes_[process].name);
+        break;
+    }
+    case HenHomebrewCommand_GetPluginProcess: {
+        HenPluginName name;
+        if (request.data_size < sizeof(name)) {
+            break;
+        }
+        std::memcpy(&name, request.data, sizeof(name));
+        if (!validPluginName(name)) {
+            break;
+        }
+        const PluginProcess* process = findPluginProcess(name);
+        HenPluginProcess state = {};
+        if (process) {
+            state.process_id = process->process_id;
+            state.state = !process->process_id ? HenPluginState_Unknown :
+                process->closing ? HenPluginState_Closing : HenPluginState_Running;
+        }
+        reply.result = 0;
+        reply.setData(state);
+        break;
+    }
+    case HenHomebrewCommand_GetReloadStatus:
+        reply.result = 0;
+        reply.setData(reloadStatus());
+        break;
+    case HenHomebrewCommand_CancelReload:
+        reply.result = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+        if (reload_status_.phase == HenReloadPhase_Waiting) {
+            reload_status_.phase = HenReloadPhase_None;
+            closeReloadClient();
+            reply.result = 0;
+        }
+        break;
+    case HenHomebrewCommand_ReloadHenFromApplication:
+        reply.result = requestReloadFromApplication(index, &reply.copy_handle);
+        reply.close_copy_after_send = R_SUCCEEDED(reply.result);
+        break;
     default:
         reply.result = KAIHEN_RESULT_UNKNOWN_COMMAND;
         break;
@@ -581,6 +737,7 @@ Result HenServer::adoptFilesystemRoot(Handle copied_root) {
     // startup.
     settings_.load(fs_root_);
     layeredfs_.setFilesystemRoot(fs_root_);
+    launcher_.setFilesystemRoot(fs_root_);
 
     // The configuration is read once, before game arming and LayeredFS
     // start. A file that cannot be read leaves the defaults.
@@ -599,6 +756,7 @@ Result HenServer::adoptServiceManager(Handle copied_session) {
     sm_session_ = copied_session;
     sm_proxy_.setMaster(sm_session_);
     layeredfs_.setServiceManager(sm_session_);
+    launcher_.setServiceManager(sm_session_);
     // Launch toast: post a native overlay notification as soon as HEN owns
     // the FS SM session. The operation is a fixed system message; a failed
     // send must not stop HEN startup.
@@ -650,7 +808,8 @@ Result HenServer::adoptPlugin(const HenPluginRecord& plugin, Handle control_sess
 /// that pm:dmnt currently reports. The IPC reply makes the caller's COPY.
 Result HenServer::getCurrentGameProcessHandle(Handle* out_process) {
     *out_process = INVALID_HANDLE;
-    if (!serviceIsActive(pmdmntGetServiceSession())) {
+    // PM may not answer while a plugin's launch holds Loader.
+    if (!serviceIsActive(pmdmntGetServiceSession()) || launchesProcess()) {
         return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
     }
 
@@ -692,6 +851,10 @@ Result HenServer::openPlugin(const HenPluginName& name, Handle* out_session) {
     if (!std::memchr(name.name, '\0', sizeof(name.name))) {
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     }
+    // A reload stops the plugins and uses their control sessions.
+    if (reloader_.busy()) {
+        return KAIHEN_RESULT_PLUGIN_BUSY;
+    }
     for (u32 index = 0; index < plugin_count_; index++) {
         if (std::strcmp(plugins_[index].name.name, name.name)) {
             continue;
@@ -731,7 +894,7 @@ Result HenServer::openPlugin(const HenPluginName& name, Handle* out_session) {
 }
 
 void HenServer::removePlugin(u32 index) {
-    svcCloseHandle(plugins_[index].control_session);
+    ounce::closeHandle(&plugins_[index].control_session);
     plugin_count_--;
     for (u32 next = index; next < plugin_count_; next++) {
         plugins_[next] = plugins_[next + 1];
@@ -743,9 +906,649 @@ void HenServer::removePlugin(u32 index) {
 /// count is returned and before a plugin is opened, so a list read between
 /// the two can still name a plugin that exits in the meantime.
 void HenServer::removeExitedPlugins() {
+    // PM may not answer while a launch holds Loader. The list is then
+    // brought up to date by a later request.
+    if (launchesProcess() || game_.holdsLoader()) {
+        return;
+    }
     for (u32 index = plugin_count_; index > 0; index--) {
         if (!game_.processExists(plugins_[index - 1].process_id)) {
             removePlugin(index - 1);
         }
     }
+    for (u32 index = process_count_; index > 0; index--) {
+        const PluginProcess process = processes_[index - 1];
+        if (process.process_id && !game_.processExists(process.process_id)) {
+            removePluginProcess(process.name);
+        }
+    }
+}
+
+//-----------------------------------------------------------------------------
+// Plugin actions
+//-----------------------------------------------------------------------------
+
+void HenServer::addPluginProcess(const HenPluginName& name, u64 process_id) {
+    if (process_count_ < MaxPluginProcesses) {
+        PluginProcess& process = processes_[process_count_++];
+        process = {};
+        process.name = name;
+        process.process_id = process_id;
+    }
+}
+
+void HenServer::removePluginProcess(const HenPluginName& name) {
+    PluginProcess* process = findPluginProcess(name);
+    if (!process) {
+        return;
+    }
+    ounce::closeHandle(&process->closing_control);
+    const u32 index = static_cast<u32>(process - processes_);
+    process_count_--;
+    for (u32 next = index; next < process_count_; next++) {
+        processes_[next] = processes_[next + 1];
+    }
+    processes_[process_count_] = {};
+}
+
+HenServer::PluginProcess* HenServer::findPluginProcess(const HenPluginName& name) {
+    for (u32 index = 0; index < process_count_; index++) {
+        if (!std::strcmp(processes_[index].name.name, name.name)) {
+            return &processes_[index];
+        }
+    }
+    return nullptr;
+}
+
+/// Finds the processes of the plugins that the bootstrap started. It told
+/// HEN only about those with a service. The others have HEN's program ID and
+/// process IDs after HEN's, in the order of plugin-status.txt. When some have
+/// exited already, the order does not say which are left: their IDs stay zero.
+void HenServer::findStartupPlugins() {
+    startup_plugins_found_ = true;
+    for (u32 index = 0; index < plugin_count_; index++) {
+        addPluginProcess(plugins_[index].name, plugins_[index].process_id);
+    }
+
+    u64 own_program = 0;
+    if (R_FAILED(svcGetInfo(&own_program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0))) {
+        return;
+    }
+    u64 found[MaxPluginProcesses];
+    u32 found_count = 0;
+    for (u64 id = status_.process_id + 1;
+         id <= status_.process_id + StartupProcessRange && found_count < MaxPluginProcesses; id++) {
+        bool listed = false;
+        for (u32 index = 0; index < plugin_count_; index++) {
+            listed = listed || plugins_[index].process_id == id;
+        }
+        u64 program = 0;
+        if (!listed && game_.processExists(id) &&
+            R_SUCCEEDED(pmdmntGetProgramId(&program, id)) && program == own_program) {
+            found[found_count++] = id;
+        }
+    }
+    if (!found_count) {
+        return;
+    }
+
+    char* text = new (std::nothrow) char[PluginStatusCapacity];
+    if (!text) {
+        return;
+    }
+    SdReader reader;
+    u64 size = 0;
+    u64 count = 0;
+    if (R_SUCCEEDED(reader.begin(fs_root_, "/kaihen/plugin-status.txt", &size)) &&
+        R_FAILED(reader.read(text, PluginStatusCapacity, &count))) {
+        count = 0;
+    }
+    const u32 first = process_count_;
+    const char* cursor = text;
+    HenPluginName name = {};
+    while (ounce::nextStartedPlugin(&cursor, text + count, name.name, sizeof(name.name))) {
+        if (!findPluginProcess(name)) {
+            addPluginProcess(name, 0);
+        }
+    }
+    delete[] text;
+    if (process_count_ - first == found_count) {
+        for (u32 index = 0; index < found_count; index++) {
+            processes_[first + index].process_id = found[index];
+        }
+    }
+}
+
+Result HenServer::requestPluginAction(const HenPluginActionRequest& request) {
+    if (!validPluginName(request.name) || request.action < HenPluginAction_Start ||
+        request.action > HenPluginAction_ForceRestart || !std::strcmp(request.name.name, "layeredfs")) {
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    if (!startup_plugins_found_) {
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    }
+    if (launcher_.busy() || action_status_.phase == HenPluginActionPhase_Waiting) {
+        return KAIHEN_RESULT_PLUGIN_BUSY;
+    }
+    removeExitedPlugins();
+    const PluginProcess* process = findPluginProcess(request.name);
+    if (process && !process->process_id) {
+        return KAIHEN_RESULT_PLUGIN_UNKNOWN;
+    }
+    if (request.action == HenPluginAction_Start && process) {
+        return MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
+    }
+    const bool starts = PluginLauncher::startsPlugin(request.action);
+    if (!starts && !process) {
+        return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    }
+    if (starts && !process && process_count_ == MaxPluginProcesses) {
+        return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    }
+    action_ = request;
+    action_status_ = {};
+    action_status_.phase = HenPluginActionPhase_Waiting;
+    action_deadline_ = armGetSystemTick() + armNsToTicks(ActionWaitNs);
+    return 0;
+}
+
+HenPluginActionStatus HenServer::pluginActionStatus() const {
+    HenPluginActionStatus status = action_status_;
+    if (launcher_.busy()) {
+        status.stage = launcher_.stage();
+    }
+    return status;
+}
+
+void HenServer::stepPluginAction() {
+    PluginLauncher::Outcome outcome;
+    if (launcher_.takeOutcome(&outcome)) {
+        finishPluginAction(outcome);
+        return;
+    }
+    if (action_status_.phase != HenPluginActionPhase_Waiting) {
+        return;
+    }
+    // Stopping needs no Loader gate.
+    if (!PluginLauncher::startsPlugin(action_.action) ||
+        (game_.gateIsFree() && layeredfs_.canPause())) {
+        beginPluginAction();
+    } else if (armGetSystemTick() >= action_deadline_) {
+        action_status_.phase = HenPluginActionPhase_Finished;
+        action_status_.result = KAIHEN_RESULT_PLUGIN_BUSY;
+    }
+}
+
+/// Takes the plugin out of the service list, so that nothing opens it while
+/// it stops, and starts the action's thread.
+void HenServer::beginPluginAction() {
+    PluginLauncher::Request request = {};
+    request.name = action_.name;
+    request.action = static_cast<HenPluginAction>(action_.action);
+    request.old_control = INVALID_HANDLE;
+    if (PluginProcess* process = findPluginProcess(action_.name)) {
+        request.old_process = process->process_id;
+        request.old_closing = process->closing;
+        request.old_control = process->closing_control;
+        process->closing_control = INVALID_HANDLE;
+    }
+    for (u32 index = 0; index < plugin_count_; index++) {
+        if (!std::strcmp(plugins_[index].name.name, action_.name.name)) {
+            request.old_control = plugins_[index].control_session;
+            plugins_[index].control_session = INVALID_HANDLE;
+            removePlugin(index);
+            break;
+        }
+    }
+    action_status_.phase = HenPluginActionPhase_Running;
+    const Result rc = launcher_.begin(request);
+    if (R_FAILED(rc)) {
+        PluginLauncher::Outcome outcome = {};
+        outcome.request = request;
+        outcome.result = rc;
+        outcome.new_control = INVALID_HANDLE;
+        finishPluginAction(outcome);
+    }
+}
+
+void HenServer::finishPluginAction(const PluginLauncher::Outcome& outcome) {
+    const PluginLauncher::Request& request = outcome.request;
+    if (outcome.stopped) {
+        removePluginProcess(request.name);
+    } else if (outcome.closing || request.old_closing) {
+        Handle control = request.old_control;
+        if (PluginProcess* process = findPluginProcess(request.name)) {
+            process->closing = true;
+            process->closing_control = control;
+        } else {
+            ounce::closeHandle(&control);
+        }
+    } else if (request.old_control != INVALID_HANDLE) {
+        // The old process still runs: list its service again.
+        if (R_FAILED(adoptPlugin({request.name, request.old_process}, request.old_control))) {
+            svcCloseHandle(request.old_control);
+        }
+    }
+
+    u32 state = HenPluginOutcome_None;
+    if (outcome.new_process) {
+        addPluginProcess(request.name, outcome.new_process);
+        state = outcome.ready ? HenPluginOutcome_Running : HenPluginOutcome_NotReady;
+        if (outcome.new_control != INVALID_HANDLE) {
+            state = HenPluginOutcome_Published;
+            if (R_FAILED(adoptPlugin({request.name, outcome.new_process}, outcome.new_control))) {
+                svcCloseHandle(outcome.new_control);
+                state = HenPluginOutcome_TooManyServices;
+            }
+        }
+    } else if (outcome.stopped) {
+        state = HenPluginOutcome_Stopped;
+    }
+    action_status_.phase = HenPluginActionPhase_Finished;
+    action_status_.stage = launcher_.stage();
+    action_status_.result = outcome.result;
+    action_status_.outcome = state;
+    action_status_.process_id = outcome.new_process;
+}
+
+//-----------------------------------------------------------------------------
+// HEN reloads: the old HEN
+//-----------------------------------------------------------------------------
+
+Result HenServer::requestReload() {
+    if (!startup_plugins_found_) {
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    }
+    if (reloader_.busy() || reload_plugins_ || reload_status_.phase == HenReloadPhase_Waiting) {
+        return KAIHEN_RESULT_PLUGIN_BUSY;
+    }
+    // Neither recovers: the reload would wait for ever.
+    if (layeredfs_.status().phase == HenLayeredFsPhase_Unsafe ||
+        game_.status().phase == HenGamePhase_Fault) {
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    // The application of the reload that started this HEN no longer counts.
+    closeReloadClient();
+    reload_status_.phase = HenReloadPhase_Waiting;
+    reload_status_.stage = HenReloadStage_None;
+    reload_status_.result = 0;
+    reload_next_check_ = 0;
+    return 0;
+}
+
+Result HenServer::requestReloadFromApplication(u32 index, Handle* out_client) {
+    u64 process = 0;
+    Result rc = svcGetProcessId(&process, homebrew_processes_[index]);
+    if (R_SUCCEEDED(rc)) {
+        rc = requestReload();
+    }
+    if (R_SUCCEEDED(rc)) {
+        rc = svcCreateSession(&reload_client_session_, out_client, 0, 0);
+        if (R_FAILED(rc)) {
+            reload_client_session_ = INVALID_HANDLE;
+            *out_client = INVALID_HANDLE;
+            reload_status_.phase = HenReloadPhase_None;
+        } else {
+            reload_client_process_ = process;
+            reload_client_index_ = index;
+        }
+    }
+    return rc;
+}
+
+void HenServer::closeReloadClient() {
+    ounce::closeHandle(&reload_client_session_);
+    reload_client_process_ = 0;
+}
+
+HenReloadStatus HenServer::reloadStatus() const {
+    HenReloadStatus status = reload_status_;
+    if (reloader_.busy()) {
+        status.stage = reloader_.stage();
+    }
+    return status;
+}
+
+/// Begins a waiting reload once nothing uses the Loader gate, LayeredFS has
+/// no launch to finish, and no application but the one that asked for it runs.
+void HenServer::stepReload() {
+    Result result = 0;
+    bool replaced = false;
+    if (reloader_.takeOutcome(&result, &replaced)) {
+        reload_status_.stage = reloader_.stage();
+        reload_status_.result = result;
+        if (replaced) {
+            // The new HEN writes the report.
+            exit_requested_ = true;
+        } else {
+            reload_status_.phase = HenReloadPhase_Failed;
+            closeReloadClient();
+            writeReloadFile();
+        }
+        return;
+    }
+    if (reload_status_.phase != HenReloadPhase_Waiting || reloader_.busy()) {
+        return;
+    }
+    const u64 now = armGetSystemTick();
+    if (now < reload_next_check_) {
+        return;
+    }
+    reload_next_check_ = now + armNsToTicks(ReloadPollNs);
+    if (launcher_.busy() || action_status_.phase == HenPluginActionPhase_Waiting ||
+        !game_.gateIsFree() || !layeredfs_.canRemove() ||
+        otherApplicationRuns(reload_client_process_) || !game_.releasePackage()) {
+        return;
+    }
+    reload_status_.phase = HenReloadPhase_Running;
+    result = beginReload();
+    if (R_FAILED(result)) {
+        reload_status_.phase = HenReloadPhase_Failed;
+        reload_status_.result = result;
+        closeReloadClient();
+        writeReloadFile();
+    }
+}
+
+Result HenServer::beginReload() {
+    HenReloader::Request request = {};
+    request.fs_root = fs_root_;
+    request.sm_session = sm_session_;
+    request.own_process = status_.process_id;
+    request.reload_count = reload_status_.reload_count + 1;
+    request.client_process = reload_client_process_;
+    request.client_session = reload_client_session_;
+    request.client_process_handle = homebrew_processes_[reload_client_index_];
+    static_assert(sizeof(request.plugins) / sizeof(request.plugins[0]) == MaxPluginProcesses);
+    for (u32 index = 0; index < process_count_; index++) {
+        const PluginProcess& process = processes_[index];
+        PluginLauncher::RunningPlugin& plugin = request.plugins[request.plugin_count++];
+        plugin = {process.process_id, INVALID_HANDLE, process.closing};
+        for (u32 listed = 0; listed < plugin_count_; listed++) {
+            if (plugins_[listed].process_id == process.process_id) {
+                plugin.control = plugins_[listed].control_session;
+            }
+        }
+    }
+    const Result rc = openOwnSession(&request.own_session);
+    return R_FAILED(rc) ? rc : reloader_.begin(request);
+}
+
+/// Opens a control session with this HEN, for RO.
+Result HenServer::openOwnSession(Handle* out_client) {
+    for (Handle& available : sessions_) {
+        if (available != INVALID_HANDLE) {
+            continue;
+        }
+        const Result rc = svcCreateSession(&available, out_client, 0, 0);
+        if (R_FAILED(rc)) {
+            available = INVALID_HANDLE;
+        }
+        return rc;
+    }
+    return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+}
+
+/// Writes what the last reload did. HEN does not depend on it.
+void HenServer::writeReloadFile() const {
+    char text[320];
+    int length = 0;
+    const HenReloadStatus& status = reload_status_;
+    if (status.phase == HenReloadPhase_Failed && status.stage == HenReloadStage_ReplaceRo) {
+        length = std::snprintf(text, sizeof(text),
+            "HEN was reloaded, but the new RO does not answer (result 0x%x). Restart the "
+            "console.\n", static_cast<unsigned>(status.result));
+    } else if (status.phase == HenReloadPhase_Failed) {
+        const char* reason = "";
+        if (status.stage == HenReloadStage_CheckRo) {
+            reason = " The running RO is too old: restart the console once.";
+        } else if (status.result == KAIHEN_RESULT_BAD_PLUGIN_FILE) {
+            reason = " /kaihen/bin/hen/main is damaged or not fully copied.";
+        } else if (status.result == KAIHEN_RESULT_UNKNOWN_COMMAND) {
+            reason = " The HEN on the SD card is too old to be reloaded into.";
+        } else if (status.result == KAIHEN_RESULT_PLUGIN_BUSY) {
+            reason = " A game was started, or a program was still loading.";
+        }
+        char detail[128] = "";
+        if (status.stage == HenReloadStage_LayeredFs &&
+            status.result == KAIHEN_RESULT_PLUGIN_BUSY) {
+            u32 slots = 0, dirs = 0, files = 0;
+            layeredfs_.lastBusyMask(&slots, &dirs, &files);
+            std::snprintf(detail, sizeof(detail),
+                " [slots=0x%x dirs=0x%x files=0x%x]",
+                slots, dirs, files);
+        }
+        length = std::snprintf(text, sizeof(text),
+            "Reload failed in step %u (result 0x%x). The old HEN is still running.%s%s\n",
+            static_cast<unsigned>(status.stage), static_cast<unsigned>(status.result),
+            reason, detail);
+    } else {
+        length = std::snprintf(text, sizeof(text),
+            "HEN was reloaded (%u since the console started, result 0x%x).\n"
+            "RO: %s\nPlugins started: %u, failed: %u\nLayeredFS: %s\n",
+            static_cast<unsigned>(status.reload_count), static_cast<unsigned>(status.result),
+            ro_outcome_.new_process ? "replaced" : "not replaced",
+            static_cast<unsigned>(status.plugins_started),
+            static_cast<unsigned>(status.plugins_failed),
+            layeredfs_.status().phase == HenLayeredFsPhase_Ready ? "on" :
+                "off, see /kaihen/layeredfs/status.txt");
+    }
+    if (length <= 0) {
+        return;
+    }
+    const size_t size = static_cast<size_t>(length) < sizeof(text) ? static_cast<size_t>(length)
+                                                                    : sizeof(text) - 1;
+    SdWriter writer;
+    if (R_SUCCEEDED(writer.begin(fs_root_, ReloadFilePath, size)) &&
+        R_SUCCEEDED(writer.write(text, size))) {
+        writer.finish();
+    }
+}
+
+//-----------------------------------------------------------------------------
+// HEN reloads: the new HEN
+//-----------------------------------------------------------------------------
+
+/// A failure leaves the old RO running, and the reload goes on.
+void HenServer::beginRoReload() {
+    reload_status_.stage = HenReloadStage_ReplaceRo;
+    Handle session = INVALID_HANDLE;
+    Result rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    if (takeover_clean_) {
+        rc = openOwnSession(&session);
+    }
+    if (R_SUCCEEDED(rc)) {
+        rc = ro_reloader_.begin(status_.process_id, session);
+    }
+    if (R_FAILED(rc)) {
+        ro_outcome_ = {};
+        ro_outcome_.result = rc;
+        continueTakeover();
+    }
+}
+
+void HenServer::stepRoReload() {
+    if (roLost()) {
+        return;
+    }
+    const bool stuck = ro_reloader_.stuck();
+    if (!stuck && !ro_reloader_.takeOutcome(&ro_outcome_)) {
+        return;
+    }
+    if (stuck || ro_outcome_.lost) {
+        // Nothing that HEN does works without RO. Programs can still start
+        // natively, and the console can be restarted.
+        reload_status_.phase = HenReloadPhase_Failed;
+        reload_status_.result = stuck ? KERNELRESULT(TimedOut) : ro_outcome_.result;
+        writeReloadFile();
+        return;
+    }
+    continueTakeover();
+}
+
+/// Reports RO's replacement, and goes on with LayeredFS and the plugins.
+void HenServer::continueTakeover() {
+    if (ro_outcome_.new_process) {
+        reload_status_.stage = HenReloadStage_None;
+    } else {
+        reload_status_.result = ro_outcome_.result;
+    }
+    startup_plugins_found_ = true;
+    takeover_deadline_ = armGetSystemTick() + armNsToTicks(TakeoverNs);
+    findReloadPlugins();
+}
+
+/// Until the old HEN has exited, this one only answers requests.
+Result HenServer::prepareTakeover(const HenReloadBegin& begin) {
+    if (begin.version != HenReloadVersion || !begin.old_process || old_hen_process_ ||
+        game_.started()) {
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    old_hen_process_ = begin.old_process;
+    return 0;
+}
+
+/// The application's session is an ordinary homebrew session from here on.
+Result HenServer::adoptReloadClient(Handle session, Handle process) {
+    u64 process_id = 0;
+    if (!old_hen_process_ || reload_client_process_ ||
+        R_FAILED(svcGetProcessId(&process_id, process))) {
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    homebrew_sessions_[0] = session;
+    homebrew_processes_[0] = process;
+    reload_client_process_ = process_id;
+    return 0;
+}
+
+Result HenServer::finishTakeover(const HenReloadFinish& finish) {
+    if (!old_hen_process_ || takeover_finished_ || !game_.started()) {
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    layeredfs_.setCarry(finish.layeredfs);
+    reload_status_.reload_count = finish.reload_count;
+    reload_status_.result = finish.result;
+    takeover_clean_ = finish.layeredfs.state != HenLayeredFsCarryState_Unusable;
+    takeover_finished_ = true;
+    takeover_deadline_ = armGetSystemTick() + armNsToTicks(TakeoverNs);
+    return 0;
+}
+
+/// Begins this HEN's work once the old one has exited.
+void HenServer::stepTakeover() {
+    const u64 now = armGetSystemTick();
+    if (!old_hen_process_ || !game_.started() || now < reload_next_check_) {
+        return;
+    }
+    reload_next_check_ = now + armNsToTicks(ReloadPollNs);
+    if (game_.processExists(old_hen_process_)) {
+        if (!takeover_finished_ || now < takeover_deadline_ ||
+            R_FAILED(launcher_.endProcess(old_hen_process_))) {
+            return;
+        }
+    }
+    if (!takeover_finished_) {
+        // The old HEN ended in the middle. PM may still hold applications
+        // for it, and parts of its LayeredFS may be in FS.
+        pmdmntClearHook(2);
+        HenLayeredFsCarry carry = {};
+        carry.state = HenLayeredFsCarryState_Unusable;
+        layeredfs_.setCarry(carry);
+        reload_status_.reload_count = 1;
+    }
+    old_hen_process_ = 0;
+    reload_status_.phase = HenReloadPhase_Plugins;
+    beginRoReload();
+}
+
+/// Lists /kaihen/plugins as the bootstrap does.
+void HenServer::findReloadPlugins() {
+    reload_plugins_ = new (std::nothrow) HenPluginName[MaxPluginProcesses];
+    if (!reload_plugins_) {
+        reload_status_.phase = HenReloadPhase_Finished;
+        reload_status_.result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+        writeReloadFile();
+        return;
+    }
+    Service root = {};
+    serviceCreate(&root, fs_root_);
+    root.own_handle = false;
+    FsFileSystem sd = {};
+    constexpr u32 OpenSdCardFileSystem = 18;
+    if (R_FAILED(serviceDispatch(&root, OpenSdCardFileSystem,
+            .out_num_objects = 1,
+            .out_objects = &sd.s))) {
+        return;
+    }
+    FsDir directory = {};
+    if (R_SUCCEEDED(fsFsOpenDirectory(&sd, "/kaihen/plugins", FsDirOpenMode_ReadFiles,
+                                      &directory))) {
+        static FsDirectoryEntry entry;
+        s64 count = 0;
+        while (reload_plugin_count_ < MaxPluginProcesses &&
+               R_SUCCEEDED(fsDirRead(&directory, &count, 1, &entry)) && count == 1) {
+            const size_t length = std::strlen(entry.name);
+            if (length <= 4 || length - 4 >= HEN_PLUGIN_NAME_SIZE ||
+                std::strcmp(entry.name + length - 4, ".nso")) {
+                continue;
+            }
+            HenPluginName name = {};
+            std::memcpy(name.name, entry.name, length - 4);
+            // Part of HEN now; the bootstrap skips an old copy too.
+            if (std::strcmp(name.name, "layeredfs")) {
+                reload_plugins_[reload_plugin_count_++] = name;
+            }
+        }
+        fsDirClose(&directory);
+    }
+    fsFsClose(&sd);
+}
+
+/// Starts the listed plugins one after the other, once LayeredFS is
+/// installed, and then writes the report.
+void HenServer::stepReloadPlugins() {
+    if (!reload_plugins_ || launcher_.busy() ||
+        action_status_.phase == HenPluginActionPhase_Waiting) {
+        return;
+    }
+    if (reload_plugin_starting_) {
+        reload_plugin_starting_ = false;
+        if (action_status_.result == KAIHEN_RESULT_PLUGIN_BUSY &&
+            ++reload_plugin_attempts_ < ReloadPluginAttempts) {
+            return;
+        }
+        if (R_FAILED(action_status_.result)) {
+            reload_status_.plugins_failed++;
+        } else {
+            reload_status_.plugins_started++;
+        }
+        reload_plugin_next_++;
+        reload_plugin_attempts_ = 0;
+        return;
+    }
+    if (!layeredfs_.settled() && armGetSystemTick() < takeover_deadline_) {
+        return;
+    }
+    if (reload_plugin_next_ < reload_plugin_count_) {
+        HenPluginActionRequest request = {};
+        request.name = reload_plugins_[reload_plugin_next_];
+        request.action = HenPluginAction_Start;
+        ounce::writePluginBootGuard(fs_root_, request.name.name);
+        boot_guard_armed_ = true;
+        boot_guard_clear_at_ = armGetSystemTick() + armNsToTicks(BootGuardGraceNs);
+        if (R_SUCCEEDED(requestPluginAction(request))) {
+            reload_plugin_starting_ = true;
+        } else {
+            reload_status_.plugins_failed++;
+            reload_plugin_next_++;
+        }
+        return;
+    }
+    delete[] reload_plugins_;
+    reload_plugins_ = nullptr;
+    if (boot_guard_armed_) {
+        boot_guard_clear_at_ = armGetSystemTick() + armNsToTicks(BootGuardGraceNs);
+    }
+    reload_status_.phase = HenReloadPhase_Finished;
+    writeReloadFile();
 }

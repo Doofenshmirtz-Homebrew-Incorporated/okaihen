@@ -43,7 +43,9 @@ kaiHEN's commands only: the FS memory commands, diagnostics and the
 application memory commands above. It answers the native endpoint's
 commands with UnknownCommand.
 
-The native bootstrap starts RO; see the top-level README.
+The acquisition tool starts RO. A HEN reload replaces it with a new one
+(`../hen/README.md`): that one tries to register its services until the old
+one has ended.
 
 ## Build and tests
 

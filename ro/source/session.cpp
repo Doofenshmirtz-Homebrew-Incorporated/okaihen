@@ -598,7 +598,7 @@ Result runCommand(RoSession* sessions, u32 num_sessions, u32 index, const RoRequ
     RoSession* s = &sessions[index];
     if (request.cmd_id == RoCmd_ProvisionHenControl) {
         reply->has_value = true;
-        return roControlAdopt(request.process, &reply->value);
+        return roControlAdopt(request.process, request.pid, &reply->value);
     }
     if (request.cmd_id == RoCmd_Initialize || request.cmd_id == RoCmd_AttachProcess)
         return bindProcess(sessions, num_sessions, index, request,

@@ -119,11 +119,25 @@ typedef struct {
     Result worker_result;
     Result control_result;
     bool started;
+    /// For pluginServiceAcceptExit.
+    Handle exit_write;
+    Handle exit_read;
+    bool handles_exit;
 } PluginService;
 
 /// Starts the threads that create client sessions through the control session and serve them.
 Result pluginServiceStart(PluginService* service, Handle control_session,
                           PluginServiceHandler handler, void* context);
+
+/**
+ * @brief Accepts HEN's requests to exit, so that the plugin can clean up
+ *        when the user stops or restarts it. Without this, HEN ends it.
+ * @param[out] out_event Signaled when the plugin should clean up and return
+ *        from main. The service owns it: it closes in pluginServiceStop.
+ * @note There is no time limit, but after 5 seconds the user is told that
+ *       the plugin still runs, and can force it to close.
+ */
+Result pluginServiceAcceptExit(PluginService* service, Handle* out_event);
 
 /**
  * @brief Stops the threads and closes the client sessions. The borrowed

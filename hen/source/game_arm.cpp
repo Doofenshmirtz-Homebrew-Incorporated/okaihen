@@ -3,6 +3,7 @@
 #include <switch.h>
 #include "game_arm.hpp"
 #include "layeredfs_heap_channel.hpp"
+#include "../../common/control.h"
 #include "../../layeredfs/codefs_bindings.hpp"
 #include "../../common/package.hpp"
 #include "../../common/result.hpp"
@@ -135,8 +136,11 @@ bool GameArm::processExists(u64 process_id) {
     if (monitor_ == INVALID_HANDLE) {
         return true;
     }
-    // The same session that openPackage installs for game arming.
-    serviceCreate(pmdmntGetServiceSession(), monitor_);
+    // The same session that openPackage installs for game arming. It is left
+    // alone once installed: PluginLauncher's thread uses it too.
+    if (!serviceIsActive(pmdmntGetServiceSession())) {
+        serviceCreate(pmdmntGetServiceSession(), monitor_);
+    }
     u64 program_id = 0;
     return pmdmntGetProgramId(&program_id, process_id) != ProcessNotFound;
 }
@@ -178,6 +182,22 @@ Result GameArm::start(Handle filesystem_root, Handle bootstrap_process) {
     return 0;
 }
 
+Result GameArm::handOver(Service* hen) const {
+    R_UNLESS(started_, UnexpectedState);
+    // This HEN has completed the bootstrap's pending restore.
+    HenGameConfig config = configuration_;
+    config.bootstrap_restore_pending = 0;
+    R_TRY(henConfigureGame(hen, &config));
+    R_TRY(henAdoptGameHandles0(hen, memory_config_.storage, gate_config_.workers));
+    const Handle handles[] = {
+        gate_config_.server_copy, gate_config_.event_read, gate_config_.event_write,
+        monitor_, reader_session_, filesystem_process_, filesystem_notifier_,
+    };
+    R_TRY(henAdoptGameHandles1(hen, handles));
+    R_TRY(henAdoptLoaderRoot(hen, loader_root_));
+    return henStartGameArm(hen, CUR_PROCESS_HANDLE);
+}
+
 Result GameArm::setLayeredFsBindingTable(u64 address) {
     R_UNLESS(started_ && memory_ && state_ == State::WaitForInput,
              UnexpectedState);
@@ -187,8 +207,43 @@ Result GameArm::setLayeredFsBindingTable(u64 address) {
     return 0;
 }
 
+Result GameArm::replaceReaderSession(Handle session) {
+    if (!started_ || memory_) {
+        svcCloseHandle(session);
+        return UnexpectedState;
+    }
+    ounce::closeHandle(&reader_session_);
+    reader_session_ = session;
+    return 0;
+}
+
 bool GameArm::canInstallLayeredFs() const {
     return started_ && memory_ && state_ == State::WaitForInput;
+}
+
+bool GameArm::gateIsFree() const {
+    return started_ && memory_ &&
+        (state_ == State::WaitForInput || state_ == State::WaitExit);
+}
+
+bool GameArm::releasePackage() {
+    if (!package_) return true;
+    if (state_ != State::WaitExit) return false;
+    ounce::DomainEntry entries[ounce::MaxDomainEntries];
+    u32 count = 0;
+    GameMount mount(*memory_, mount_config_);
+    if (R_FAILED(mount.snapshot(entries, count)) ||
+        containsEntry(entries, count, code_.address)) {
+        return false;
+    }
+    package_->close();
+    package_.reset();
+    return R_SUCCEEDED(publishCodeFsDonor(0));
+}
+
+bool GameArm::holdsLoader() const {
+    return state_ == State::ParkGate || state_ == State::WaitRequest ||
+        state_ == State::RecoveringGate;
 }
 
 Handle GameArm::filesystemProcessHandle() const {
@@ -355,8 +410,9 @@ void GameArm::step() {
 Result GameArm::openPackage() {
     if (!memory_) {
         trace_.write(GameTracePoint_WorkerEntered);
-        Service* monitor = pmdmntGetServiceSession();
-        serviceCreate(monitor, monitor_);
+        if (!serviceIsActive(pmdmntGetServiceSession())) {
+            serviceCreate(pmdmntGetServiceSession(), monitor_);
+        }
         trace_.write(GameTracePoint_MonitorReady);
 
         memory_.emplace(memory_config_, reader_session_, filesystem_process_);

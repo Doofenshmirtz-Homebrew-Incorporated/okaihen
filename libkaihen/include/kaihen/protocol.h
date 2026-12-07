@@ -17,6 +17,10 @@
 
 /// Private request on the plugin's control session to create a client session.
 #define HEN_PLUGIN_CONTROL_CREATE_SESSION 0
+/// Private request on the plugin's control session to exit. A plugin that
+/// answers it with success cleans up and exits in its own time. One that
+/// answers with an error has nothing to clean up, and HEN ends it.
+#define HEN_PLUGIN_CONTROL_REQUEST_EXIT 1
 
 /// What RO and HEN answer for a command ID they do not have, as Horizon's
 /// CMIF services do: sf (module 10), UnknownCommandId (221). A client can
@@ -28,6 +32,20 @@
 /// expected bytes: HomebrewUser (module 348), description 1. RO then wrote
 /// none of the request's ranges.
 #define KAIHEN_RESULT_CODE_MISMATCH 0x35c
+
+/// Results of a plugin action: HomebrewUser (module 348), descriptions 2 to 6.
+/// The file is not a complete NSO. The running plugin was not stopped.
+#define KAIHEN_RESULT_BAD_PLUGIN_FILE 0x55c
+/// The new process exited, or never asked for its services.
+#define KAIHEN_RESULT_PLUGIN_EXITED 0x75c
+/// Another action is running, or a game launch was under way for too long.
+#define KAIHEN_RESULT_PLUGIN_BUSY 0x95c
+/// HEN cannot tell which process is this plugin's, until a console restart.
+#define KAIHEN_RESULT_PLUGIN_UNKNOWN 0xb5c
+/// The plugin was asked to close and still runs after 5 seconds. It goes on
+/// closing (HenPluginState_Closing). Repeat the action to wait 5 seconds
+/// more, or force it.
+#define KAIHEN_RESULT_PLUGIN_STILL_RUNNING 0xd5c
 
 typedef struct {
     char name[HEN_PLUGIN_NAME_SIZE];
@@ -254,7 +272,136 @@ typedef enum {
     /// Opens adraw:a and asks for its applet sessions. Returns
     /// HenAdrawProbeResult. Read-only capability probe.
     HenHomebrewCommand_ProbeAdraw = 34,
+    /// Takes HenPluginActionRequest and starts, stops or restarts a plugin.
+    /// The reply only says that HEN accepted it: GetPluginActionStatus
+    /// follows it. A HEN without it answers KAIHEN_RESULT_UNKNOWN_COMMAND.
+    HenHomebrewCommand_RunPluginAction = 100,
+    /// Returns HenPluginActionStatus of the last action.
+    HenHomebrewCommand_GetPluginActionStatus = 101,
+    /// Takes a u32 index and returns the HenPluginName of a running plugin,
+    /// with or without a service. NotFound ends the list.
+    HenHomebrewCommand_GetRunningPluginName = 102,
+    /// Takes HenPluginName and returns HenPluginProcess.
+    HenHomebrewCommand_GetPluginProcess = 103,
+    /// Returns HenReloadStatus.
+    HenHomebrewCommand_GetReloadStatus = 105,
+    /// Withdraws a reload that is still waiting. Otherwise returns NotFound.
+    HenHomebrewCommand_CancelReload = 106,
+    /// Replaces the running HEN with /kaihen/bin/hen/main and RO with
+    /// /kaihen/bin/ro/main, without a restart of the console, and starts the
+    /// plugins again. The calling application stays open; HEN waits until no
+    /// other one runs. Returns a session that the new HEN answers, as this one
+    /// is answered now. It closes when the reload fails. A HEN without it
+    /// answers KAIHEN_RESULT_UNKNOWN_COMMAND.
+    HenHomebrewCommand_ReloadHenFromApplication = 107,
 } HenHomebrewCommand;
+
+typedef enum {
+    /// Starts /kaihen/plugins/<name>.nso. Fails when the plugin runs.
+    HenPluginAction_Start = 1,
+    /// Asks the plugin to close, and waits up to 5 seconds for it. It stays
+    /// stopped until it is started, or the console restarts.
+    HenPluginAction_Stop = 2,
+    /// Stops the plugin when it runs, and starts it from its current file.
+    HenPluginAction_Restart = 3,
+    /// As Stop and Restart, but ends the plugin at once, without asking it.
+    HenPluginAction_ForceStop = 4,
+    HenPluginAction_ForceRestart = 5,
+} HenPluginAction;
+
+typedef struct {
+    HenPluginName name; ///< The plugin's SD filename without .nso.
+    u32 action;         ///< HenPluginAction
+    u32 reserved;
+} HenPluginActionRequest;
+
+typedef enum {
+    HenPluginActionPhase_None,     ///< No action since HEN started.
+    HenPluginActionPhase_Waiting,  ///< Waiting for a game launch to finish.
+    HenPluginActionPhase_Running,
+    HenPluginActionPhase_Finished, ///< result and outcome are final.
+} HenPluginActionPhase;
+
+/// The step an action reached.
+typedef enum {
+    HenPluginStage_None,
+    HenPluginStage_OpenProcessManager,
+    HenPluginStage_Package, ///< Checking the file and writing its package.
+    HenPluginStage_Stop,
+    HenPluginStage_Launch,
+    HenPluginStage_Restore, ///< Giving Loader its session back.
+    HenPluginStage_Start,
+    HenPluginStage_Handoff, ///< Waiting for the plugin to take its services.
+    HenPluginStage_Ready,   ///< Waiting for the plugin's ready event.
+    HenPluginStage_Done,
+} HenPluginStage;
+
+typedef enum {
+    HenPluginOutcome_None,
+    HenPluginOutcome_Stopped,
+    HenPluginOutcome_Running,         ///< Ready; it has no service.
+    HenPluginOutcome_Published,       ///< Ready, and HEN lists its service.
+    HenPluginOutcome_NotReady,        ///< Runs, but was not ready in 5 seconds.
+    HenPluginOutcome_TooManyServices, ///< Ready, but HEN's service list is full.
+} HenPluginOutcome;
+
+typedef struct {
+    u32 phase;      ///< HenPluginActionPhase
+    u32 stage;      ///< HenPluginStage
+    Result result;
+    u32 outcome;    ///< HenPluginOutcome
+    u64 process_id; ///< The plugin's new process, or zero.
+} HenPluginActionStatus;
+
+typedef enum {
+    HenReloadPhase_None,     ///< No reload was asked for.
+    HenReloadPhase_Waiting,  ///< Waiting for the running application to close.
+    HenReloadPhase_Running,  ///< This HEN is starting the new one.
+    HenReloadPhase_Failed,   ///< result and stage say why. The old HEN goes on.
+    HenReloadPhase_Plugins,  ///< This HEN is the new one, and starts the plugins.
+    HenReloadPhase_Finished, ///< This HEN is the new one, and has finished.
+} HenReloadPhase;
+
+/// The step a reload reached.
+typedef enum {
+    HenReloadStage_None,
+    HenReloadStage_CheckRo,      ///< The running RO is too old: restart the console.
+    HenReloadStage_StartProcess, ///< Reading the file and starting the new HEN.
+    HenReloadStage_HandOver,     ///< The new HEN took no handover from this one.
+    HenReloadStage_CheckIdle,    ///< An application was started meanwhile.
+    HenReloadStage_LayeredFs,    ///< Taking LayeredFS out of FS.
+    HenReloadStage_Plugins,      ///< Stopping the plugins.
+    HenReloadStage_SwitchRo,
+    HenReloadStage_Finish,
+    /// The new HEN replaces RO. With HenReloadPhase_Finished, the old RO still
+    /// runs, and result says why. With HenReloadPhase_Failed, RO is gone, and
+    /// the console must be restarted.
+    HenReloadStage_ReplaceRo,
+} HenReloadStage;
+
+typedef struct {
+    u32 phase;            ///< HenReloadPhase
+    u32 stage;            ///< HenReloadStage
+    Result result;
+    u32 reload_count;     ///< Reloads since the console started.
+    u32 plugins_started;  ///< By this HEN, after a reload.
+    u32 plugins_failed;
+} HenReloadStatus;
+
+typedef enum {
+    HenPluginState_Stopped,
+    HenPluginState_Running,
+    /// Started at boot, but HEN cannot tell which process it is.
+    HenPluginState_Unknown,
+    /// Was asked to close, and has not exited yet. HEN does not open it.
+    HenPluginState_Closing,
+} HenPluginState;
+
+typedef struct {
+    u64 process_id; ///< Zero when Stopped or Unknown.
+    u32 state;      ///< HenPluginState
+    u32 reserved;
+} HenPluginProcess;
 
 #define HEN_NEXT_PACKAGE_PATH_SIZE 128
 
@@ -352,6 +499,9 @@ typedef enum {
     /// (A slow preparation does not disable LayeredFS: that launch starts
     /// without its view, as GetApplicationLaunchStatus reports.)
     HenLayeredFsDisabledReason_PublicationFailed = 3,
+    /// HEN was reloaded, and the old one could not take all of LayeredFS out
+    /// of FS. Mods work again after a restart of the console.
+    HenLayeredFsDisabledReason_ReloadNeedsRestart = 4,
 } HenLayeredFsDisabledReason;
 
 typedef struct {

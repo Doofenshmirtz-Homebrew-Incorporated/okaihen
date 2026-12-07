@@ -11,6 +11,7 @@
 #include "../../common/policy_package.hpp"
 #include "../../common/ro_dmnt.h"
 #include "../../common/sd_writer.hpp"
+#include "../../common/plugin_boot_guard.hpp"
 
 using BootstrapMemory = ounce::RetainedMemory<ounce::MemoryWriter::RetainedStorage>;
 using BootstrapGate = ounce::LoaderGate<ounce::MemoryWriter::RetainedStorage>;
@@ -29,6 +30,7 @@ enum PluginOutcome : u32 {
     PluginOutcome_NameTooLong,     ///< Not started: the file name is too long.
     PluginOutcome_PackageFailed,   ///< Not started: its package could not be written.
     PluginOutcome_StartFailed,     ///< Starting it failed, and startup stopped.
+    PluginOutcome_Quarantined,     ///< Previous boot crashed; renamed to .nso.disabled.
 };
 
 struct LaunchState {
@@ -539,9 +541,32 @@ static void _launchRecordPlugin(LaunchState* args, const char* name, PluginOutco
     record.result = args->result;
 }
 
+/// Terminates a failed/hung plugin process by PID and waits for PM to drop it
+/// so mig:usr is free for the remaining plugins.
+static bool _launchTerminateFailedPlugin(LaunchState* args) {
+    const u64 pid = args->pm.pid;
+    if (!pid)
+        return true;
+    Service* shell = pmshellGetServiceSession();
+    serviceCreate(shell, args->pm.shell_session);
+    pmshellTerminateProcess(pid);
+
+    Service* monitor = pmdmntGetServiceSession();
+    serviceCreate(monitor, args->pm.monitor_session);
+    constexpr Result ProcessNotFound = MAKERESULT(15, 1);
+    for (u32 i = 0; i < 250; i++) {
+        u64 program = 0;
+        if (pmdmntGetProgramId(&program, pid) == ProcessNotFound)
+            return true;
+        svcSleepThread(20000000ULL);
+    }
+    return false;
+}
+
 /// Starts the plugin /kaihen/plugins/<name>.nso. A plugin whose name is
-/// too long or whose package cannot be written is skipped: nothing of it has
-/// run. Any later failure sets args->result and stops startup.
+/// too long, whose package cannot be written, or that fails to start is
+/// skipped (terminating its process if needed) so the remaining plugins still
+/// load. Only a broken Loader gate or an unkillable process stops startup.
 static void _launchPlugin(LaunchState* args, ounce::CompilerTlsScope& tls,
                           const SignedPolicy& policy, const char* name) {
     char executable[FS_MAX_PATH];
@@ -571,9 +596,18 @@ static void _launchPlugin(LaunchState* args, ounce::CompilerTlsScope& tls,
     }
 
     args->current_outcome = PluginOutcome_Running;
+    ounce::writePluginBootGuard(args->input.fs_root_session, name);
     _launchOne(args, tls, package_name, true);
+    const bool failed = R_FAILED(args->result);
     _launchRecordPlugin(args, name,
-        R_FAILED(args->result) ? PluginOutcome_StartFailed : args->current_outcome);
+        failed ? PluginOutcome_StartFailed : args->current_outcome);
+    if (failed) {
+        const bool gate_broken =
+            (R_FAILED(args->gate_restore_result) && !args->gate_restore_pending) ||
+            R_FAILED(args->channel_restore_result);
+        if (!gate_broken && _launchTerminateFailedPlugin(args))
+            args->result = 0;
+    }
 }
 
 /// Makes sure that /kaihen/plugins exists as a directory, and creates
@@ -619,7 +653,8 @@ static const char* _launchPluginOutcomeText(PluginOutcome outcome) {
     case PluginOutcome_TooManyServices: return "running; its service is not listed, because HEN lists 16 already";
     case PluginOutcome_NameTooLong:     return "not started: the file name is too long";
     case PluginOutcome_PackageFailed:   return "not started: its package could not be written";
-    case PluginOutcome_StartFailed:     return "failed to start; the plugins after it were not started";
+    case PluginOutcome_StartFailed:     return "failed to start (skipped)";
+    case PluginOutcome_Quarantined:     return "quarantined: previous boot crashed (renamed to .nso.disabled)";
     }
     return "unknown";
 }
@@ -673,6 +708,14 @@ static void _launchPlugins(LaunchState* args, ounce::CompilerTlsScope& tls,
     args->result = _launchPreparePluginDirectories(&sd, &found);
     if (R_FAILED(args->result) || !found)
         goto close_sd;
+
+    {
+        char quarantined[HEN_PLUGIN_NAME_SIZE] = {};
+        if (ounce::quarantineCrashedPlugin(&sd, quarantined, sizeof(quarantined))) {
+            args->result = 0;
+            _launchRecordPlugin(args, quarantined, PluginOutcome_Quarantined);
+        }
+    }
 
     args->result = fsFsOpenDirectory(&sd, "/kaihen/plugins", FsDirOpenMode_ReadFiles, &directory);
     if (R_FAILED(args->result))

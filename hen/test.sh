@@ -19,3 +19,7 @@ $cxx $flags -I"$nx/include" tests/donor_layout_test.cpp -o build/tests/donor_lay
 build/tests/donor_layout
 $cxx $flags -I"$nx/include" source/config.cpp tests/config_test.cpp -o build/tests/config
 build/tests/config
+$cxx $flags -I"$nx/include" tests/plugin_image_test.cpp -o build/tests/plugin_image
+build/tests/plugin_image
+$cxx $flags -I"$nx/include" tests/plugin_boot_guard_test.cpp -o build/tests/plugin_boot_guard
+build/tests/plugin_boot_guard

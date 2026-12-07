@@ -13,6 +13,10 @@
 #
 #   system-manifest.sh VERSION SDCARD COMPONENT=FILE,FILE... ...
 #
+# "hen_reload" is the version of the handover between two HENs
+# (common/hen_reload.h). An app that updates kaiHEN can tell from it whether a
+# release can be reloaded into.
+#
 # VERSION is the kaiHEN release. SDCARD is the staged sdcard/ folder, which
 # already has the files in kaihen/lib. A COMPONENT is a devkit package name;
 # its version is the installed package's, or "unknown" outside the devkit's
@@ -32,7 +36,7 @@ package_version() {
 }
 
 {
-    printf '{\n  "version": "%s",\n  "components": [\n' "$version"
+    printf '{\n  "version": "%s",\n  "hen_reload": 1,\n  "components": [\n' "$version"
     first_component=1
     for component in "$@"; do
         name="${component%%=*}"

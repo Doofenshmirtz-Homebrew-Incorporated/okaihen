@@ -36,7 +36,7 @@ static PermissionCall g_imagePermissions[8];
 static u32 g_imagePermissionCount, g_imageMapCount, g_imageUnmapCount;
 static u32 g_imagePermissionFailure = UINT32_MAX;
 static Handle g_controlHandle;
-Result roControlAdopt(Handle handle, u64* pid) {
+Result roControlAdopt(Handle handle, u64, u64* pid) {
     g_controlHandle = handle;
     *pid = 321;
     return 0;

@@ -2,6 +2,7 @@
 #pragma once
 #include <switch.h>
 #include "game_arm.h"
+#include "hen_reload.h"
 #include "../libkaihen/include/kaihen.h"
 
 // kaiHEN's CMIF interface
@@ -21,6 +22,9 @@ enum HenControlCommand {
     HenControlCommand_ReleaseControlPort = 13,
     HenControlCommand_CreateServiceManagerSession = 14,
     HenControlCommand_CloneFilesystemRoot = 15,
+    HenControlCommand_BeginReload = 16,
+    HenControlCommand_FinishReload = 17,
+    HenControlCommand_AdoptReloadClient = 18,
     HenControlCommand_GetApplicationLaunchStatus = 25,
 };
 
@@ -132,6 +136,25 @@ NX_INLINE Result henStartGameArm(Service* s, Handle bootstrap_process) {
         .in_num_handles = 1,
         .in_handles = {bootstrap_process},
     );
+}
+
+/// Tell a new HEN that it replaces a running one. It is the first message: a
+/// HEN that does not know it answers KAIHEN_RESULT_UNKNOWN_COMMAND.
+NX_INLINE Result henBeginReload(Service* s, const HenReloadBegin* begin) {
+    return serviceDispatchIn(s, HenControlCommand_BeginReload, *begin);
+}
+
+/// COPY the server end of the session of the application that stays open
+/// during the reload, and its process handle.
+NX_INLINE Result henAdoptReloadClient(Service* s, Handle server, Handle process) {
+    return serviceDispatch(s, HenControlCommand_AdoptReloadClient,
+        .in_num_handles = 2,
+        .in_handles = {server, process});
+}
+
+/// Tell the new HEN that the old one is about to exit.
+NX_INLINE Result henFinishReload(Service* s, const HenReloadFinish* finish) {
+    return serviceDispatchIn(s, HenControlCommand_FinishReload, *finish);
 }
 
 NX_INLINE Result henGetGameStatus(Service* s, HenGameStatus* out) {

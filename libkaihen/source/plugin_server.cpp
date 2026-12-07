@@ -38,11 +38,10 @@ constexpr s32 WorkerWait_FirstSession = 2;
 // The control thread
 //-----------------------------------------------------------------------------
 
-bool isCreateSession(const ounce::CmifRequest& request) {
-    // Accept HEN's CreateSession even when it carries the optional FS
-    // process handle. Older/newer HEN builds differ only in that handle.
+bool isControlCommand(const ounce::CmifRequest& request, u32 command) {
     return request.valid && request.hipc.meta.type == CmifCommandType_Request &&
-        request.command_id == HEN_PLUGIN_CONTROL_CREATE_SESSION;
+        request.command_id == command &&
+        (command == HEN_PLUGIN_CONTROL_CREATE_SESSION || ounce::hasOnlyInlineData(request));
 }
 
 /// Creates a session pair in a free slot of the table, wakes the worker and
@@ -63,7 +62,7 @@ Result createClientSession(PluginService* service, Handle* out_client) {
     return rc;
 }
 
-/// Serves a request on the control session: CreateSession.
+/// Serves a request on the control session: CreateSession or RequestExit.
 Result serveControlRequest(PluginService* service) {
     void* message = armGetTls();
     const ounce::CmifRequest request = ounce::parseRequest(message);
@@ -71,7 +70,7 @@ Result serveControlRequest(PluginService* service) {
 
     Result rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
     bool retained_fs = false;
-    if (isCreateSession(request)) {
+    if (isControlCommand(request, HEN_PLUGIN_CONTROL_CREATE_SESSION)) {
         rc = 0;
         if (request.hipc.meta.num_copy_handles == 1) {
             const Handle incoming = request.hipc.data.copy_handles[0];
@@ -82,12 +81,15 @@ Result serveControlRequest(PluginService* service) {
         }
         if (R_SUCCEEDED(rc))
             rc = createClientSession(service, &client);
+    } else if (isControlCommand(request, HEN_PLUGIN_CONTROL_REQUEST_EXIT) &&
+               __atomic_load_n(&service->handles_exit, __ATOMIC_ACQUIRE)) {
+        rc = svcSignalEvent(service->exit_write);
     }
     if (!retained_fs)
         ounce::closeRequestHandles(request);
 
     if (R_SUCCEEDED(rc))
-        ounce::writeReply(message, 0, nullptr, 0, &client, 1);
+        ounce::writeReply(message, 0, nullptr, 0, &client, client != INVALID_HANDLE ? 1 : 0);
     else
         ounce::writeReply(message, rc, nullptr, 0);
 
@@ -297,6 +299,8 @@ void closeEvents(PluginService* service) {
     closeHandle(&service->wake_read);
     closeHandle(&service->stop_write);
     closeHandle(&service->stop_read);
+    closeHandle(&service->exit_write);
+    closeHandle(&service->exit_read);
 }
 
 } // namespace
@@ -337,6 +341,19 @@ fail_worker:
 fail_events:
     closeEvents(service);
     return rc;
+}
+
+Result pluginServiceAcceptExit(PluginService* service, Handle* out_event) {
+    if (!service || !service->started || !out_event)
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    if (service->exit_read == INVALID_HANDLE) {
+        const Result rc = svcCreateEvent(&service->exit_write, &service->exit_read);
+        if (R_FAILED(rc))
+            return rc;
+    }
+    *out_event = service->exit_read;
+    __atomic_store_n(&service->handles_exit, true, __ATOMIC_RELEASE);
+    return 0;
 }
 
 Result pluginServiceStop(PluginService* service) {

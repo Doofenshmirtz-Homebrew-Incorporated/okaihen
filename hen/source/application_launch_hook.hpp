@@ -10,6 +10,12 @@ class ApplicationLaunchHook {
   public:
     ~ApplicationLaunchHook();
 
+    /// Looks for a creation event without asking PM anything, and returns
+    /// holdingLaunch().
+    bool launchArrived();
+    /// Starts a held application and gives up the registration.
+    void release();
+
     /// Call after GameArm has installed its borrowed pm:dmnt session.
     void step(bool allow_resume = true);
     bool readyToResume() const;

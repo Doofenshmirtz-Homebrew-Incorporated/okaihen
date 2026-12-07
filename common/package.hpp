@@ -16,7 +16,8 @@ class NativePackage {
         serviceCreate(&root_, fs_root);
     }
 
-    Result open(const char* path, DomainMountConfig& mount, u8 content_attributes) {
+    Result open(const char* path, DomainMountConfig& mount,
+                u8 content_attributes = FsContentAttributes_None) {
         char package_path[FS_MAX_PATH] = {};
         __builtin_strncpy(package_path, path, sizeof(package_path) - 1);
 

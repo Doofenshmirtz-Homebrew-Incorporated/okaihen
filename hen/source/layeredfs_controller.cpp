@@ -148,6 +148,45 @@ bool LayeredFsController::step() {
     return true;
 }
 
+bool LayeredFsController::canPause() const {
+    return status_.phase != HenLayeredFsPhase_Unsafe && !installing() &&
+        !application_hook_.holdingLaunch();
+}
+
+bool LayeredFsController::settled() const {
+    return status_.phase == HenLayeredFsPhase_Ready ||
+        status_.phase == HenLayeredFsPhase_Failed ||
+        status_.phase == HenLayeredFsPhase_Unsafe ||
+        status_.phase == HenLayeredFsPhase_Disabled ||
+        R_FAILED(status_.result);
+}
+
+Result LayeredFsController::remove(HenLayeredFsCarry* carry, bool* changed) {
+    *changed = false;
+    *carry = carry_;
+    if (!installation_) return 0;
+    const ounce::RetainedMemoryConfig& memory = game_.memoryChannel();
+    const Result result = installation_->uninstall(
+        memory.storage, memory.pointer_offset, memory.data_offset,
+        carry, changed);
+    if (*changed) {
+        status_.phase = HenLayeredFsPhase_Disabled;
+        status_.result = result;
+        status_.disabled_reason = HenLayeredFsDisabledReason_ReloadNeedsRestart;
+    }
+    return result;
+}
+
+void LayeredFsController::lastBusyMask(u32* slots, u32* dirs, u32* files) const {
+    if (installation_) {
+        installation_->lastBusyMask(slots, dirs, files);
+    } else {
+        if (slots) *slots = 0;
+        if (dirs) *dirs = 0;
+        if (files) *files = 0;
+    }
+}
+
 HenLayeredFsStatus LayeredFsController::status() const {
     return status_;
 }
@@ -372,15 +411,20 @@ Result LayeredFsController::prepareInstallation() {
         .in_num_handles = 1,
         .in_handles = {patch_root});
     svcCloseHandle(patch_root);
-    R_TRY(patch_result);
+    // RO keeps the filesystem that a HEN before a reload gave it.
+    if (patch_result != MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized))
+        R_TRY(patch_result);
 
     Handle ncm_handle = INVALID_HANDLE;
     R_TRY(sm_proxy_.openService("ncm", &ncm_handle));
     const Result result = installation_->prepare(
         &ro_, game_.filesystemProcessHandle(), fs_root_,
-        ncm_handle, game_.filesystemDomainTable());
+        ncm_handle, game_.filesystemDomainTable(), carry_);
     svcCloseHandle(ncm_handle);
-    return result;
+    R_TRY(result);
+    const ounce::RetainedMemoryConfig& memory = game_.memoryChannel();
+    return installation_->clearReusedRegion(
+        memory.storage, memory.pointer_offset, memory.data_offset);
 }
 
 void LayeredFsController::failInstallation(Result result) {
@@ -484,6 +528,11 @@ void LayeredFsController::writeStatusFile() const {
                 "LayeredFS: off. Giving a game its mods failed "
                 "(result 0x%x).\n", static_cast<unsigned>(status.result));
             break;
+        case HenLayeredFsDisabledReason_ReloadNeedsRestart:
+            length = std::snprintf(text, sizeof(text),
+                "LayeredFS: off after reloading kaiHEN. Restart the console "
+                "to use mods.\n");
+            break;
         default:
             length = std::snprintf(text, sizeof(text),
                 "LayeredFS: off (result 0x%x).\n",
@@ -516,6 +565,10 @@ void LayeredFsController::stepInstallation() {
     case HenLayeredFsPhase_Waiting: {
         if (!enabled_) {
             disable(HenLayeredFsDisabledReason_UserSwitch, 0);
+            return;
+        }
+        if (carry_.state == HenLayeredFsCarryState_Unusable) {
+            disable(HenLayeredFsDisabledReason_ReloadNeedsRestart, 0);
             return;
         }
         status_.phase = HenLayeredFsPhase_Preparing;

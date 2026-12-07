@@ -49,6 +49,27 @@ class GameArm {
     Handle filesystemProcessHandle() const;
     u64 filesystemDomainTable() const;
     const ounce::RetainedMemoryConfig& memoryChannel() const;
+    /// Gives a new HEN copies of everything the bootstrap gave this one, and
+    /// starts its game arming.
+    Result handOver(Service* hen) const;
+    /// True when the Loader gate is free for PluginLauncher: game arming has
+    /// not parked it, and is not recovering it or following a launch. That
+    /// includes the time that hbmenu or a game runs.
+    bool gateIsFree() const;
+    /// Closes the package that the running program was started from, before
+    /// a HEN reload. False while Loader still has it open.
+    bool releasePackage();
+    /// True while game arming holds Loader's requests. A launch that waits
+    /// for Loader then keeps PM from answering, so the main loop, which has
+    /// to let Loader go on, must not ask PM anything.
+    bool holdsLoader() const;
+    /// What PluginLauncher borrows to launch a plugin as HEN launches games.
+    const ounce::LoaderGateConfig& gateConfig() const { return gate_config_; }
+    const ounce::DomainMountConfig& mountConfig() const { return mount_config_; }
+    Handle readerSession() const { return reader_session_; }
+    /// Takes a session with a new RO, before game arming has used the old.
+    Result replaceReaderSession(Handle session);
+    bool started() const { return started_; }
     void step();
     HenGameStatus status() const;
 

@@ -32,8 +32,10 @@ enum class FsImageStep : u32 {
 
 /// Read-only qualification before any FS heap or code patch is attempted.
 /// The FS text must be one of the builds with a plan in fs_plan.cpp, and
-/// match its fingerprints and every word its hooks displace.
-Result qualifyFsImage(Service* ro, Handle fs_process,
+/// match its fingerprints and every word its hooks displace. heap_growth is
+/// how much the caller will grow FS's heap: FsHeapExpansion, or zero when an
+/// earlier HEN has grown it already.
+Result qualifyFsImage(Service* ro, Handle fs_process, u64 heap_growth,
                       QualifiedFsImage* output, FsImageStep* step);
 
 /// Finds an unmapped ASLR span for the executable alias of FS-owned heap

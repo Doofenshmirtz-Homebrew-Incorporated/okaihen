@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// The checks of plugin files: incomplete NSOs and plugin-status.txt.
+#include <assert.h>
+#include <string.h>
+
+#include "../source/plugin_image.hpp"
+
+namespace {
+
+void testNso() {
+    u8 header[ounce::NsoHeaderSize] = {};
+    assert(!ounce::isCompleteNso(header, 0x1000));
+    memcpy(header, "NSO0", 4);
+    const u32 offsets[3] = {0x100, 0x400, 0x800};
+    const u32 sizes[3] = {0x300, 0x400, 0x123};
+    for (u32 segment = 0; segment < 3; segment++) {
+        memcpy(header + 0x10 + segment * 0x10, &offsets[segment], 4);
+        memcpy(header + 0x60 + segment * 4, &sizes[segment], 4);
+    }
+    assert(ounce::isCompleteNso(header, 0x923));
+    assert(!ounce::isCompleteNso(header, 0x922));
+    assert(!ounce::isCompleteNso(header, 0x80));
+    // The sum does not wrap.
+    const u32 large = 0xFFFFFFFF;
+    memcpy(header + 0x60, &large, 4);
+    assert(!ounce::isCompleteNso(header, 0x923));
+}
+
+void testStatusFile() {
+    const char text[] =
+        "first: running\n"
+        "broken: not started (stage 2, result 00000202)\n"
+        "second: running; HEN lists its service\n"
+        "a-name-too-long-for-the-buffer: running\n"
+        "third: running, but not ready after 5 seconds; its service is not listed";
+    const char* cursor = text;
+    const char* end = text + sizeof(text) - 1;
+    char name[16];
+    assert(ounce::nextStartedPlugin(&cursor, end, name, sizeof(name)) && !strcmp(name, "first"));
+    assert(ounce::nextStartedPlugin(&cursor, end, name, sizeof(name)) && !strcmp(name, "second"));
+    assert(ounce::nextStartedPlugin(&cursor, end, name, sizeof(name)) && !strcmp(name, "third"));
+    assert(!ounce::nextStartedPlugin(&cursor, end, name, sizeof(name)));
+}
+
+} // namespace
+
+int main() {
+    testNso();
+    testStatusFile();
+    return 0;
+}

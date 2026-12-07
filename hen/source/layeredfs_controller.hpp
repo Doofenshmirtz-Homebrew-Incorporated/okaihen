@@ -8,6 +8,7 @@
 #include "launch_watchdog.hpp"
 #include "sm_proxy.hpp"
 #include "config.hpp"
+#include "../../common/hen_reload.h"
 #include "../../layeredfs/codefs_bindings.hpp"
 
 class LayeredFsInstallation;
@@ -43,6 +44,24 @@ class LayeredFsController {
     /// pass: false when the pass went to an installation step, or after FS
     /// was left unsafe.
     [[nodiscard]] bool step();
+
+    /// True when the main loop may leave out step() for a while: nothing is
+    /// being installed, no launch is held, and FS is safe.
+    bool canPause() const;
+
+    /// What an earlier HEN left in FS. Set before the first step().
+    void setCarry(const HenLayeredFsCarry& carry) { carry_ = carry; }
+    /// True once LayeredFS is installed, switched off, or has failed.
+    bool settled() const;
+    /// True when a HEN reload may take LayeredFS out of FS.
+    bool canRemove() const { return canPause() && settled(); }
+    /// True when PM holds a new application. It makes no PM call.
+    bool launchArrived() { return application_hook_.launchArrived(); }
+    /// LayeredFsInstallation::uninstall(), for a HEN reload.
+    Result remove(HenLayeredFsCarry* carry, bool* changed);
+    void lastBusyMask(u32* slots, u32* dirs, u32* files) const;
+    /// Stops holding new applications, for a HEN reload. Asks PM.
+    void releaseLaunches() { application_hook_.release(); }
 
     /// The reply of GetLayeredFsStatus.
     HenLayeredFsStatus status() const;
@@ -83,6 +102,7 @@ class LayeredFsController {
     Service ro_ = {};
     HenLayeredFsStatus status_ = {HenLayeredFsPhase_Waiting, 0, 0};
     bool enabled_ = true;
+    HenLayeredFsCarry carry_ = {};
     LayeredFs::CodeFsModuleSettings module_settings_ = {};
     u64 last_prepared_process_ = 0;
     u64 overlay_process_id_ = 0;
