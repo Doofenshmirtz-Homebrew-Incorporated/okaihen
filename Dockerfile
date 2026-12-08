@@ -26,10 +26,11 @@ RUN make -j"$(nproc)" \
     && if [ "$RELEASE" = 1 ]; then \
         make -j"$(nproc)" -f release/Makefile RELEASE_ZIP=/out/kaiHEN.zip VERSION="$VERSION"; \
     else \
-        mkdir -p /out/ro /out/hen /out/attach /out/libkaihen \
+        mkdir -p /out/ro /out/hen /out/attach /out/overlay /out/libkaihen \
         && cp ro/build/main /out/ro/main \
         && cp hen/build/main /out/hen/main \
         && cp attach/build/subsdk /out/attach/subsdk \
+        && cp overlay/build/main /out/overlay/main \
         && cp bootstrap/build/bootstrap.bin /out/bootstrap.bin \
         && cp libkaihen/build/kaihen-jit.o libkaihen/build/libkaihen.a \
               libkaihen/build/libkaihen_plugin.a /out/libkaihen/; \

@@ -40,8 +40,8 @@ jobs:
           docker build --build-arg DEVKIT_IMAGE=ounce-devkit \
               --output type=local,dest=out .
           zip="okaihen.zip"
-          (cd out && zip -q -r -X "$zip" ro hen bootstrap.bin libkaihen)
-          (cd out && sha256sum "$zip" ro/main hen/main bootstrap.bin libkaihen/* > SHA256SUMS.txt)
+          (cd out && zip -q -r -X "$zip" ro hen attach overlay bootstrap.bin libkaihen)
+          (cd out && sha256sum "$zip" ro/main hen/main attach/subsdk overlay/main bootstrap.bin libkaihen/* > SHA256SUMS.txt)
           cat out/SHA256SUMS.txt
 
       - name: Upload build artifacts
