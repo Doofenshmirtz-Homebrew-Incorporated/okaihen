@@ -10,6 +10,7 @@
 #include "toast_manager.hpp"
 #include "toast_renderer.hpp"
 #include "vi2_surface.hpp"
+#include "ovlloader_ipc.h"
 
 #include <kaihen/overlay.h>
 #include <kaihen/plugin.h>
@@ -68,7 +69,8 @@ enum SettingIndex {
     Set_OvlLoader     = 3,
     Set_Logging       = 4,
     Set_HhTransform   = 5,
-    Set_Count         = 6,
+    Set_GlobalToasts  = 6,
+    Set_Count         = 7,
 };
 
 struct OverlayContext {
@@ -87,20 +89,31 @@ struct OverlayContext {
     bool                          hook_active = false;
     u64                           last_hook_tick = 0;
 
+    // Toast panel for the in-game hook (OvlLoaderCmd_GetToastFrame), guarded
+    // by lock. toast_frame_w == 0 means no toasts.
+    u32                           toast_frame_seq = 0;
+    u16                           toast_frame_w = 0;
+    u16                           toast_frame_h = 0;
+
     KaihenPluginSetting settings[Set_Count] = {
         { "enabled",       "Enable Global Overlay",   KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
         { "hw_monitor",    "Hardware Monitor",        KaihenPluginSetting_Bool, 0, 0, 1, 1, {0, 0, 0} },
-        { "notifications", "Toast Notifications",     KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
-        { "ovlloader",     "OvlLoader / Ultrahand",   KaihenPluginSetting_Bool, 0, 0, 1, 1, {0, 0, 0} },
+        { "notifications", "Notifications (may crash)", KaihenPluginSetting_Bool, 0, 0, 1, 1, {0, 0, 0} },
+        { "ovlloader",     "Ultrahand (may crash)",   KaihenPluginSetting_Bool, 0, 0, 1, 1, {0, 0, 0} },
         { "logging",       "Write Overlay Log",       KaihenPluginSetting_Bool, 0, 0, 1, 1, {0, 0, 0} },
         // Temporary, to find on hardware which vi2:m2 525 transform undoes
         // the handheld mirror: 0 mirrors the frame in software instead.
         { "hh_transform",  "Handheld Transform (test)", KaihenPluginSetting_Int, 0, 0, 3, 1, {0, 0, 0} },
+        // Shows toasts over unhooked games by taking the screens for a few
+        // seconds: see the toast burst in the main loop.
+        { "global_toasts", "Global Toasts (may crash)", KaihenPluginSetting_Bool, 0, 0, 1, 1, {0, 0, 0} },
     };
     KaihenPluginSettingsTable settings_table{};
 };
 
 char g_fs_path[FS_MAX_PATH];
+uint16_t g_toast_frame[OVLLOADER_TOAST_MAX_PIXELS];       // guarded by ctx.lock
+uint32_t g_toast_render_tmp[OVLLOADER_TOAST_MAX_PIXELS];  // main loop only
 kaihen::overlay::AppRegistration g_list_apps_tmp[kaihen::overlay::kMaxRegisteredApps];
 u64    g_blocked_aruids[32];
 size_t g_blocked_aruid_count = 0;
@@ -222,6 +235,53 @@ void logLine(OverlayContext* ctx, const char* line) {
     const size_t len = std::strlen(line);
     (void)fsFileWrite(&f, sz, line, len, FsWriteOption_Flush);
     fsFileClose(&f);
+}
+
+/// Temporary probe (Documentation/Research: OVLN system notifications): can
+/// this plugin open PSC's ovln:snd and create a sender for the Overlay
+/// applet's source "overlay"? Sends nothing: it reads the queue count and
+/// closes. The result goes to /kaihen/logs/ovln-probe.log every boot.
+void probeOvlnSender(OverlayContext* ctx) {
+    char text[256];
+    Handle h = INVALID_HANDLE;
+    const Result rc_sm = smGetServiceOriginal(&h, smEncodeName("ovln:snd"));
+    Result rc_open = 0, rc_count = 0;
+    u32 count = 0;
+    if (R_SUCCEEDED(rc_sm)) {
+        Service root{};
+        serviceCreate(&root, h);
+        const struct {
+            char source[16];
+            u32  capacity;
+            u32  padding;
+        } in = { "overlay", 1, 0 };
+        static_assert(sizeof(in) == 24, "ovln:snd command 0 takes 24 bytes");
+        Service sender{};
+        rc_open = serviceDispatchIn(&root, 0, in,
+            .out_num_objects = 1,
+            .out_objects = &sender,
+        );
+        if (R_SUCCEEDED(rc_open)) {
+            rc_count = serviceDispatchOut(&sender, 1, count);
+            serviceClose(&sender);
+        }
+        serviceClose(&root);
+    }
+    const int n = std::snprintf(text, sizeof(text),
+        "ovln:snd sm=0x%08x\nsender(source=overlay, capacity=1)=0x%08x\n"
+        "queue count rc=0x%08x count=%u\n",
+        rc_sm, rc_open, rc_count, count);
+    if (!ctx->sd_ok || n <= 0)
+        return;
+    (void)fsFsCreateDirectory(&ctx->sd, "/kaihen/logs");
+    static const char kProbePath[] = "/kaihen/logs/ovln-probe.log";
+    (void)fsFsDeleteFile(&ctx->sd, kProbePath);
+    (void)fsFsCreateFile(&ctx->sd, kProbePath, n, 0);
+    FsFile f{};
+    if (R_SUCCEEDED(fsFsOpenFile(&ctx->sd, kProbePath, FsOpenMode_Write, &f))) {
+        (void)fsFileWrite(&f, 0, text, static_cast<size_t>(n), FsWriteOption_Flush);
+        fsFileClose(&f);
+    }
 }
 
 void pollHid(bool hid_ok, u64* out_btns, s32* out_lx, s32* out_ly, s32* out_rx, s32* out_ry) {
@@ -389,6 +449,27 @@ Result handleCommand(u32 command_id, const void* input, size_t input_size,
     }
 
     switch (command_id) {
+    case KaihenOverlayCmd_OvlGetToastFrame: {
+        u32 last_seq = 0;
+        if (input && input_size >= sizeof(last_seq))
+            std::memcpy(&last_seq, input, sizeof(last_seq));
+        OvlFrameReply rep{};
+        rep.format = OvlFbFormat_RGBA4444;
+        mutexLock(&ctx->lock);
+        rep.frame_seq = ctx->toast_frame_seq;
+        rep.width     = ctx->toast_frame_w;
+        rep.height    = ctx->toast_frame_h;
+        rep.byte_size = static_cast<u32>(rep.width) * rep.height * 2u;
+        if (rep.width != 0 && rep.frame_seq != last_seq && buffers && buffers->recv_buf &&
+            buffers->recv_buf_size >= rep.byte_size) {
+            std::memcpy(buffers->recv_buf, g_toast_frame, rep.byte_size);
+            rep.copied = 1;
+        }
+        mutexUnlock(&ctx->lock);
+        std::memcpy(output, &rep, sizeof(rep));
+        *output_size = sizeof(rep);
+        return 0;
+    }
     case KaihenOverlayCmd_GetStatus: {
         KaihenOverlayStatus st{};
         st.api_version = KAIHEN_OVERLAY_API_VERSION;
@@ -580,6 +661,7 @@ int main(void) {
     // they could not create their folders or save their configs.
     const bool sdmc_mounted = ctx.sd_ok && R_SUCCEEDED(fsdevMountSdmc());
     loadSettings(&ctx);
+    probeOvlnSender(&ctx);
     ctx.toasts.setNotificationsEnabled(ctx.settings[Set_Notifications].value != 0);
     ctx.hid_ok = initOverlayHid();
     const bool omm_ok = R_SUCCEEDED(ommInitialize());
@@ -640,10 +722,16 @@ int main(void) {
     bool prev_has_notifs  = false;
     bool hud_dirty        = true;
     bool prev_home_down   = false;
+    // Toast burst state: whether the game (not the Home Menu) is in front,
+    // guessed from HOME presses, and when the current burst started.
+    bool     game_in_front     = false;
+    uint64_t burst_started_ms  = 0;
+    bool     burst_spent       = false;
     u64  last_app_pid     = 0;
     uint64_t next_hid_retry_ms      = 0;
     uint64_t next_mode_poll_ms      = 0;
     bool     handheld               = false;
+    u32      toast_panel_sig        = 0;
     bool     mirrored               = false;
     uint64_t app_launch_grace_until = 0;
     kaihen::overlay::ActiveToast     toasts_snap[kaihen::overlay::kMaxToasts]{};
@@ -689,6 +777,9 @@ int main(void) {
         }
         if (home_edge && kaihen::overlay::ovlHostIsVisible())
             kaihen::overlay::ovlHostPollGlobalInput(0, 0, 0, 0, 0, true);
+        // HOME from a game shows the Home Menu; HOME there returns to the game.
+        if (home_edge && ctx.surface.hasActiveApp())
+            game_in_front = !game_in_front;
 
         if (ctx.surface.isReady() && t_ms >= next_s0_refresh_ms) {
             const bool route_home = (t_ms < app_launch_grace_until);
@@ -698,6 +789,7 @@ int main(void) {
             if (cur_app != last_app_pid) {
                 const u64 prev_app = last_app_pid;
                 last_app_pid = cur_app;
+                game_in_front = (cur_app != 0); // a game starts in front
                 if (prev_app == 0 && cur_app != 0) {
                     // New app launching: let am/adraw own the 1.2s splash->first-frame
                     // handoff so screen0 never flashes black before the app presents.
@@ -773,6 +865,36 @@ int main(void) {
             prev_combo = false;
         }
 
+        // A hooked game draws toasts itself from this panel; VI2 stays off there.
+        {
+            u32 sig = static_cast<u32>(in_game_hook ? n_toasts : 0);
+            for (size_t i = 0; in_game_hook && i < n_toasts; ++i)
+                sig = sig * 31u + toasts_snap[i].id;
+            if (sig != toast_panel_sig) {
+                toast_panel_sig = sig;
+                uint32_t w = 0, h = 0;
+                const bool drawn = in_game_hook && n_toasts > 0 &&
+                    kaihen::overlay::renderToastPanel(g_toast_render_tmp, OVLLOADER_TOAST_MAX_W,
+                                                      OVLLOADER_TOAST_MAX_H, toasts_snap, n_toasts,
+                                                      &w, &h);
+                mutexLock(&ctx.lock);
+                if (drawn) {
+                    for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i) {
+                        const uint32_t p = g_toast_render_tmp[i];
+                        g_toast_frame[i] = static_cast<uint16_t>(
+                            (((p >>  4) & 0xFu))       |   // r
+                            (((p >> 12) & 0xFu) << 4)  |   // g
+                            (((p >> 20) & 0xFu) << 8)  |   // b
+                            (0xFu << 12));                 // opaque
+                    }
+                }
+                ctx.toast_frame_w = drawn ? static_cast<u16>(w) : 0;
+                ctx.toast_frame_h = drawn ? static_cast<u16>(h) : 0;
+                ++ctx.toast_frame_seq;
+                mutexUnlock(&ctx.lock);
+            }
+        }
+
         // Keybind only toggles Ultrahand (ovl_visible). Hardware Monitor and
         // notifications stay visible anytime on Home Menu and unhooked games.
         const bool in_launch_grace = (t_ms < app_launch_grace_until);
@@ -784,8 +906,31 @@ int main(void) {
         // routing of every screen and capture endpoint (System Settings and
         // other applets lose screen0). So the route is on only while the
         // Ultrahand menu is open; the HW monitor and toasts draw inside it.
+        //
+        // Global Toasts (opt-in) make one exception: while a game without the
+        // libinject hook is in front, the route goes on for at most
+        // kToastBurstMs so a toast shows over it; screen0 then belongs to the
+        // game, the one client known to be right. Screenshots taken meanwhile
+        // are blank and an applet opened over the game (keyboard, profile
+        // picker) can be hidden. HOME ends the burst at once. Toasts over the
+        // Home Menu or applets are not shown.
+        constexpr uint64_t kToastBurstMs = 4000;
+        if (n_toasts == 0)
+            burst_spent = false;
+        const bool burst_allowed = ctx.settings[Set_GlobalToasts].value != 0 && n_toasts > 0 &&
+                                   !burst_spent && game_in_front && ctx.surface.hasActiveApp() &&
+                                   !home_edge;
+        if (burst_allowed && burst_started_ms == 0)
+            burst_started_ms = t_ms;
+        if (!burst_allowed)
+            burst_started_ms = 0;
+        else if (t_ms - burst_started_ms >= kToastBurstMs) {
+            burst_spent      = true; // until these toasts are gone
+            burst_started_ms = 0;
+        }
+        const bool toast_burst = burst_allowed && !burst_spent;
         const bool need_display = enabled && ctx.surface.isReady() && !in_game_hook && !in_launch_grace &&
-                                  ovl_visible;
+                                  (ovl_visible || toast_burst);
 
         const bool ovl_changed = (ovl_visible != prev_ovl_visible);
         if (ovl_changed) {

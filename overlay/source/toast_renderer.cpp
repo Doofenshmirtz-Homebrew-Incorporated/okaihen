@@ -298,7 +298,88 @@ void drawToastCard(uint32_t* fb, uint32_t width, uint32_t height, uint32_t strid
     }
 }
 
+// Toast card geometry, shared by both renderers.
+constexpr int kToastMinW    = 220;
+constexpr int kToastMaxW    = 360;
+constexpr int kToastPadX    = 18;
+constexpr int kToastPadY    = 14;
+constexpr int kToastTitleH  = 22;
+constexpr int kToastBodyLh  = 21;
+constexpr int kToastGapY    = 8;
+
+struct ToastLayout {
+    int         w = 0;
+    int         h = 0;
+    WrappedLine lines[kMaxWrapLines]{};
+    size_t      n_lines = 0;
+};
+
+ToastLayout layoutToast(const ActiveToast& t) {
+    ToastLayout l;
+    const bool has_title = (t.title[0] != '\0');
+    const bool has_body  = (t.body[0] != '\0');
+    const int tw_title = has_title ? measureText(t.title, true) : 0;
+    const int tw_body  = has_body ? measureText(t.body, true) : 0;
+    const int max_tw   = (tw_title > tw_body) ? tw_title : tw_body;
+
+    l.w = max_tw + kToastPadX * 2 + 6;
+    if (l.w < kToastMinW) l.w = kToastMinW;
+    if (l.w > kToastMaxW) l.w = kToastMaxW;
+    l.n_lines = has_body ? wrapText(t.body, l.w - kToastPadX * 2, true, l.lines) : 0;
+
+    int content_h = 0;
+    if (has_title) content_h += kToastTitleH;
+    content_h += static_cast<int>(l.n_lines) * kToastBodyLh;
+    l.h = kToastPadY * 2 + content_h;
+    return l;
+}
+
 } // namespace
+
+bool renderToastPanel(uint32_t* buf, uint32_t max_w, uint32_t max_h,
+                      const ActiveToast* toasts, size_t toast_count,
+                      uint32_t* out_w, uint32_t* out_h) {
+    *out_w = 0;
+    *out_h = 0;
+    if (!buf || !toasts || toast_count == 0)
+        return false;
+    const size_t limit = (toast_count < kMaxVisibleToasts) ? toast_count : kMaxVisibleToasts;
+    ToastLayout layouts[kMaxVisibleToasts];
+    size_t visible = 0;
+    int panel_w = 0;
+    int panel_h = 0;
+    for (size_t i = 0; i < limit; ++i) {
+        layouts[i] = layoutToast(toasts[i]);
+        const int needed = panel_h + (i > 0 ? kToastGapY : 0) + layouts[i].h;
+        if (static_cast<uint32_t>(needed) > max_h)
+            break; // the rest do not fit
+        panel_h = needed;
+        if (layouts[i].w > panel_w) panel_w = layouts[i].w;
+        visible = i + 1;
+    }
+    if (panel_w <= 0 || panel_h <= 0 || static_cast<uint32_t>(panel_w) > max_w)
+        return false;
+
+    // The game hook copies the panel without blending, so it is opaque: the
+    // gaps and corners take the cards' own dark slate.
+    const uint32_t backing = packRgba(30, 37, 48, 255);
+    for (size_t i = 0; i < static_cast<size_t>(panel_w) * static_cast<size_t>(panel_h); ++i)
+        buf[i] = backing;
+
+    int cur_y = 0;
+    for (size_t i = 0; i < visible; ++i) {
+        ActiveToast t = toasts[i];
+        t.alpha   = 1.0f; // no fade or slide in a copied panel
+        t.slide_t = 1.0f;
+        drawToastCard(buf, static_cast<uint32_t>(panel_w), static_cast<uint32_t>(panel_h),
+                      static_cast<uint32_t>(panel_w), 0, cur_y, panel_w, layouts[i].h, t,
+                      layouts[i].lines, layouts[i].n_lines);
+        cur_y += layouts[i].h + kToastGapY;
+    }
+    *out_w = static_cast<uint32_t>(panel_w);
+    *out_h = static_cast<uint32_t>(panel_h);
+    return true;
+}
 
 void renderToastsAndBadges(uint32_t* fb, uint32_t width, uint32_t height,
                            uint32_t stride_px,
@@ -311,38 +392,16 @@ void renderToastsAndBadges(uint32_t* fb, uint32_t width, uint32_t height,
 
     // 1. Compact PS5 frosted-glass system toasts at top-left (shifts to top-right
     //    below Hardware Monitor while Ultrahand drawer is open).
-    constexpr int kMinW      = 220;
-    constexpr int kMaxW      = 360;
-    constexpr int kPadX      = 18;
-    constexpr int kPadY      = 14;
-    constexpr int kTitleH    = 22;
-    constexpr int kBodyLh    = 21;
     constexpr int kMarginX   = 20;
     constexpr int kMarginTop = 18;
-    constexpr int kGapY      = 8;
 
     int cur_y = (align_right && top_offset_y > 0) ? (top_offset_y + 10) : kMarginTop;
     const size_t visible_toasts = (toast_count < kMaxVisibleToasts) ? toast_count : kMaxVisibleToasts;
     for (size_t i = 0; i < visible_toasts; ++i) {
         const ActiveToast& t = toasts[i];
-        const bool has_title = (t.title[0] != '\0');
-        const bool has_body  = (t.body[0] != '\0');
-
-        const int tw_title = has_title ? measureText(t.title, true) : 0;
-        const int tw_body  = has_body ? measureText(t.body, true) : 0;
-        const int max_tw   = (tw_title > tw_body) ? tw_title : tw_body;
-
-        int card_w = max_tw + kPadX * 2 + 6;
-        if (card_w < kMinW) card_w = kMinW;
-        if (card_w > kMaxW) card_w = kMaxW;
-
-        WrappedLine lines[kMaxWrapLines]{};
-        const size_t n_lines = has_body ? wrapText(t.body, card_w - kPadX * 2, true, lines) : 0;
-
-        int content_h = 0;
-        if (has_title) content_h += kTitleH;
-        if (n_lines > 0) content_h += static_cast<int>(n_lines) * kBodyLh;
-        const int card_h = kPadY * 2 + content_h;
+        const ToastLayout l = layoutToast(t);
+        const int card_w = l.w;
+        const int card_h = l.h;
 
         const int slide_dist = card_w + kMarginX + 12;
         const int off_x = static_cast<int>((1.0f - t.slide_t) * static_cast<float>(slide_dist));
@@ -351,8 +410,8 @@ void renderToastsAndBadges(uint32_t* fb, uint32_t width, uint32_t height,
                                : (kMarginX - off_x);
 
         drawToastCard(fb, width, height, stride_px, card_x, cur_y,
-                      card_w, card_h, t, lines, n_lines);
-        cur_y += card_h + kGapY;
+                      card_w, card_h, t, l.lines, l.n_lines);
+        cur_y += card_h + kToastGapY;
     }
 
     // 2. Compact registered-app status pills at bottom-right.

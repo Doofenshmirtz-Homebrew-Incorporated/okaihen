@@ -21,6 +21,11 @@ extern "C" {
 // RGBA4444 = 2 bytes/pixel = 645,120 bytes (630 KiB).
 #define OVLLOADER_FB_MAX_BYTES_4444 (OVLLOADER_FB_MAX_PIXELS * 2u)
 
+// Toast panel served to the in-game hook (OvlLoaderCmd_GetToastFrame), RGBA4444.
+#define OVLLOADER_TOAST_MAX_W 384u
+#define OVLLOADER_TOAST_MAX_H 512u
+#define OVLLOADER_TOAST_MAX_PIXELS (OVLLOADER_TOAST_MAX_W * OVLLOADER_TOAST_MAX_H)
+
 typedef enum OvlFbFormat {
     OvlFbFormat_RGBA4444 = 0, ///< 16-bit RGBA4444 (libtesla default)
     OvlFbFormat_RGBA8888 = 1, ///< 32-bit RGBA8888
@@ -39,6 +44,11 @@ typedef enum OvlLoaderCmd {
     /// Explicitly show (1), hide (0), or toggle (2) the overlay visibility.
     /// In: u32 mode, Out: u32 active
     OvlLoaderCmd_SetVisible     = 33,
+    /// Copy the current toast panel (opaque RGBA4444, 720p pixels) into the
+    /// caller's recv buffer when its frame_seq differs from last_seq.
+    /// In: u32 last_seq, RecvBuf: pixel data, Out: OvlFrameReply
+    /// (width 0 = no toasts; copied = 1 when pixels were written).
+    OvlLoaderCmd_GetToastFrame  = 35,
 } OvlLoaderCmd;
 
 /// Input snapshot sent from libinject (subsdk9) to nx-ovlloader each frame.

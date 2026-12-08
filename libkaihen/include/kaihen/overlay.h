@@ -71,6 +71,7 @@ typedef enum {
     KaihenOverlayCmd_OvlLaunch               = 32,
     KaihenOverlayCmd_OvlSetVisible           = 33,
     KaihenOverlayCmd_SetHookActive           = 34,
+    KaihenOverlayCmd_OvlGetToastFrame        = 35,
 } KaihenOverlayCmd;
 
 typedef struct {

@@ -16,4 +16,12 @@ void renderToastsAndBadges(uint32_t* fb, uint32_t width, uint32_t height,
                            bool align_right = false,
                            int top_offset_y = 0);
 
+/// Renders the visible toasts as one opaque stacked panel into @p buf
+/// (stride = the returned width) for the in-game hook, which copies it into
+/// the game's frame. Returns false when there is nothing to show or it does
+/// not fit in @p max_w x @p max_h.
+bool renderToastPanel(uint32_t* buf, uint32_t max_w, uint32_t max_h,
+                      const ActiveToast* toasts, size_t toast_count,
+                      uint32_t* out_w, uint32_t* out_h);
+
 } // namespace kaihen::overlay
