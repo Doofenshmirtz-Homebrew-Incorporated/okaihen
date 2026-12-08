@@ -16,6 +16,15 @@ cc -std=gnu11 -O2 -Wall -Wextra -Werror \
     -o "$TMP/test_plugin_nro"
 "$TMP/test_plugin_nro"
 
+# The settings helper, against libnx's type headers and tests/host/switch.h.
+NX_INCLUDE="${DEVKITPRO:-/opt/devkitpro}/libnx/include"
+cc -std=gnu11 -O2 -Wall -Wextra -Werror \
+    -I"$DIR/include" -I"$DIR/tests/host" -I"$NX_INCLUDE" \
+    "$DIR/source/plugin_settings.c" \
+    "$DIR/tests/test_plugin_settings.c" \
+    -o "$TMP/test_plugin_settings"
+"$TMP/test_plugin_settings"
+
 # 2. Build a real AArch64 .nro using kaihen_nro.specs + libkaihen_nro.a + elf2nro,
 #    and verify its NRO0 header matches kaiHEN ro's image.cpp constraints.
 DEVKITPRO="${DEVKITPRO:-/opt/devkitpro}"

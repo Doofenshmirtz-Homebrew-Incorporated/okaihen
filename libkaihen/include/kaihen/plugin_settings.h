@@ -94,8 +94,9 @@ NX_INLINE Result kaihenPluginSettingsSetSetting(Service* service,
 }
 
 /// A plugin-owned settings table. The plugin sets `apply` when a change must
-/// be applied immediately; on success the helper writes the new value before
-/// calling it. `apply` may be NULL.
+/// be applied immediately. The helper writes the new value into the table
+/// before calling it, so `apply` can persist the whole table; if `apply`
+/// fails, the helper restores the old value. `apply` may be NULL.
 typedef Result (*KaihenPluginSettingsApply)(void* context,
                                             const KaihenPluginSetting* setting);
 

@@ -52,9 +52,20 @@ public:
     }
 
     uint32_t* beginFrame(uint32_t* out_stride_px);
+    /// Mirrors each frame left to right at present. The handheld panel shows
+    /// this layer mirrored while docked output does not; no VI2 transform
+    /// for the layer is known, so the frame is mirrored in software.
+    void      setMirrorX(bool mirror) { m_mirror_x = mirror; }
+    /// Sends vi2:m2 command 525 for the overlay's endpoints (screen1,
+    /// screen2) with this transform. The transform values are AM's and are
+    /// not decoded yet; 0 is what docked output uses.
+    void      setEndpointTransform(u32 transform);
     Result    presentFrame();
 
 private:
+    /// Routes screen0 only while the route is enabled, unless forced.
+    void routeScreen0(bool prefer_home, bool force);
+
 #if defined(__SWITCH2__)
     TipcService m_vi2v_root{};
     TipcService m_grv{};
@@ -85,10 +96,12 @@ private:
     u64  m_last_app_pid  = 0;
     u8   m_cur_buf       = 0;
     u32  m_present_count = 0;
+    u32  m_endpoint_transform = 0;
 #endif
     LogFn m_log_fn   = nullptr;
     void* m_log_user = nullptr;
     bool  m_ready    = false;
+    bool  m_mirror_x = false;
 };
 
 } // namespace kaihen::overlay

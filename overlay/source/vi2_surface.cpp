@@ -149,14 +149,32 @@ Result m2OpenSelector(TipcService* root, u32 selector, TipcService* out_m2) {
     );
 }
 
-Result m2RouteScreen(TipcService* m2, u64 screen_name, u64 display_name, u64 endpoint_name) {
+/// Binds an endpoint (screen0, screen1, ...) in this vi2:m2 session's table to
+/// the client keyed (kind, id). While the session is enabled, its whole table
+/// overrides adraw's for every endpoint that selector 0x8001 may bind,
+/// bound or not (Documentation/Research/vi2-m2-endpoint-routing).
+Result m2RouteScreen(TipcService* m2, u64 screen_name, u64 kind, u64 id) {
     const struct {
         u64 screen_name;
-        u64 display_name;
-        u64 endpoint_name;
-    } in = { screen_name, display_name, endpoint_name };
+        u64 kind;
+        u64 id;
+    } in = { screen_name, kind, id };
     static_assert(sizeof(in) == 24, "vi2:m2 cmd 521 payload must be 24 bytes");
     return tipcDispatchIn(m2, 521, in);
+}
+
+/// Sets an endpoint's parameters in this session's table: a transform from
+/// AM in handheld mode, then a rectangle. adraw always sends a rectangle;
+/// an all-zero record is what the overlay has always used, and it displays.
+Result m2SetEndpointParams(TipcService* m2, u64 screen_name, u32 transform) {
+    const struct {
+        u64 screen_name;
+        u64 transform;
+        u16 left, top, right, bottom;
+        u64 reserved;
+    } in = { screen_name, transform, 0, 0, 0, 0, 0 };
+    static_assert(sizeof(in) == 32, "vi2:m2 cmd 525 payload must be 32 bytes");
+    return tipcDispatchIn(m2, 525, in);
 }
 
 Result m2SetEnabled(TipcService* m2, bool enable) {
@@ -504,6 +522,10 @@ void Vi2Surface::shutdown() {
 }
 
 void Vi2Surface::refreshScreen0(bool prefer_home) {
+    routeScreen0(prefer_home, false);
+}
+
+void Vi2Surface::routeScreen0(bool prefer_home, bool force) {
 #if defined(__SWITCH2__)
     if (!m_vi2m2_open)
         return;
@@ -517,6 +539,11 @@ void Vi2Surface::refreshScreen0(bool prefer_home) {
         pmdmntExit();
     }
     m_last_app_pid = app_pid;
+    // Idle, screen0 belongs to am/adraw: re-routing it here every poll pulls
+    // the screen away from whatever applet am has just put in front (System
+    // Settings, for one).
+    if (!m_vi2m2_enabled && !force)
+        return;
     const u64 home_id = (adraw_pid != 0) ? adraw_pid : qlaunch_pid;
     const u64 s0_id   = (!prefer_home && app_pid != 0) ? app_pid : home_id;
     if (s0_id != 0 && s0_id != m_last_s0_id) {
@@ -525,6 +552,22 @@ void Vi2Surface::refreshScreen0(bool prefer_home) {
     }
 #else
     (void)prefer_home;
+    (void)force;
+#endif
+}
+
+void Vi2Surface::setEndpointTransform(u32 transform) {
+#if defined(__SWITCH2__)
+    if (!m_vi2m2_open || transform == m_endpoint_transform)
+        return;
+    const Result rc1 = m2SetEndpointParams(&m_vi2m2, packName8("screen1"), transform);
+    const Result rc2 = m2SetEndpointParams(&m_vi2m2, packName8("screen2"), transform);
+    logf(m_log_fn, m_log_user, "[vi2] endpoint transform %u: screen1 rc=0x%08x screen2 rc=0x%08x\n",
+         transform, rc1, rc2);
+    if (R_SUCCEEDED(rc1) && R_SUCCEEDED(rc2))
+        m_endpoint_transform = transform;
+#else
+    (void)transform;
 #endif
 }
 
@@ -534,7 +577,7 @@ void Vi2Surface::setRouteEnabled(bool enable, bool prefer_home) {
         return;
     if (enable) {
         m_last_s0_id = 0;
-        refreshScreen0(prefer_home);
+        routeScreen0(prefer_home, true);
     }
     const Result rc = m2SetEnabled(&m_vi2m2, enable);
     if (R_SUCCEEDED(rc))
@@ -563,6 +606,16 @@ Result Vi2Surface::presentFrame() {
         return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
 
     u8* buf = m_fb_mem + static_cast<size_t>(m_cur_buf) * kSingleBufBytes;
+    if (m_mirror_x) {
+        auto* row = reinterpret_cast<uint32_t*>(buf);
+        for (uint32_t y = 0; y < kHeight; ++y, row += kWidth) {
+            for (uint32_t l = 0, r = kWidth - 1; l < r; ++l, --r) {
+                const uint32_t t = row[l];
+                row[l] = row[r];
+                row[r] = t;
+            }
+        }
+    }
     armDCacheFlush(buf, kSingleBufBytes);
 
     u64 avail_slots = 0;

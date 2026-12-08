@@ -55,6 +55,11 @@ void __appExit(void) {}
 namespace {
 
 constexpr const char* kLogPath = "/kaihen/logs/kaihen-overlay.log";
+/// The settings table's values, one "key=value" line each
+/// (/kaihen/config/<plugin_name>.cfg, as in plugin_nro.h).
+constexpr const char* kConfigDir  = "/kaihen/config";
+constexpr const char* kConfigPath = "/kaihen/config/" KAIHEN_OVERLAY_PLUGIN_NAME ".cfg";
+constexpr size_t kConfigMaxSize = 512;
 
 enum SettingIndex {
     Set_Enabled       = 0,
@@ -62,7 +67,8 @@ enum SettingIndex {
     Set_Notifications = 2,
     Set_OvlLoader     = 3,
     Set_Logging       = 4,
-    Set_Count         = 5,
+    Set_HhTransform   = 5,
+    Set_Count         = 6,
 };
 
 struct OverlayContext {
@@ -83,10 +89,13 @@ struct OverlayContext {
 
     KaihenPluginSetting settings[Set_Count] = {
         { "enabled",       "Enable Global Overlay",   KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
-        { "hw_monitor",    "Hardware Monitor",        KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
+        { "hw_monitor",    "Hardware Monitor",        KaihenPluginSetting_Bool, 0, 0, 1, 1, {0, 0, 0} },
         { "notifications", "Toast Notifications",     KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
-        { "ovlloader",     "OvlLoader / Ultrahand",   KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
+        { "ovlloader",     "OvlLoader / Ultrahand",   KaihenPluginSetting_Bool, 0, 0, 1, 1, {0, 0, 0} },
         { "logging",       "Write Overlay Log",       KaihenPluginSetting_Bool, 0, 0, 1, 1, {0, 0, 0} },
+        // Temporary, to find on hardware which vi2:m2 525 transform undoes
+        // the handheld mirror: 0 mirrors the frame in software instead.
+        { "hh_transform",  "Handheld Transform (test)", KaihenPluginSetting_Int, 0, 0, 3, 1, {0, 0, 0} },
     };
     KaihenPluginSettingsTable settings_table{};
 };
@@ -267,14 +276,94 @@ void pollHid(bool hid_ok, u64* out_btns, s32* out_lx, s32* out_ly, s32* out_rx, 
     if (out_ry)   *out_ry   = ry;
 }
 
+/// Applies the saved values over the compiled defaults. A missing file, an
+/// unknown key or a value that does not parse keeps the default.
+void loadSettings(OverlayContext* ctx) {
+    if (!ctx->sd_ok)
+        return;
+    static char path[FS_MAX_PATH];
+    std::memset(path, 0, sizeof(path));
+    std::strncpy(path, kConfigPath, sizeof(path) - 1);
+    FsFile f{};
+    if (R_FAILED(fsFsOpenFile(&ctx->sd, path, FsOpenMode_Read, &f)))
+        return;
+    static char text[kConfigMaxSize + 1];
+    u64 count = 0;
+    const Result rc = fsFileRead(&f, 0, text, kConfigMaxSize, FsReadOption_None, &count);
+    fsFileClose(&f);
+    if (R_FAILED(rc))
+        return;
+    text[count] = '\0';
+
+    for (char* line = text; line && *line;) {
+        char* next = std::strchr(line, '\n');
+        if (next)
+            *next++ = '\0';
+        char* eq = std::strchr(line, '=');
+        if (eq) {
+            *eq = '\0';
+            char* end = nullptr;
+            const unsigned long value = std::strtoul(eq + 1, &end, 10);
+            const bool parsed = end != eq + 1 && (*end == '\0' || *end == '\r');
+            for (KaihenPluginSetting& setting : ctx->settings) {
+                if (!parsed || std::strcmp(setting.key, line) != 0)
+                    continue;
+                if (value >= setting.min && value <= setting.max)
+                    setting.value = static_cast<u8>(value);
+                break;
+            }
+        }
+        line = next;
+    }
+}
+
+/// Writes every value of the table. The caller holds ctx->lock.
+Result saveSettings(OverlayContext* ctx) {
+    if (!ctx->sd_ok)
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    static char text[kConfigMaxSize];
+    size_t length = 0;
+    for (const KaihenPluginSetting& setting : ctx->settings) {
+        const int n = std::snprintf(text + length, sizeof(text) - length, "%s=%u\n",
+                                    setting.key, static_cast<unsigned>(setting.value));
+        if (n < 0 || static_cast<size_t>(n) >= sizeof(text) - length)
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        length += static_cast<size_t>(n);
+    }
+
+    static char path[FS_MAX_PATH];
+    std::memset(path, 0, sizeof(path));
+    std::strncpy(path, kConfigDir, sizeof(path) - 1);
+    (void)fsFsCreateDirectory(&ctx->sd, path);
+    std::memset(path, 0, sizeof(path));
+    std::strncpy(path, kConfigPath, sizeof(path) - 1);
+
+    FsFile f{};
+    Result rc = fsFsOpenFile(&ctx->sd, path, FsOpenMode_Write, &f);
+    if (R_FAILED(rc)) {
+        (void)fsFsCreateFile(&ctx->sd, path, 0, 0);
+        rc = fsFsOpenFile(&ctx->sd, path, FsOpenMode_Write, &f);
+    }
+    if (R_FAILED(rc))
+        return rc;
+    rc = fsFileSetSize(&f, static_cast<s64>(length));
+    if (R_SUCCEEDED(rc))
+        rc = fsFileWrite(&f, 0, text, length, FsWriteOption_Flush);
+    fsFileClose(&f);
+    return rc;
+}
+
+/// kaihenPluginSettingsHandle has already stored the new value, and restores
+/// the old one if this fails.
 Result onSettingChanged(void* context, const KaihenPluginSetting* setting) {
     auto* ctx = static_cast<OverlayContext*>(context);
     if (!ctx || !setting) return 0;
     mutexLock(&ctx->lock);
-    if (std::strcmp(setting->key, "notifications") == 0)
+    const Result rc = saveSettings(ctx);
+    if (R_SUCCEEDED(rc) && std::strcmp(setting->key, "notifications") == 0)
         ctx->toasts.setNotificationsEnabled(setting->value != 0);
     mutexUnlock(&ctx->lock);
-    return 0;
+    return rc;
 }
 
 Result handleCommand(u32 command_id, const void* input, size_t input_size,
@@ -358,6 +447,7 @@ Result handleCommand(u32 command_id, const void* input, size_t input_size,
         mutexLock(&ctx->lock);
         ctx->settings[Set_Notifications].value = en ? 1 : 0;
         ctx->toasts.setNotificationsEnabled(en);
+        (void)saveSettings(ctx);
         mutexUnlock(&ctx->lock);
         *output_size = 0;
         return 0;
@@ -484,7 +574,15 @@ int main(void) {
         if (R_SUCCEEDED(fsOpenSdCardFileSystem(&ctx.sd)))
             ctx.sd_ok = true;
     }
+    // __appInit above is empty, so libnx never mounted sdmc:. Ultrahand and
+    // the .ovl overlays reach the SD card only through stdio paths
+    // ("sdmc:/config/ultrahand/...", stat, mkdir, fopen); without the device
+    // they could not create their folders or save their configs.
+    const bool sdmc_mounted = ctx.sd_ok && R_SUCCEEDED(fsdevMountSdmc());
+    loadSettings(&ctx);
+    ctx.toasts.setNotificationsEnabled(ctx.settings[Set_Notifications].value != 0);
     ctx.hid_ok = initOverlayHid();
+    const bool omm_ok = R_SUCCEEDED(ommInitialize());
     if (R_SUCCEEDED(hidsysInitialize())) {
         ctx.hidsys_ok = true;
         (void)hidsysActivateHomeButton();
@@ -501,6 +599,7 @@ int main(void) {
     rc = pluginServiceStartEx(&server, control_session, handleCommand, &ctx);
     if (R_FAILED(rc)) {
         if (ctx.hid_ok) hidExit();
+        if (sdmc_mounted) fsdevUnmountAll();
         if (ctx.sd_ok) { fsFsClose(&ctx.sd); fsExit(); }
         pluginRuntimeExit();
         return static_cast<int>(rc);
@@ -540,10 +639,12 @@ int main(void) {
     bool prev_ovl_visible = false;
     bool prev_has_notifs  = false;
     bool hud_dirty        = true;
-    bool prefer_home      = false;
     bool prev_home_down   = false;
     u64  last_app_pid     = 0;
     uint64_t next_hid_retry_ms      = 0;
+    uint64_t next_mode_poll_ms      = 0;
+    bool     handheld               = false;
+    bool     mirrored               = false;
     uint64_t app_launch_grace_until = 0;
     kaihen::overlay::ActiveToast     toasts_snap[kaihen::overlay::kMaxToasts]{};
     kaihen::overlay::AppRegistration badges_snap[kaihen::overlay::kMaxRegisteredApps]{};
@@ -571,9 +672,10 @@ int main(void) {
             }
         }
 
-        // Detect HOME button rising edge while an app is running: toggle screen0
-        // between adraw (Home Menu) and app_pid so the overlay stays visible over
-        // Home Menu instead of vanishing or pinning the paused game.
+        // HOME closes the Ultrahand menu, which turns our vi2:m2 route off and
+        // gives every screen back to adraw, so the system's own HOME handling
+        // shows the Home Menu. Re-routing screen0 to a guessed Home Menu
+        // client instead showed black and left the menu over it.
         bool home_edge = false;
         if (ctx.hidsys_ok) {
             if (ctx.home_event_ok)
@@ -585,21 +687,17 @@ int main(void) {
                 prev_home_down = down;
             }
         }
-        if (home_edge && ctx.surface.hasActiveApp()) {
-            prefer_home = !prefer_home;
-            ctx.surface.refreshScreen0(prefer_home);
-            next_s0_refresh_ms = t_ms + 250;
-        }
+        if (home_edge && kaihen::overlay::ovlHostIsVisible())
+            kaihen::overlay::ovlHostPollGlobalInput(0, 0, 0, 0, 0, true);
 
         if (ctx.surface.isReady() && t_ms >= next_s0_refresh_ms) {
-            const bool route_home = prefer_home || (t_ms < app_launch_grace_until);
+            const bool route_home = (t_ms < app_launch_grace_until);
             ctx.surface.refreshScreen0(route_home);
             next_s0_refresh_ms = t_ms + 250;
             const u64 cur_app = ctx.surface.activeAppPid();
             if (cur_app != last_app_pid) {
                 const u64 prev_app = last_app_pid;
                 last_app_pid = cur_app;
-                prefer_home = false;
                 if (prev_app == 0 && cur_app != 0) {
                     // New app launching: let am/adraw own the 1.2s splash->first-frame
                     // handoff so screen0 never flashes black before the app presents.
@@ -608,6 +706,27 @@ int main(void) {
                     app_launch_grace_until = 0;
                     ctx.surface.refreshScreen0(false);
                 }
+            }
+        }
+
+        // Handheld output shows the overlay's endpoints mirrored, because our
+        // vi2:m2 session replaces the transform AM gives adraw. Send a
+        // transform with command 525 when one is set, else mirror the frame.
+        if (omm_ok && t_ms >= next_mode_poll_ms) {
+            OmmOperationMode mode = OmmOperationMode_Console;
+            if (R_SUCCEEDED(ommGetOperationMode(&mode)))
+                handheld = (mode == OmmOperationMode_Handheld);
+            next_mode_poll_ms = t_ms + 500;
+        }
+        {
+            const u32 hh_transform = ctx.settings[Set_HhTransform].value;
+            const u32 transform = handheld ? hh_transform : 0;
+            const bool mirror = handheld && hh_transform == 0;
+            ctx.surface.setEndpointTransform(transform);
+            if (mirror != mirrored) {
+                mirrored = mirror;
+                ctx.surface.setMirrorX(mirror);
+                hud_dirty = true;
             }
         }
 
@@ -620,9 +739,7 @@ int main(void) {
                 hud_dirty = true;
             }
         } else if (ctx.hw_mon.isInitialized()) {
-            if (prev_ovl_visible)
-        setBackgroundInputBlocked(ctx.hidsys_ok, false);
-    ctx.hw_mon.shutdown();
+            ctx.hw_mon.shutdown();
             hud_dirty = true;
         }
 
@@ -641,9 +758,6 @@ int main(void) {
         const bool in_game_hook =
             hook_flag && (hook_tick != 0) &&
             (armTicksToNs(armGetSystemTick() - hook_tick) < 2500000000ULL);
-        if (in_game_hook)
-            prefer_home = false;
-
         if (allow_ovl && ctx.surface.isReady() && !in_game_hook) {
             u64 btns = 0;
             s32 lx = 0, ly = 0, rx = 0, ry = 0;
@@ -666,8 +780,12 @@ int main(void) {
         const bool hud_visible  = want_hud && !in_game_hook &&
                                   (!ctx.surface.hasActiveApp() || ctx.hidsys_ok);
         const bool has_notifs   = (n_toasts > 0) || (n_badges > 0);
+        // Showing anything enables our vi2:m2 session, which overrides adraw's
+        // routing of every screen and capture endpoint (System Settings and
+        // other applets lose screen0). So the route is on only while the
+        // Ultrahand menu is open; the HW monitor and toasts draw inside it.
         const bool need_display = enabled && ctx.surface.isReady() && !in_game_hook && !in_launch_grace &&
-                                  (ovl_visible || hud_visible || has_notifs);
+                                  ovl_visible;
 
         const bool ovl_changed = (ovl_visible != prev_ovl_visible);
         if (ovl_changed) {
@@ -710,7 +828,7 @@ int main(void) {
                     hud_dirty = false;
                 }
                 if (!ctx.surface.isRouteEnabled())
-                    ctx.surface.setRouteEnabled(true, prefer_home);
+                    ctx.surface.setRouteEnabled(true);
                 was_displaying   = true;
                 prev_ovl_visible = ovl_visible;
                 prev_has_notifs  = has_notifs;
@@ -746,8 +864,10 @@ int main(void) {
     pluginServiceStop(&server);
     kaihen::overlay::ovlHostShutdown();
     if (ctx.home_event_ok) eventClose(&ctx.home_event);
+    if (omm_ok) ommExit();
     if (ctx.hidsys_ok) hidsysExit();
     if (ctx.hid_ok) hidExit();
+    if (sdmc_mounted) fsdevUnmountAll();
     if (ctx.sd_ok) {
         fsFsClose(&ctx.sd);
         fsExit();
