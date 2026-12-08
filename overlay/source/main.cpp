@@ -93,6 +93,80 @@ struct OverlayContext {
 
 char g_fs_path[FS_MAX_PATH];
 kaihen::overlay::AppRegistration g_list_apps_tmp[kaihen::overlay::kMaxRegisteredApps];
+u64    g_blocked_aruids[32];
+size_t g_blocked_aruid_count = 0;
+
+Result hidsysSetAruidInput(bool permit, u64 aruid) {
+    const struct {
+        u8  permit;
+        u8  pad[7];
+        u64 aruid;
+    } in = { static_cast<u8>(permit ? 1 : 0), {0, 0, 0, 0, 0, 0, 0}, aruid };
+    return serviceDispatchIn(hidsysGetServiceSession(), 503, in);
+}
+
+void setBackgroundInputBlocked(bool hidsys_ok, bool block) {
+    if (!hidsys_ok)
+        return;
+    if (!block) {
+        for (size_t i = 0; i < g_blocked_aruid_count; ++i) {
+            if (g_blocked_aruids[i] != 0)
+                (void)hidsysSetAruidInput(true, g_blocked_aruids[i]);
+        }
+        g_blocked_aruid_count = 0;
+        if (R_SUCCEEDED(pmdmntInitialize())) {
+            u64 pid = 0;
+            if (R_SUCCEEDED(pmdmntGetApplicationProcessId(&pid)) && pid != 0)
+                (void)hidsysSetAruidInput(true, pid);
+            pid = 0;
+            if (R_SUCCEEDED(pmdmntGetProcessId(&pid, 0x0400000000001000ULL)) && pid != 0)
+                (void)hidsysSetAruidInput(true, pid);
+            pmdmntExit();
+        }
+        (void)hidsysSetAruidInput(true, 0);
+        return;
+    }
+
+    g_blocked_aruid_count = 0;
+    auto blockPid = [](u64 pid) {
+        if (pid == 0)
+            return;
+        for (size_t i = 0; i < g_blocked_aruid_count; ++i) {
+            if (g_blocked_aruids[i] == pid)
+                return;
+        }
+        if (g_blocked_aruid_count < (sizeof(g_blocked_aruids) / sizeof(g_blocked_aruids[0])))
+            g_blocked_aruids[g_blocked_aruid_count++] = pid;
+        (void)hidsysSetAruidInput(false, pid);
+    };
+
+    if (R_SUCCEEDED(pmdmntInitialize())) {
+        u64 app_pid = 0;
+        if (R_SUCCEEDED(pmdmntGetApplicationProcessId(&app_pid)) && app_pid != 0)
+            blockPid(app_pid);
+
+        // Switch 2 native system/library applets (0400000000001000..1025 + 1042)
+        for (u64 tid = 0x0400000000001000ULL; tid <= 0x0400000000001025ULL; ++tid) {
+            u64 pid = 0;
+            if (R_SUCCEEDED(pmdmntGetProcessId(&pid, tid)) && pid != 0)
+                blockPid(pid);
+        }
+        {
+            u64 pid = 0;
+            if (R_SUCCEEDED(pmdmntGetProcessId(&pid, 0x0400000000001042ULL)) && pid != 0)
+                blockPid(pid);
+        }
+        // Switch 1 compat applets (0100000000001000..1020)
+        for (u64 tid = 0x0100000000001000ULL; tid <= 0x0100000000001020ULL; ++tid) {
+            u64 pid = 0;
+            if (R_SUCCEEDED(pmdmntGetProcessId(&pid, tid)) && pid != 0)
+                blockPid(pid);
+        }
+        pmdmntExit();
+    }
+    // Keep ARUID 0 (overlay) enabled for HID input.
+    (void)hidsysSetAruidInput(true, 0);
+}
 
 bool initOverlayHid() {
     if (R_FAILED(hidInitialize()))
@@ -546,7 +620,9 @@ int main(void) {
                 hud_dirty = true;
             }
         } else if (ctx.hw_mon.isInitialized()) {
-            ctx.hw_mon.shutdown();
+            if (prev_ovl_visible)
+        setBackgroundInputBlocked(ctx.hidsys_ok, false);
+    ctx.hw_mon.shutdown();
             hud_dirty = true;
         }
 
@@ -593,10 +669,16 @@ int main(void) {
         const bool need_display = enabled && ctx.surface.isReady() && !in_game_hook && !in_launch_grace &&
                                   (ovl_visible || hud_visible || has_notifs);
 
+        const bool ovl_changed = (ovl_visible != prev_ovl_visible);
+        if (ovl_changed) {
+            setBackgroundInputBlocked(ctx.hidsys_ok, ovl_visible);
+            prev_ovl_visible = ovl_visible;
+        }
+
         if (ctx.surface.isReady()) {
             if (need_display) {
                 const bool need_redraw = !was_displaying || ovl_visible || has_notifs ||
-                                         (ovl_visible != prev_ovl_visible) ||
+                                         ovl_changed ||
                                          (has_notifs != prev_has_notifs) ||
                                          hud_dirty;
                 if (need_redraw) {
@@ -657,6 +739,8 @@ int main(void) {
         }
     }
 
+    if (prev_ovl_visible)
+        setBackgroundInputBlocked(ctx.hidsys_ok, false);
     ctx.hw_mon.shutdown();
     ctx.surface.shutdown();
     pluginServiceStop(&server);
