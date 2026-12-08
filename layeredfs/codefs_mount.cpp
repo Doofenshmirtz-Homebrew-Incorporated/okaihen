@@ -82,10 +82,12 @@ void scanPatchRoot(void* sd_filesystem,
 }
 
 bool formatLoosePath(char (&path)[CodeFsModPathCapacity], uint64_t program_id) {
-    // The folder is named after the program ID with its last three hex
-    // digits cleared, as contentsFolderId in storage_bindings.cpp names it.
-    if (!isApplicationProgramId(program_id)) return false;
-    const uint64_t base_id = program_id & ~0xfffull;
+    // Games clear their last three hex digits; system programs/applets keep
+    // their full program ID (matching contentsFolderId in storage_bindings.cpp).
+    if (!isModdableProgramId(program_id)) return false;
+    const uint64_t base_id = (program_id & 0x00ffffffffffffffull) >= 0x10000
+        ? (program_id & ~0xfffull)
+        : program_id;
     size_t position = 0;
     for (size_t index = 0; PathPrefix[index]; index++) {
         path[position++] = PathPrefix[index];

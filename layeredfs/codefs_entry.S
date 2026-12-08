@@ -8,22 +8,7 @@
  */
 .arch armv8.5-a
 
-/* Every entry counts itself in CodeFsBindingTable::active_entries, the
- * table's first field, for as long as it can return into this image. HEN
- * unmaps the image only after the count has stayed at zero. x16 and x17 are
- * free at each of these points.
- */
-.macro codefs_enter
-    ldr x16, layeredfsCodeFsBindings
-    mov x17, #1
-    ldaddal x17, x17, [x16]
-.endm
-
-.macro codefs_leave
-    ldr x16, layeredfsCodeFsBindings
-    mov x17, #-1
-    ldaddal x17, x17, [x16]
-.endm
+#include "entry_count.h"
 
 .macro codefs_call name, implementation
 .section .text.\name, "ax", %progbits
@@ -35,9 +20,9 @@
     pacibsp
     stp x29, x30, [sp, #-16]!
     mov x29, sp
-    codefs_enter
+    resident_enter
     bl \implementation
-    codefs_leave
+    resident_leave
     ldp x29, x30, [sp], #16
     retab
 .size \name, . - \name
@@ -66,7 +51,7 @@ layeredfsCodeFsMountEntry:
     mov x29, sp
     str x1, [sp, #16]
     str x4, [sp, #32]
-    codefs_enter
+    resident_enter
     ldr x16, layeredfsCodeFsMountOriginal
     cbz x16, 1f
     blr x16
@@ -77,7 +62,7 @@ layeredfsCodeFsMountEntry:
     ldr x0, [sp, #24]
     b 2f
 1:  mov w0, #0x401
-2:  codefs_leave
+2:  resident_leave
     ldp x29, x30, [sp], #48
     retab
 .size layeredfsCodeFsMountEntry, . - layeredfsCodeFsMountEntry
@@ -93,9 +78,9 @@ layeredfsCodeFsMountEntry:
 layeredfsCodeFsReleaseEntry:
     bti jc
     stp x0, x30, [sp, #-16]!
-    codefs_enter
+    resident_enter
     bl layeredfsRetireCodeFsMount
-    codefs_leave
+    resident_leave
     ldp x0, x30, [sp], #16
     ldr x16, layeredfsCodeFsReleaseOriginal
     br x16
@@ -112,9 +97,9 @@ layeredfsCodeFsReleaseEntry:
 layeredfsCodeFsDirectoryReleaseEntry:
     bti jc
     stp x0, x30, [sp, #-16]!
-    codefs_enter
+    resident_enter
     bl layeredfsRetireCodeFsDirectory
-    codefs_leave
+    resident_leave
     ldp x0, x30, [sp], #16
     ldr x16, layeredfsCodeFsDirectoryReleaseOriginal
     br x16

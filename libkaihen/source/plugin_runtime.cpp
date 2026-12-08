@@ -273,6 +273,10 @@ extern "C" Handle pluginRuntimeBorrowFilesystemRoot(void) {
     return g_initialized ? g_received.fs_root : INVALID_HANDLE;
 }
 
+extern "C" Handle pluginRuntimeBorrowSmSession(void) {
+    return g_initialized ? g_received.sm_session : INVALID_HANDLE;
+}
+
 void pluginRuntimeExit(void) {
     if (g_initialized) {
         smExit();

@@ -94,6 +94,27 @@ typedef Result (*PluginServiceHandler)(u32 command_id, const void* input,
                                        size_t input_size, void* output,
                                        size_t* output_size, void* context);
 
+/// Optional HIPC MapAlias buffers and reply handle for PluginServiceHandlerEx.
+typedef struct {
+    const void* send_buf;      ///< First HIPC send buffer (In), or NULL
+    size_t      send_buf_size;
+    void*       recv_buf;      ///< First HIPC recv buffer (Out), or NULL
+    size_t      recv_buf_size;
+    Handle      out_copy_handle; ///< Set to a handle to copy into the reply (default INVALID_HANDLE)
+} PluginServiceBuffers;
+
+/**
+ * @brief Extended CMIF command handler supporting up to one HIPC MapAlias send
+ *        buffer, one HIPC MapAlias recv buffer, and one reply copy handle.
+ * @note The kernel maps send_buf/recv_buf into the server only for the duration
+ *       of the handler call. Do not retain pointers after returning.
+ */
+typedef Result (*PluginServiceHandlerEx)(u32 command_id, const void* input,
+                                         size_t input_size, void* output,
+                                         size_t* output_size,
+                                         PluginServiceBuffers* buffers,
+                                         void* context);
+
 /// Maximum number of client sessions that a PluginService serves at once.
 #define KAIHEN_PLUGIN_MAX_SESSIONS 16
 
@@ -115,6 +136,7 @@ typedef struct {
     Mutex sessions_lock;
     Handle sessions[KAIHEN_PLUGIN_MAX_SESSIONS]; ///< Server ends of the client sessions.
     PluginServiceHandler handler;
+    PluginServiceHandlerEx handler_ex;
     void* context;
     Result worker_result;
     Result control_result;
@@ -128,6 +150,10 @@ typedef struct {
 /// Starts the threads that create client sessions through the control session and serve them.
 Result pluginServiceStart(PluginService* service, Handle control_session,
                           PluginServiceHandler handler, void* context);
+
+/// Starts a PluginService using the extended handler (supports HIPC MapAlias buffers & reply handles).
+Result pluginServiceStartEx(PluginService* service, Handle control_session,
+                            PluginServiceHandlerEx handler_ex, void* context);
 
 /**
  * @brief Accepts HEN's requests to exit, so that the plugin can clean up
@@ -156,6 +182,8 @@ Handle pluginRuntimeBorrowFilesystemProcess(void);
 Result pluginRuntimeAcceptFilesystemProcess(Handle process);
 /// Borrows the FS proxy root retained from the bootstrap.
 Handle pluginRuntimeBorrowFilesystemRoot(void);
+/// Borrows the SM proxy session retained from the bootstrap.
+Handle pluginRuntimeBorrowSmSession(void);
 
 #ifdef __cplusplus
 }

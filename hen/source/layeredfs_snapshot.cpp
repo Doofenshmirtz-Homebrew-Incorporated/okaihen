@@ -11,6 +11,7 @@
 #include "../../layeredfs/romfs_compose.hpp"
 #include "../../layeredfs/romfs_image.hpp"
 #include "../../layeredfs/romfs_list.hpp"
+#include "../../layeredfs/program_id.hpp"
 #include "../../layeredfs/storage_bindings.hpp"
 
 namespace {
@@ -436,7 +437,9 @@ Result buildLayeredFsSnapshot(LayeredFsInstallation& installation,
 
     auto* snapshot = new (std::nothrow) LayeredFsSnapshot;
     if (!snapshot) return NoMemory;
-    snapshot->program_id = LayeredFs::baseApplicationId(program_id);
+    snapshot->program_id = LayeredFs::isApplicationProgramId(program_id)
+        ? LayeredFs::baseApplicationId(program_id)
+        : program_id;
     snapshot->remote_address = fs_data_address;
     // Without an image nothing replaces the game's RomFS.
     const bool replaces = image_layout && image_replaces;

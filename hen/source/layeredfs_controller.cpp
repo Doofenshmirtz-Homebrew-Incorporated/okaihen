@@ -30,6 +30,8 @@ constexpr u64 LaunchHoldLimitNs = 15000000000ull;
 constexpr char LayeredFsStatusPath[] = "/kaihen/layeredfs/status.txt";
 constexpr Result FsPathNotFound = MAKERESULT(2, 1); // FS: path not found
 constexpr u64 OverlayExitPollNs = 250000000ull;
+constexpr u32 ReloadRetireAttempts = 5;
+constexpr u64 ReloadRetryNs = 100000000ull;
 constexpr Result ProcessNotFound = MAKERESULT(15, 1);
 constexpr Result OverlayRetireBusy =
     MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
@@ -161,6 +163,18 @@ bool LayeredFsController::settled() const {
         R_FAILED(status_.result);
 }
 
+void LayeredFsController::retireViews() {
+    if (!installation_ || !overlay_process_id_) return;
+    const ounce::RetainedMemoryConfig& memory = game_.memoryChannel();
+    for (u32 attempt = 0; attempt < ReloadRetireAttempts; attempt++) {
+        if (attempt) svcSleepThread(ReloadRetryNs);
+        const Result result = installation_->retireLooseSnapshots(
+            memory.storage, memory.pointer_offset, memory.data_offset);
+        if (R_SUCCEEDED(result)) overlay_process_id_ = 0;
+        if (result != OverlayRetireBusy) return;
+    }
+}
+
 Result LayeredFsController::remove(HenLayeredFsCarry* carry, bool* changed) {
     *changed = false;
     *carry = carry_;
@@ -256,6 +270,8 @@ bool LayeredFsController::installing() const {
 
 void LayeredFsController::retireExitedOverlay() {
     if (!installation_ || !overlay_process_id_) return;
+    // A launch that waits for the parked Loader keeps PM from answering.
+    if (game_.holdsLoader()) return;
     if (status_.phase != HenLayeredFsPhase_Ready &&
         status_.phase != HenLayeredFsPhase_Disabled)
         return;
@@ -274,6 +290,7 @@ void LayeredFsController::retireExitedOverlay() {
         memory.storage, memory.pointer_offset, memory.data_offset);
     if (R_SUCCEEDED(result)) {
         overlay_process_id_ = 0;
+        prepareSystemAppletOverlays();
     } else if (result != OverlayRetireBusy) {
         overlay_process_id_ = 0;
         const HenApplicationLaunchStatus status =
@@ -360,6 +377,155 @@ Result LayeredFsController::prepareApplicationOverlay(u64 program_id) {
     return installation_->publishLooseSnapshot(
         memory.storage, memory.pointer_offset, memory.data_offset,
         &resources.base, snapshot);
+}
+
+void LayeredFsController::prepareSystemAppletOverlays() {
+    if (status_.phase != HenLayeredFsPhase_Ready || !installation_) return;
+    // On-demand library applets that launch after HEN and mount their own RomFS.
+    constexpr u64 AppletIds[] = {
+        0x040000000000100eull, // Setting
+        0x040000000000100dull, // Album
+        0x0400000000001013ull, // MyPage
+    };
+    for (const u64 program_id : AppletIds) {
+        (void)prepareSystemAppletOverlay(program_id);
+    }
+}
+
+Result LayeredFsController::prepareSystemAppletOverlay(u64 program_id) {
+    if (status_.phase != HenLayeredFsPhase_Ready ||
+        !installation_ || !LayeredFs::isSystemProgramId(program_id))
+        return 0;
+
+    OverlayPreparationResources resources;
+    resources.catalog = new (std::nothrow) LayeredFsLooseCatalog;
+    if (!resources.catalog)
+        return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+
+    const LayeredFs::SdTreeScanResult scan =
+        installation_->scanLooseFiles(program_id, resources.catalog);
+    if (scan.status != LayeredFs::SdTreeScanStatus::Success) {
+        if (program_id == 0x040000000000100eull) {
+            last_applet_id_ = program_id;
+            last_applet_stage_ = "scan";
+            last_applet_result_ = scan.fs_result ? scan.fs_result :
+                static_cast<Result>(scan.status);
+            last_applet_files_ = 0;
+        }
+        return 0;
+    }
+    const u32 file_count = static_cast<u32>(resources.catalog->count());
+    LayeredFs::RomfsImageLayout image = {};
+    const bool has_image = installation_->describeRomfsImage(program_id,
+                                                             &image);
+    const bool image_replaces =
+        has_image && installation_->romfsImageReplaces(program_id);
+    if (!file_count && !has_image) {
+        if (program_id == 0x040000000000100eull) {
+            last_applet_id_ = program_id;
+            last_applet_stage_ = "empty";
+            last_applet_result_ = 0;
+            last_applet_files_ = 0;
+        }
+        return 0;
+    }
+
+    last_applet_id_ = program_id;
+    last_applet_files_ = file_count;
+    last_applet_stage_ = "ncm_open";
+    Handle ncm_handle = INVALID_HANDLE;
+    Result result = sm_proxy_.openService("ncm", &ncm_handle);
+    if (R_FAILED(result)) { last_applet_result_ = result; return result; }
+    Service ncm = {};
+    serviceCreate(&ncm, ncm_handle);
+
+    const u8 sys_storage_id = static_cast<u8>(NcmStorageId_BuiltInSystem);
+    NcmContentMetaDatabase db = {};
+    NcmContentStorage cs = {};
+    char content_path[FS_MAX_PATH] = {};
+    u8 content_attr = 0;
+    bool found_program = false;
+
+    last_applet_stage_ = "ncm_db";
+    result = serviceDispatchIn(&ncm, 5, sys_storage_id,
+        .out_num_objects = 1, .out_objects = &db.s);
+    if (R_SUCCEEDED(result)) {
+        last_applet_stage_ = "ncm_cs";
+        result = serviceDispatchIn(&ncm, 4, sys_storage_id,
+            .out_num_objects = 1, .out_objects = &cs.s);
+    }
+    if (R_SUCCEEDED(result)) {
+        last_applet_stage_ = "ncm_key";
+        NcmContentMetaKey meta_key = {};
+        result = ncmContentMetaDatabaseGetLatestContentMetaKey(
+            &db, &meta_key, program_id);
+        if (R_SUCCEEDED(result)) {
+            last_applet_stage_ = "ncm_info";
+            NcmContentInfo infos[16] = {};
+            s32 info_count = 0;
+            result = ncmContentMetaDatabaseListContentInfo(
+                &db, &info_count, infos, 16, &meta_key, 0);
+            if (R_SUCCEEDED(result)) {
+                for (s32 i = 0; i < info_count; i++) {
+                    if (infos[i].content_type == NcmContentType_Program &&
+                        infos[i].id_offset == 0) {
+                        last_applet_stage_ = "ncm_path";
+                        result = ncmContentStorageGetPath(
+                            &cs, content_path, sizeof(content_path),
+                            &infos[i].content_id);
+                        content_attr = infos[i].attr & 15;
+                        found_program = R_SUCCEEDED(result);
+                        break;
+                    }
+                }
+                if (!found_program && R_SUCCEEDED(result))
+                    result = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+            }
+        }
+    }
+    if (serviceIsActive(&cs.s)) ncmContentStorageClose(&cs);
+    if (serviceIsActive(&db.s)) ncmContentMetaDatabaseClose(&db);
+    serviceClose(&ncm);
+    if (R_FAILED(result)) { last_applet_result_ = result; return result; }
+
+    // FS command 206 on fs_root_ (same read-only RomFS open as layeredfs_trigger.cpp)
+    last_applet_stage_ = "open206";
+    Service fs_svc = {};
+    serviceCreate(&fs_svc, fs_root_);
+    fs_svc.own_handle = false;
+    const struct {
+        u8 attributes;
+        u8 padding[3];
+        u32 filesystem_type;
+    } open_in = {content_attr, {}, 1};
+    result = serviceDispatchIn(&fs_svc, 206, open_in,
+        .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In},
+        .buffers = {{content_path, FS_MAX_PATH}},
+        .out_num_objects = 1,
+        .out_objects = &resources.base.s);
+    if (R_FAILED(result)) { last_applet_result_ = result; return result; }
+
+    last_applet_stage_ = "plan";
+    LayeredFsPreparedRomfs prepared = {};
+    result = planLayeredFsRomfs(&resources.base, &prepared);
+    if (R_FAILED(result)) { last_applet_result_ = result; return result; }
+
+    last_applet_stage_ = "build";
+    LayeredFsSnapshot* snapshot = nullptr;
+    result = buildLayeredFsSnapshot(
+        *installation_, program_id, *resources.catalog,
+        has_image ? &image : nullptr, image_replaces, prepared,
+        &resources.base, installation_->nextVersionAddress(), &snapshot);
+    if (R_FAILED(result)) { last_applet_result_ = result; return result; }
+
+    last_applet_stage_ = "publish";
+    const ounce::RetainedMemoryConfig& memory = game_.memoryChannel();
+    result = installation_->publishLooseSnapshot(
+        memory.storage, memory.pointer_offset, memory.data_offset,
+        &resources.base, snapshot);
+    last_applet_result_ = result;
+    if (R_SUCCEEDED(result)) last_applet_stage_ = "ok";
+    return result;
 }
 
 /// Opens the held game's RomFS as FS gives it to the game, with its update
@@ -548,6 +714,15 @@ void LayeredFsController::writeStatusFile() const {
         break;
     }
     if (length <= 0) return;
+    if (last_applet_stage_ && length < static_cast<int>(sizeof(text)) - 1) {
+        const int extra = std::snprintf(
+            text + length, sizeof(text) - static_cast<size_t>(length),
+            "Applet %016llx: stage=%s rc=0x%x files=%u\n",
+            static_cast<unsigned long long>(last_applet_id_),
+            last_applet_stage_, static_cast<unsigned>(last_applet_result_),
+            last_applet_files_);
+        if (extra > 0) length += extra;
+    }
     const size_t size = static_cast<size_t>(length) < sizeof(text) ?
         static_cast<size_t>(length) : sizeof(text) - 1;
 
@@ -632,6 +807,7 @@ void LayeredFsController::stepInstallation() {
                 status_.codefs_binding_table =
                     plan->codefs_binding_table;
                 status_.phase = HenLayeredFsPhase_Ready;
+                prepareSystemAppletOverlays();
                 writeStatusFile();
             }
         }

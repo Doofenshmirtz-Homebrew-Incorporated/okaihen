@@ -26,7 +26,11 @@ int main() {
            0x0100b8e016f76000ull);
     assert(LayeredFs::contentsFolderId(0x0400f2c0115b6001ull) ==
            0x0400f2c0115b6000ull);
-    assert(!LayeredFs::contentsFolderId(0x010000000000100dull));
+    assert(LayeredFs::contentsFolderId(0x010000000000100dull) ==
+           0x010000000000100dull);
+    assert(LayeredFs::contentsFolderId(0x040000000000100eull) ==
+           0x040000000000100eull);
+    assert(!LayeredFs::contentsFolderId(0x0400000000000802ull));
     assert(!LayeredFs::baseApplicationId(0x0400000000000000ull));
     LayeredFs::StorageBindingTable native_binding = {};
     assert(LayeredFs::bindStorage(&native_binding, &objects[0], NativeProgramA,

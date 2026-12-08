@@ -12,6 +12,7 @@
 #include "../../common/ro_dmnt.h"
 #include "../../common/sd_writer.hpp"
 #include "../../common/plugin_boot_guard.hpp"
+#include "../../hen/source/plugin_image.hpp"
 
 using BootstrapMemory = ounce::RetainedMemory<ounce::MemoryWriter::RetainedStorage>;
 using BootstrapGate = ounce::LoaderGate<ounce::MemoryWriter::RetainedStorage>;
@@ -610,6 +611,47 @@ static void _launchPlugin(LaunchState* args, ounce::CompilerTlsScope& tls,
     }
 }
 
+/// Starts kaiHEN's built-in VI2 global overlay daemon (/kaihen/bin/overlay/main)
+/// if present on the SD card, publishing it as plugin "kaihen-overlay".
+static bool _launchBuiltInOverlay(LaunchState* args, ounce::CompilerTlsScope& tls,
+                                  const SignedPolicy& policy, FsFileSystem* sd) {
+    static constexpr char kOverlayName[]    = "kaihen-overlay";
+    static constexpr char kOverlayMain[]    = "/kaihen/bin/overlay/main";
+    static constexpr char kOverlayPkg[]     = "/kaihen/bin/overlay/exefs.nsp";
+    static constexpr char kOverlayPkgSd[]   = "@Sdcard:/kaihen/bin/overlay/exefs.nsp";
+
+    FsDirEntryType type = FsDirEntryType_Dir;
+    if (R_FAILED(fsFsGetEntryType(sd, kOverlayMain, &type)) || type != FsDirEntryType_File)
+        return false;
+
+    args->current_plugin = {};
+    __builtin_memcpy(args->current_plugin.name, kOverlayName, sizeof(kOverlayName) - 1);
+
+    args->mark(BootstrapOperation_PluginPackage);
+    args->result = writeExeFsPackage(args->input.fs_root_session,
+                                     kOverlayMain, kOverlayPkg, policy);
+    if (R_FAILED(args->result)) {
+        _launchRecordPlugin(args, kOverlayName, PluginOutcome_PackageFailed);
+        args->result = 0;
+        return false;
+    }
+
+    args->current_outcome = PluginOutcome_Running;
+    _launchOne(args, tls, kOverlayPkgSd, true);
+    const bool failed = R_FAILED(args->result);
+    _launchRecordPlugin(args, kOverlayName,
+        failed ? PluginOutcome_StartFailed : args->current_outcome);
+    if (failed) {
+        const bool gate_broken =
+            (R_FAILED(args->gate_restore_result) && !args->gate_restore_pending) ||
+            R_FAILED(args->channel_restore_result);
+        if (!gate_broken && _launchTerminateFailedPlugin(args))
+            args->result = 0;
+        return false;
+    }
+    return true;
+}
+
 /// Makes sure that /kaihen/plugins exists as a directory, and creates
 /// /kaihen/plugin-packages. `found` is false when there is no plugin
 /// directory, which is not an error.
@@ -705,9 +747,16 @@ static void _launchPlugins(LaunchState* args, ounce::CompilerTlsScope& tls,
     if (R_FAILED(args->result))
         return;
 
+    const bool builtin_overlay_started = _launchBuiltInOverlay(args, tls, policy, &sd);
+
     args->result = _launchPreparePluginDirectories(&sd, &found);
-    if (R_FAILED(args->result) || !found)
+    if (R_FAILED(args->result) || !found) {
+        if (builtin_overlay_started) {
+            args->mark(BootstrapOperation_PluginStatus);
+            _launchWritePluginStatus(args);
+        }
         goto close_sd;
+    }
 
     {
         char quarantined[HEN_PLUGIN_NAME_SIZE] = {};
@@ -735,7 +784,9 @@ static void _launchPlugins(LaunchState* args, ounce::CompilerTlsScope& tls,
         entry.name[length - 4] = '\0';
         // LayeredFS belongs to HEN. An older plugin left on SD must not
         // install a second set of hooks over the built-in resident.
-        if (__builtin_strcmp(entry.name, "layeredfs") == 0)
+        if (ounce::samePluginName(entry.name, "layeredfs"))
+            continue;
+        if (builtin_overlay_started && ounce::samePluginName(entry.name, "kaihen-overlay"))
             continue;
 
         _launchPlugin(args, tls, policy, entry.name);

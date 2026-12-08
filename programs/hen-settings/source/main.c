@@ -1,39 +1,24 @@
 // SPDX-License-Identifier: MIT
-// hen-settings: kaiHEN's settings screen. It is a thin UI over HEN's own
-// settings and notification commands; HEN persists the file and posts the
-// notification, so there is one owner of both.
+// hen-settings: kaiHEN's settings screen. Controls HEN's notification setting
+// and tests kaiHEN's built-in VI2 global overlay & ovlloader API.
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
 #include <switch.h>
 #include <kaihen.h>
-
-/// The home menu's overlay queue renders fixed, localized messages selected
-/// by an operation number. The test uses the play-time notice, a verified
-/// displaying operation, to prove the transport end to end.
-#define TEST_NOTIFICATION_MINUTES 1
+#include <kaihen/overlay.h>
 
 typedef struct {
     bool notifications;
 } HenSettings;
 
-typedef enum { CursorNotification, CursorTest, CursorProbe, CursorAdraw } Cursor;
+typedef enum { CursorNotification, CursorTestToast, CursorToggleOvl, CursorCount } Cursor;
 
 static Service g_hen = {};
 static bool g_hen_ready = false;
-
-/// The display services a HEN-owned toast overlay would need. The probe asks
-/// HEN's SM proxy (which forwards through the retained FS SM session), so the
-/// app's own homebrew policy does not decide the answer.
-static const char* const kProbeServices[] = {
-    "disp:s", "disp:ev", "vi2:m1", "vi2:m2", "vi2:v",
-};
-static Result g_probe_results[sizeof(kProbeServices) / sizeof(kProbeServices[0])];
-static bool g_probe_ran = false;
-static char g_adraw_text[128];
-static HenAdrawProbeResult g_hen_adraw = {};
-static bool g_hen_adraw_ran = false;
+static KaihenOverlayStatus g_ovl_status = {};
+static bool g_ovl_ready = false;
 
 static Result open_hen(void) {
     Service ro = {};
@@ -44,6 +29,18 @@ static Result open_hen(void) {
     if (R_SUCCEEDED(rc))
         g_hen_ready = true;
     return rc;
+}
+
+static void refresh_overlay_status(void) {
+    g_ovl_ready = false;
+    if (!g_hen_ready)
+        return;
+    Service ovl = {};
+    if (R_SUCCEEDED(kaihenOverlayOpen(&g_hen, &ovl))) {
+        if (R_SUCCEEDED(kaihenOverlayGetStatus(&ovl, &g_ovl_status)))
+            g_ovl_ready = true;
+        kaihenOverlayClose(&ovl);
+    }
 }
 
 static Result load_settings(HenSettings* settings) {
@@ -58,57 +55,27 @@ static Result save_settings(const HenSettings* settings) {
     return henSetNotificationSetting(&g_hen, settings->notifications ? 1 : 0);
 }
 
-static Result send_test_notification(void) {
-    HenNotification notification = {};
-    notification.operation = HenNotificationOperation_PlayTimeNotice;
-    notification.body_size = sizeof(u32);
-    const u32 minutes = TEST_NOTIFICATION_MINUTES;
-    __builtin_memcpy(notification.body, &minutes, sizeof(minutes));
-    return henSendNotification(&g_hen, &notification);
-}
-
-/// Asks HEN to open adraw:a and create its applet sessions. HEN is the
-/// background process that would own the overlay, so its result is the one
-/// that matters; the app's own PID occupies its display resource slot.
-static Result probe_adraw(void) {
-    const Result rc = henProbeAdraw(&g_hen, &g_hen_adraw);
-    g_hen_adraw_ran = R_SUCCEEDED(rc);
-    snprintf(g_adraw_text, sizeof(g_adraw_text),
-             "HEN adraw open 0x%08x root1 0x%08x root2 0x%08x",
-             g_hen_adraw.open_result, g_hen_adraw.root1, g_hen_adraw.root2);
+static Result send_test_toast(void) {
+    Service ovl = {};
+    Result rc = kaihenOverlayOpen(&g_hen, &ovl);
+    if (R_FAILED(rc))
+        return rc;
+    u32 toast_id = 0;
+    rc = kaihenOverlayNotify(&ovl, "kaiHEN Settings", "Custom VI2 toast notification OK!",
+                             KaihenOverlayToastStyle_Success, 3500, &toast_id);
+    kaihenOverlayClose(&ovl);
     return rc;
 }
 
-/// Looks up each display service through HEN's SM proxy. Command 1 is SM's
-/// GetServiceHandle. The proxy forwards it through the FS SM session, exactly
-/// as HEN's own notification sender looks up ovln:snd.
-static Result probe_display_services(void) {
-    Handle manager = INVALID_HANDLE;
-    Result rc = henGetServiceManager(&g_hen, &manager);
+static Result toggle_ovlloader(void) {
+    Service ovl = {};
+    Result rc = kaihenOverlayOpen(&g_hen, &ovl);
     if (R_FAILED(rc))
         return rc;
-
-    Service sm = {};
-    serviceCreate(&sm, manager);
-    for (unsigned index = 0; index < sizeof(kProbeServices) / sizeof(kProbeServices[0]); index++) {
-        Handle service = INVALID_HANDLE;
-        const SmServiceName name = smEncodeName(kProbeServices[index]);
-        printf("   probing %s...\n", kProbeServices[index]);
-        consoleUpdate(NULL);
-        g_probe_results[index] = serviceDispatchIn(&sm, 1, name,
-            .out_handle_attrs = { SfOutHandleAttr_HipcMove },
-            .out_handles = &service,
-        );
-        if (R_SUCCEEDED(g_probe_results[index]) && service != INVALID_HANDLE)
-            svcCloseHandle(service);
-        printf("   %-8s %s 0x%08x\n", kProbeServices[index],
-               R_SUCCEEDED(g_probe_results[index]) ? "ok  " : "fail",
-               g_probe_results[index]);
-        consoleUpdate(NULL);
-    }
-    serviceClose(&sm);
-    g_probe_ran = true;
-    return 0;
+    u32 active = 0;
+    rc = kaihenOverlaySetOvlVisible(&ovl, 2 /* toggle */, &active);
+    kaihenOverlayClose(&ovl);
+    return rc;
 }
 
 static void draw(const HenSettings* settings, Cursor cursor, Result last_result,
@@ -119,25 +86,21 @@ static void draw(const HenSettings* settings, Cursor cursor, Result last_result,
     printf("   %s Notifications: %s\n",
            cursor == CursorNotification ? ">" : " ",
            settings->notifications ? "ON" : "OFF");
-    printf("   %s Send test notification\n",
-           cursor == CursorTest ? ">" : " ");
-    printf("   %s Probe display services\n",
-           cursor == CursorProbe ? ">" : " ");
-    printf("   %s Probe adraw:a (HEN)\n\n",
-           cursor == CursorAdraw ? ">" : " ");
+    printf("   %s Send test toast notification\n",
+           cursor == CursorTestToast ? ">" : " ");
+    printf("   %s Toggle OvlLoader / Ultrahand\n\n",
+           cursor == CursorToggleOvl ? ">" : " ");
     printf("  D-pad select   A open/toggle   B/+ exit\n\n");
-    if (g_probe_ran) {
-        printf("  Display lookups through HEN's FS SM session:\n");
-        for (unsigned index = 0;
-             index < sizeof(kProbeServices) / sizeof(kProbeServices[0]); index++) {
-            printf("   %-8s %s 0x%08x\n", kProbeServices[index],
-                   R_SUCCEEDED(g_probe_results[index]) ? "ok  " : "fail",
-                   g_probe_results[index]);
-        }
-        printf("\n");
+    if (g_ovl_ready) {
+        printf("  Overlay API v%u: VI2=%s  toasts=%u  apps=%u  ovl=%s\n",
+               g_ovl_status.api_version,
+               g_ovl_status.vi2_ready ? "READY" : "OFF",
+               g_ovl_status.active_toast_count,
+               g_ovl_status.registered_app_count,
+               g_ovl_status.ovl_active ? "OPEN" : "IDLE");
+    } else {
+        printf("  Overlay daemon (kaihen-overlay): not connected\n");
     }
-    if (g_adraw_text[0])
-        printf("  %s\n", g_adraw_text);
     if (!hen_ready)
         printf("  HEN is not available in this process.\n");
     else if (R_FAILED(last_result))
@@ -158,57 +121,46 @@ int main(void) {
     Result hen_result = open_hen();
     if (R_SUCCEEDED(hen_result)) {
         hen_result = load_settings(&settings);
-        persisted = R_SUCCEEDED(hen_result);
+        refresh_overlay_status();
     }
 
     Cursor cursor = CursorNotification;
-    Result result = hen_result;
-    draw(&settings, cursor, result, g_hen_ready, persisted);
+    Result last_result = hen_result;
+    bool dirty = true;
 
     while (appletMainLoop()) {
         padUpdate(&pad);
         const u64 down = padGetButtonsDown(&pad);
-
-        if (down & HidNpadButton_Plus || down & HidNpadButton_B)
+        if (down & (HidNpadButton_Plus | HidNpadButton_B))
             break;
 
-        if (down & (HidNpadButton_Up | HidNpadButton_Down)) {
-            int next = (int)cursor + ((down & HidNpadButton_Down) ? 1 : -1);
-            if (next < 0)
-                next = CursorAdraw;
-            if (next > CursorAdraw)
-                next = 0;
-            cursor = (Cursor)next;
-            draw(&settings, cursor, result, g_hen_ready, persisted);
-            continue;
+        if (down & HidNpadButton_AnyUp) {
+            cursor = (Cursor)((cursor + CursorCount - 1) % CursorCount);
+            dirty = true;
+        }
+        if (down & HidNpadButton_AnyDown) {
+            cursor = (Cursor)((cursor + 1) % CursorCount);
+            dirty = true;
         }
 
-        if (down & HidNpadButton_A) {
-            if (!g_hen_ready)
-                hen_result = open_hen();
-
+        if ((down & HidNpadButton_A) && g_hen_ready) {
             if (cursor == CursorNotification) {
                 settings.notifications = !settings.notifications;
-                result = g_hen_ready
-                    ? save_settings(&settings)
-                    : MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
-                persisted = R_SUCCEEDED(result);
-            } else if (cursor == CursorTest) {
-                result = g_hen_ready
-                    ? send_test_notification()
-                    : MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
-            } else if (cursor == CursorProbe) {
-                printf("  Probing display services (may take a minute)...\n");
-                consoleUpdate(NULL);
-                result = g_hen_ready
-                    ? probe_display_services()
-                    : MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
-            } else {
-                result = g_hen_ready
-                    ? probe_adraw()
-                    : MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+                last_result = save_settings(&settings);
+                if (R_SUCCEEDED(last_result))
+                    persisted = true;
+            } else if (cursor == CursorTestToast) {
+                last_result = send_test_toast();
+            } else if (cursor == CursorToggleOvl) {
+                last_result = toggle_ovlloader();
             }
-            draw(&settings, cursor, result, g_hen_ready, persisted);
+            refresh_overlay_status();
+            dirty = true;
+        }
+
+        if (dirty) {
+            draw(&settings, cursor, last_result, g_hen_ready, persisted);
+            dirty = false;
         }
     }
 

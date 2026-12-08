@@ -19,3 +19,6 @@ __pycache__/
 /.cache/
 compile_commands.json
 /attach/build/
+/overlay/build/
+**/build_ns2/
+*.a

@@ -218,10 +218,7 @@ build/codefs-bindings.a64.o: codefs_bindings.cpp codefs_bindings.hpp \
 
 build/codefs-runtime.a64.o: codefs_runtime.cpp codefs_bindings.hpp \
                             codefs_mount.hpp codefs_directory_view.hpp | build
-	$(A64_PREFIX)g++ $(SWITCH2_CPU) -mtp=soft -std=gnu++20 -O2 \
-	    -Wall -Wextra -Werror -MMD -MP -ffreestanding -fno-builtin \
-	    -fno-exceptions -fno-rtti -fPIE -mbranch-protection=bti \
-	    -c $< -o $@
+	$(A64_PREFIX)g++ $(A64_RESIDENT_SMALL_FLAGS) -c $< -o $@
 
 build/codefs-ips-runtime.a64.o: codefs_ips_runtime.cpp codefs_bindings.hpp \
                                 codefs_ips.hpp codefs_nso.hpp fs_arena.hpp | build
@@ -330,12 +327,12 @@ test: all
 
 # The built-in resident has BUILTIN_CODE_SIZE code pages and is installed by
 # HEN.
-build/builtin-resident-entry.o: resident_entry.S \
+build/builtin-resident-entry.o: resident_entry.S entry_count.h \
                                 resident_memory_layout.h Makefile | build
 	$(A64_PREFIX)gcc -DLAYEREDFS_MAPPED_RESIDENT -DLAYEREDFS_BUILTIN \
 	    -DLAYEREDFS_RESIDENT_CODE_SIZE=$(BUILTIN_CODE_SIZE) -c $< -o $@
 
-build/codefs-entry.o: codefs_entry.S | build
+build/codefs-entry.o: codefs_entry.S entry_count.h | build
 	$(A64_PREFIX)gcc -c $< -o $@
 
 build/builtin-resident-adapter.o: resident_adapter.cpp \

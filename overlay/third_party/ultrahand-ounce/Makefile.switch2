@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Native Switch 2 build of Ultrahand-Overlay + libtesla-ounce as a static library
+# (libultrahand_ounce.a) targeting libounce and libinject's VirtualFramebuffer.
+DEVKITPRO ?= /opt/devkitpro
+LIBOUNCE  ?= $(DEVKITPRO)/libounce
+PORTLIBS  ?= $(DEVKITPRO)/portlibs/switch
+
+include $(LIBOUNCE)/switch2_cpu.mk
+
+PREFIX := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-
+CC     := $(PREFIX)gcc
+CXX    := $(PREFIX)g++
+AR     := $(PREFIX)ar
+OUT    := build_ns2
+
+APP_VERSION := 2.6.5-ns2
+
+ARCH := $(SWITCH2_CPU) -mtp=soft -fPIE
+DEFS := -D__SWITCH__ -D__SWITCH2__ \
+        -DULTRAHAND_LIBINJECT_BACKEND=1 \
+        -DULTRAHAND_NO_CURL=1 \
+        -DAPP_VERSION="\"$(APP_VERSION)\"" \
+        -DIS_LAUNCHER_DIRECTIVE=1 \
+        -DUSING_WIDGET_DIRECTIVE=1 \
+        -DUSING_LOGGING_DIRECTIVE=1
+
+INCS := -Iinclude -Isource -Icommon \
+        -Ilib/libultrahand/common \
+        -Ilib/libultrahand/libultra/include \
+        -Ilib/libultrahand/libtesla/include \
+        -I$(LIBOUNCE)/include \
+        -I$(PORTLIBS)/include
+
+CFLAGS   := $(ARCH) -Os -ffunction-sections -fdata-sections -fno-strict-aliasing \
+            -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
+            $(DEFS) $(INCS)
+CXXFLAGS := $(CFLAGS) -std=c++23 -fno-exceptions -fno-rtti -Wno-dangling-else \
+            -Wno-sign-compare -Wno-missing-field-initializers -Wno-reorder \
+            -ffast-math -fno-finite-math-only
+
+C_SRCS   := lib/libultrahand/common/cJSON.c
+CPP_SRCS := source/main.cpp \
+            common/switch2_payload_stubs.cpp \
+            common/util.cpp \
+            lib/libultrahand/libtesla/source/tesla.cpp \
+            $(filter-out lib/libultrahand/libultra/source/exception_wrap.cpp, \
+                         $(wildcard lib/libultrahand/libultra/source/*.cpp))
+
+OBJS := $(patsubst %.c,$(OUT)/%.o,$(notdir $(C_SRCS))) \
+        $(patsubst %.cpp,$(OUT)/%.o,$(notdir $(CPP_SRCS)))
+
+VPATH := source:common:lib/libultrahand/common:lib/libultrahand/libtesla/source:lib/libultrahand/libultra/source
+
+.PHONY: all clean
+
+all: $(OUT)/libultrahand_ounce.a
+
+$(OUT):
+	mkdir -p $@
+
+$(OUT)/%.o: %.c | $(OUT)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OUT)/%.o: %.cpp | $(OUT)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OUT)/libultrahand_ounce.a: $(OBJS)
+	$(AR) rcs $@ $(OBJS)
+
+clean:
+	rm -rf $(OUT)

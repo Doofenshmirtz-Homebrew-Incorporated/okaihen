@@ -72,8 +72,10 @@ std::uint64_t baseApplicationId(std::uint64_t program_id) {
 }
 
 std::uint64_t contentsFolderId(std::uint64_t program_id) {
-    if (!isApplicationProgramId(program_id)) return 0;
-    return program_id & ~0xfffull;
+    if (!isModdableProgramId(program_id)) return 0;
+    return (program_id & 0x00ffffffffffffffull) >= 0x10000
+        ? (program_id & ~0xfffull)
+        : program_id;
 }
 
 bool bindStorage(StorageBindingTable* table, void* storage,

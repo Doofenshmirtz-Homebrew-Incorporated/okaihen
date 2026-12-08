@@ -55,8 +55,13 @@ class LayeredFsController {
     bool settled() const;
     /// True when a HEN reload may take LayeredFS out of FS.
     bool canRemove() const { return canPause() && settled(); }
+    /// Withdraws the last game's view, for a HEN reload. An application that
+    /// was started in place of a modded game has one. When something still
+    /// has that RomFS open after a while, the view stays, and the open RomFS
+    /// is the game's own once LayeredFS has been removed.
+    void retireViews();
     /// True when PM holds a new application. It makes no PM call.
-    bool launchArrived() { return application_hook_.launchArrived(); }
+    bool launchArrived() const { return application_hook_.launchArrived(); }
     /// LayeredFsInstallation::uninstall(), for a HEN reload.
     Result remove(HenLayeredFsCarry* carry, bool* changed);
     void lastBusyMask(u32* slots, u32* dirs, u32* files) const;
@@ -77,6 +82,8 @@ class LayeredFsController {
     void stepApplicationLaunch();
     void retireExitedOverlay();
     Result prepareApplicationOverlay(u64 program_id);
+    void prepareSystemAppletOverlays();
+    Result prepareSystemAppletOverlay(u64 program_id);
     Result openGameRomfs(GameMemory& memory, Service* program_root,
                          FsStorage* storage);
 
@@ -113,6 +120,10 @@ class LayeredFsController {
     /// and whether that image replaces the game's RomFS.
     u64 last_folder_id_ = 0;
     u32 last_loose_files_ = 0;
+    u64 last_applet_id_ = 0;
+    const char* last_applet_stage_ = nullptr;
+    Result last_applet_result_ = 0;
+    u32 last_applet_files_ = 0;
     bool last_has_image_ = false;
     u32 last_image_parts_ = 0;
     bool last_image_replaces_ = false;

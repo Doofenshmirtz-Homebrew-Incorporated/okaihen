@@ -103,10 +103,18 @@ int main() {
     assert(identity.status == CodeFsIdentityStatus::Success);
     assert(identity.program_id == switch1_game && file.released);
 
-    // System programs stay native.
+    // System applets/programs are moddable and keep their full program ID.
     resetFile();
-    const uint64_t system_program = 0x010000000000100dull;
-    std::memcpy(file.bytes + 0x90, &system_program, sizeof(system_program));
+    const uint64_t system_applet = 0x040000000000100eull;
+    std::memcpy(file.bytes + 0x90, &system_applet, sizeof(system_applet));
+    identity = readCodeFsIdentity(&file, methods);
+    assert(identity.status == CodeFsIdentityStatus::Success);
+    assert(identity.program_id == system_applet && file.released);
+
+    // System data titles stay native.
+    resetFile();
+    const uint64_t system_data = 0x0400000000000802ull;
+    std::memcpy(file.bytes + 0x90, &system_data, sizeof(system_data));
     identity = readCodeFsIdentity(&file, methods);
     assert(identity.status == CodeFsIdentityStatus::UnsupportedProgram);
     assert(identity.program_id == 0 && file.released);

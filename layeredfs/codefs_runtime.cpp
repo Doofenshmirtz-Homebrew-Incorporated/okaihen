@@ -141,7 +141,7 @@ extern "C" void layeredfsObserveCodeFsMount(
     if (result || !output || !output->value || !*output->value ||
         !layeredfsSdFilesystem ||
         !layeredfsFsFileRead || !layeredfsCodeFsOpenFileOriginal ||
-        !isApplicationProgramId(requested_program_id)) return;
+        !isModdableProgramId(requested_program_id)) return;
 
     // The native mount returns the wrapper base through the output slot.
     // Its filesystem interface is at +8, like the qualified SD wrapper.
@@ -151,9 +151,13 @@ extern "C" void layeredfsObserveCodeFsMount(
                                             filesystem);
     if (!slot) return;
 
-    const bool homebrew =
+    const bool is_app = (requested_program_id & 0x00ffffffffffffffull) >= 0x10000;
+    const bool homebrew = is_app &&
         __atomic_load_n(&layeredfsCodeFsBindings->homebrew_program_id,
                         __ATOMIC_ACQUIRE) == requested_program_id;
+    const uint32_t module_flags = is_app
+        ? codeFsModuleFlags(layeredfsCodeFsBindings, requested_program_id)
+        : 0u;
     const CodeFsMountResult prepared = homebrew
         ? prepareCodeFsHomebrewMount(filesystem, layeredfsSdFilesystem,
                                      requested_program_id, fileMethods(),
@@ -161,8 +165,7 @@ extern "C" void layeredfsObserveCodeFsMount(
         : prepareCodeFsMount(filesystem, layeredfsSdFilesystem,
                              requested_program_id, fileMethods(),
                              directoryMethods(), &slot->workspace,
-                             codeFsModuleFlags(layeredfsCodeFsBindings,
-                                               requested_program_id));
+                             module_flags);
     publishCodeFsBinding(slot,
         prepared.status == CodeFsMountStatus::Ready &&
         slot->workspace.program_id == requested_program_id);

@@ -23,7 +23,7 @@ CFLAGS := -std=gnu11 $(COMMON_FLAGS)
 CXXFLAGS := -std=gnu++20 -Wno-missing-field-initializers -fno-exceptions -fno-rtti \
     $(COMMON_FLAGS)
 
-all: $(OUT)/kaihen-jit.o $(OUT)/libkaihen.a $(OUT)/libkaihen_plugin.a
+all: $(OUT)/kaihen-jit.o $(OUT)/libkaihen.a $(OUT)/libkaihen_plugin.a $(OUT)/libkaihen_nro.a
 
 $(OUT):
 	mkdir -p $@
@@ -50,10 +50,20 @@ $(OUT)/libkaihen_plugin.a: $(OUT)/plugin_runtime.o $(OUT)/plugin_server.o $(OUT)
 	rm -f $@
 	$(TOOLS)ar rcs $@ $^
 
+$(OUT)/nro_crt0.o: source/nro_crt0.S | $(OUT)
+	$(TOOLS)gcc $(COMMON_FLAGS) -c $< -o $@
+
+$(OUT)/nro_%.o: source/nro_%.c include/kaihen/plugin_nro.h | $(OUT)
+	$(TOOLS)gcc $(CFLAGS) -c $< -o $@
+
+$(OUT)/libkaihen_nro.a: $(OUT)/nro_crt0.o $(OUT)/nro_runtime.o $(OUT)/nro_shim_alloc.o $(OUT)/nro_shim_services.o
+	rm -f $@
+	$(TOOLS)ar rcs $@ $^
+
 install: all
 	mkdir -p $(PORTLIB)/include $(PORTLIB)/lib $(PORTLIB)/share/licenses/kaihen
 	cp -r include/kaihen.h include/kaihen $(PORTLIB)/include/
-	cp $(OUT)/kaihen-jit.o $(OUT)/libkaihen.a $(OUT)/libkaihen_plugin.a $(PORTLIB)/lib/
+	cp $(OUT)/kaihen-jit.o $(OUT)/libkaihen.a $(OUT)/libkaihen_plugin.a $(OUT)/libkaihen_nro.a kaihen_nro.specs $(PORTLIB)/lib/
 	cp LICENSE $(PORTLIB)/share/licenses/kaihen/kaihen-ISC.txt
 
 clean:
