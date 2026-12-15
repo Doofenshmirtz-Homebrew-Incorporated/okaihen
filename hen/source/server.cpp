@@ -6,6 +6,7 @@
 #include "server.hpp"
 #include "plugin_image.hpp"
 #include "../../common/plugin_boot_guard.hpp"
+#include "../../common/plugin_folder.hpp"
 #include "../../common/sd_writer.hpp"
 #include "../../libkaihen/include/kaihen/overlay.h"
 
@@ -40,9 +41,10 @@ constexpr char ReloadFilePath[] = "/kaihen/hen-reload.txt";
 /// How long HEN must stay healthy before clearing the plugin boot guard.
 constexpr u64 BootGuardGraceNs = 10000000000ULL;
 
+/// Hidden names are rejected: they are never plugin folders.
 bool validPluginName(const HenPluginName& name) {
     return name.name[0] && std::memchr(name.name, '\0', sizeof(name.name)) &&
-        !std::strpbrk(name.name, "/\\:");
+        !std::strpbrk(name.name, "/\\:") && !ounce::isHiddenPluginEntry(name.name);
 }
 
 bool isRequest(u32 type) {
@@ -80,6 +82,7 @@ HenServer::~HenServer() {
         ounce::closeHandle(&process);
     }
     ounce::closeHandle(&port_);
+    ounce::closeHandle(&applet_port_);
     ounce::closeHandle(&reload_client_session_);
     ounce::closeHandle(&reload_client_handle_);
     delete[] reload_plugins_;
@@ -98,6 +101,14 @@ Result HenServer::initialize() {
     if (R_SUCCEEDED(rc)) {
         rc = smRegisterServiceInSpace(&port_, MigrationServiceSpace, smEncodeName("mig:usr"),
                                       false, MaxSessions);
+    }
+    if (R_SUCCEEDED(rc)) {
+        // Best effort: an old HEN or a bad space set leaves it unavailable
+        // without stopping HEN.
+        if (R_FAILED(smRegisterServiceInSpace(&applet_port_, MigrationServiceSpace,
+                                              smEncodeName("khen:usr"), false, MaxSessions))) {
+            ounce::closeHandle(&applet_port_);
+        }
     }
     status_.initialization_result = rc;
     return rc;
@@ -134,7 +145,11 @@ Result HenServer::run() {
         }
 
         if (index == waits.port_index) {
-            acceptSession();
+            acceptSession(port_);
+            continue;
+        }
+        if (index == waits.applet_port_index) {
+            acceptSession(applet_port_);
             continue;
         }
         const SessionRef session = waits.sessions[index];
@@ -152,9 +167,14 @@ Result HenServer::run() {
 void HenServer::collectWaits(WaitList& waits) const {
     waits.count = 0;
     waits.port_index = -1;
+    waits.applet_port_index = -1;
     if (port_ != INVALID_HANDLE) {
         waits.port_index = waits.count;
         waits.handles[waits.count++] = port_;
+    }
+    if (applet_port_ != INVALID_HANDLE) {
+        waits.applet_port_index = waits.count;
+        waits.handles[waits.count++] = applet_port_;
     }
     for (u32 index = 0; index < MaxSessions; index++) {
         if (sessions_[index] != INVALID_HANDLE) {
@@ -209,9 +229,23 @@ void HenServer::stepBetweenRequests() {
     svcSleepThread(IdleSleepNs);
 }
 
-void HenServer::acceptSession() {
+void HenServer::acceptSession(Handle port) {
     Handle session = INVALID_HANDLE;
-    if (R_FAILED(svcAcceptSession(&session, port_))) {
+    if (R_FAILED(svcAcceptSession(&session, port))) {
+        return;
+    }
+    if (port == applet_port_) {
+        // Served like a homebrew session, but the client's process handle is
+        // not known: plugin enumeration does not need it.
+        for (u32 index = 0; index < MaxSessions; index++) {
+            if (homebrew_sessions_[index] != INVALID_HANDLE) {
+                continue;
+            }
+            homebrew_sessions_[index] = session;
+            homebrew_processes_[index] = INVALID_HANDLE;
+            return;
+        }
+        svcCloseHandle(session);
         return;
     }
     for (Handle& available : sessions_) {
@@ -793,6 +827,10 @@ Result HenServer::adoptServiceManager(Handle copied_session) {
 }
 
 Result HenServer::releaseControlPort() {
+    if (applet_port_ != INVALID_HANDLE) {
+        (void)smUnregisterServiceInSpace(MigrationServiceSpace, smEncodeName("khen:usr"));
+        ounce::closeHandle(&applet_port_);
+    }
     if (port_ == INVALID_HANDLE) {
         return 0;
     }
@@ -1645,58 +1683,29 @@ void HenServer::findReloadPlugins() {
     }
 }
 
-/// Lists /kaihen/plugins as the bootstrap does. A missing folder is empty.
+/// Lists the plugins to start, the same way the bootstrap does: loose .nso
+/// files are moved into their folders, and folders with "auto_start": false
+/// are skipped. A missing plugins folder is not an error.
 Result HenServer::listReloadPlugins() {
     reload_plugin_count_ = 0;
-    Service root = {};
-    serviceCreate(&root, fs_root_);
-    root.own_handle = false;
     FsFileSystem sd = {};
-    constexpr u32 OpenSdCardFileSystem = 18;
-    Result rc = serviceDispatch(&root, OpenSdCardFileSystem,
-        .out_num_objects = 1,
-        .out_objects = &sd.s);
+    Result rc = ounce::openPluginSdCard(fs_root_, &sd);
     if (R_FAILED(rc)) {
         return rc;
     }
-    bool has_builtin_overlay = false;
-    {
-        FsDirEntryType type = FsDirEntryType_Dir;
-        if (R_SUCCEEDED(fsFsGetEntryType(&sd, "/kaihen/bin/overlay/main", &type)) &&
-            type == FsDirEntryType_File &&
-            reload_plugin_count_ < MaxPluginProcesses) {
-            HenPluginName ovl_name = {};
-            std::memcpy(ovl_name.name, KAIHEN_OVERLAY_PLUGIN_NAME, sizeof(KAIHEN_OVERLAY_PLUGIN_NAME));
-            reload_plugins_[reload_plugin_count_++] = ovl_name;
-            has_builtin_overlay = true;
-        }
-    }
-    FsDir directory = {};
-    rc = fsFsOpenDirectory(&sd, "/kaihen/plugins", FsDirOpenMode_ReadFiles, &directory);
-    if (R_SUCCEEDED(rc)) {
-        static FsDirectoryEntry entry;
-        while (reload_plugin_count_ < MaxPluginProcesses) {
-            s64 count = 0;
-            rc = fsDirRead(&directory, &count, 1, &entry);
-            if (R_FAILED(rc) || count != 1) {
-                break;
-            }
-            const size_t length = std::strlen(entry.name);
-            if (length <= 4 || length - 4 >= HEN_PLUGIN_NAME_SIZE ||
-                std::strcmp(entry.name + length - 4, ".nso")) {
-                continue;
-            }
-            HenPluginName name = {};
-            std::memcpy(name.name, entry.name, length - 4);
-            // Part of HEN now; the bootstrap skips an old copy too.
-            if (!ounce::samePluginName(name.name, "layeredfs") &&
-                !(has_builtin_overlay && ounce::samePluginName(name.name, KAIHEN_OVERLAY_PLUGIN_NAME))) {
-                reload_plugins_[reload_plugin_count_++] = name;
-            }
-        }
-        fsDirClose(&directory);
-    }
+    // Static: too large for the stack, and only the main thread calls this.
+    static ounce::PluginFolder folders[MaxPluginProcesses];
+    u32 count = 0;
+    ounce::movePluginsIntoFolders(&sd, nullptr, nullptr);
+    rc = ounce::listPluginFolders(&sd, folders, MaxPluginProcesses, &count);
     fsFsClose(&sd);
+    // Plugins to start are sorted first.
+    for (u32 index = 0; index < count && folders[index].state == ounce::PluginFolderState_Start;
+         index++) {
+        HenPluginName& name = reload_plugins_[reload_plugin_count_++];
+        name = {};
+        std::memcpy(name.name, folders[index].name, sizeof(name.name));
+    }
     return rc == PathNotFound ? 0 : rc;
 }
 

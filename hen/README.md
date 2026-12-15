@@ -74,7 +74,7 @@ version 14:
 | 27 `GetFilesystemProcess` | a copy of FS's process handle, for `kaihen/patch.h` |
 | 28, 29, 30 `SetNextPackage`, `ClearNextPackage`, `ArmNextLaunch` | one-shot next-package override and auto-arm |
 | 31 `SendNotification` | posts a `HenNotification` to the home menu's `ovln` queue |
-| 32, 33 `GetNotificationSetting`, `SetNotificationSetting` | reads or persists `/kaihen/hen-settings.json` |
+| 32, 33 `GetNotificationSetting`, `SetNotificationSetting` | reads or persists `/kaihen/config/hen-settings.json` |
 | 34 `ProbeAdraw` | opens `adraw:a` and returns its applet-session result |
 | 100 `RunPluginAction` | nothing; HEN starts, stops or restarts a plugin |
 | 101 `GetPluginActionStatus` | the progress and result of the last plugin action |
@@ -128,8 +128,9 @@ the HOME Menu: hbmenu's sessions with the old HEN are gone.
 4. The new HEN replaces RO (`source/ro_reloader.cpp`): it starts
    `/kaihen/bin/ro/main` beside the running RO, ends that one, and connects to
    the new one. Up to the old RO's end a failure leaves it running.
-5. It reads `kaihen.ini`, installs its own LayeredFS and starts
-   `/kaihen/plugins`.
+5. It reads `kaihen.ini`, installs its own LayeredFS and starts the plugins
+   in `/kaihen/plugins` as the bootstrap does, without those whose
+   `toolbox.json` has `"auto_start": false`.
 
 When LayeredFS cannot be removed completely, the new HEN runs without mods
 until the console restarts. `/kaihen/hen-reload.txt` has the last reload's

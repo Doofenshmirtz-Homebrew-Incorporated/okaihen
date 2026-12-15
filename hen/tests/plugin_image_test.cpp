@@ -48,6 +48,99 @@ void testNames() {
     assert(!ounce::samePluginName("foo", "foo2"));
     assert(!ounce::samePluginName("foo2", "foo"));
     assert(!ounce::samePluginName("foo[", "foo{"));
+
+    assert(ounce::comparePluginNames("Alpha", "beta") < 0);
+    assert(ounce::comparePluginNames("beta", "Alpha") > 0);
+    assert(ounce::comparePluginNames("Foo", "foo") == 0);
+
+    assert(ounce::isHiddenPluginEntry(".DS_Store"));
+    assert(ounce::isHiddenPluginEntry("._plugin.nso"));
+    assert(ounce::isHiddenPluginEntry("__MACOSX"));
+    assert(ounce::isHiddenPluginEntry("__macosx"));
+    assert(!ounce::isHiddenPluginEntry("plugin"));
+
+    assert(ounce::nsoStemLength("foo.nso") == 3);
+    assert(ounce::nsoStemLength("FOO.NSO") == 3);
+    assert(ounce::nsoStemLength(".nso") == 0);
+    assert(ounce::nsoStemLength("foo.nsp") == 0);
+    assert(ounce::nsoStemLength("foo") == 0);
+
+    char path[64];
+    assert(ounce::pluginFilePath(path, sizeof(path), "", "alpha", ".nso"));
+    assert(!strcmp(path, "/kaihen/plugins/alpha/alpha.nso"));
+    assert(ounce::pluginFilePath(path, sizeof(path), "@Sdcard:", "alpha", ".nsp"));
+    assert(!strcmp(path, "@Sdcard:/kaihen/plugins/alpha/alpha.nsp"));
+    assert(!ounce::pluginFilePath(path, 10, "", "alpha", ".nso"));
+    assert(path[0] == '\0');
+}
+
+void testToolbox() {
+    ounce::PluginToolbox tb;
+    const char empty[] = "{}";
+    assert(ounce::parsePluginToolbox(empty, sizeof(empty) - 1, &tb));
+    assert(tb.auto_start == true && tb.requires_reboot == false && tb.load_priority == 50);
+
+    const char full[] =
+        "\xEF\xBB\xBF{\n"
+        "  \"name\": \"My \\\"Plugin\\\"\",\n"
+        "  \"nested\": { \"auto_start\": true, \"arr\": [1, \"}\", {\"x\": false}] },\n"
+        "  \"auto_start\": false,\n"
+        "  \"requires_reboot\": true,\n"
+        "  \"load_priority\": -10\n"
+        "}\n";
+    assert(ounce::parsePluginToolbox(full, sizeof(full) - 1, &tb));
+    assert(tb.auto_start == false && tb.requires_reboot == true && tb.load_priority == -10);
+
+    // Wrong types keep defaults.
+    const char wrong_types[] =
+        "{\"auto_start\": \"false\", \"requires_reboot\": 1, \"load_priority\": \"high\"}";
+    assert(ounce::parsePluginToolbox(wrong_types, sizeof(wrong_types) - 1, &tb));
+    assert(tb.auto_start == true && tb.requires_reboot == false && tb.load_priority == 50);
+
+    // Clamping huge integers.
+    const char clamp_pos[] = "{\"load_priority\": 99999999999999}";
+    assert(ounce::parsePluginToolbox(clamp_pos, sizeof(clamp_pos) - 1, &tb));
+    assert(tb.load_priority == 0x7FFFFFFF);
+    const char clamp_neg[] = "{\"load_priority\": -99999999999999}";
+    assert(ounce::parsePluginToolbox(clamp_neg, sizeof(clamp_neg) - 1, &tb));
+    assert(tb.load_priority == -0x7FFFFFFF);
+
+    // Malformed JSON fails and resets to defaults.
+    const char bad1[] = "{\"auto_start\": false";
+    assert(!ounce::parsePluginToolbox(bad1, sizeof(bad1) - 1, &tb));
+    assert(tb.auto_start == true && tb.load_priority == 50);
+
+    const char bad2[] = "{\"auto_start\": false} trailing";
+    assert(!ounce::parsePluginToolbox(bad2, sizeof(bad2) - 1, &tb));
+    assert(tb.auto_start == true);
+
+    const char bad3[] = "[]";
+    assert(!ounce::parsePluginToolbox(bad3, sizeof(bad3) - 1, &tb));
+    assert(tb.auto_start == true);
+}
+
+void testFolderOrdering() {
+    ounce::PluginFolder list[3] = {};
+    u32 count = 0;
+
+    auto make = [](const char* name, s32 prio, ounce::PluginFolderState state) {
+        ounce::PluginFolder f = {};
+        strcpy(f.name, name);
+        f.load_priority = prio;
+        f.state = state;
+        return f;
+    };
+
+    ounce::insertPluginFolder(list, &count, 3, make("zeta", 50, ounce::PluginFolderState_Start));
+    ounce::insertPluginFolder(list, &count, 3, make("disabled", 1, ounce::PluginFolderState_AutoStartOff));
+    ounce::insertPluginFolder(list, &count, 3, make("Alpha", 50, ounce::PluginFolderState_Start));
+    ounce::insertPluginFolder(list, &count, 3, make("first", 10, ounce::PluginFolderState_Start));
+
+    // Capacity 3 drops the skipped entry that sorts last.
+    assert(count == 3);
+    assert(!strcmp(list[0].name, "first"));
+    assert(!strcmp(list[1].name, "Alpha"));
+    assert(!strcmp(list[2].name, "zeta"));
 }
 
 void testStatusLimits() {
@@ -67,6 +160,8 @@ int main() {
     testNso();
     testStatusFile();
     testNames();
+    testToolbox();
+    testFolderOrdering();
     testStatusLimits();
     return 0;
 }

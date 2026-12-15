@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: ISC
 // Copyright 2026 OunceHEN contributors
 #include "resident_adapter.hpp"
+#include "program_id.hpp"
 #include "resident_package.hpp"
 #include "resident_memory_layout.h"
 #include "storage_identity.hpp"
@@ -71,14 +72,37 @@ bool matches(const ResidentContext& context, const MountedView& mount,
     return true;
 }
 
+#if defined(LAYEREDFS_VERSIONED)
+bool hasCandidateMount(const ResidentContext& context,
+                       std::uint64_t program_id) {
+    if (!context.mounts || !context.mount_count)
+        return false;
+    const std::uint64_t base_id = baseApplicationId(program_id);
+    const bool allow_wildcard = isApplicationProgramId(program_id);
+    for (std::size_t index = 0; index < context.mount_count; index++) {
+        const std::uint64_t mount_id = context.mounts[index].program_id;
+        if (mount_id == program_id)
+            return true;
+        if (base_id && mount_id == base_id)
+            return true;
+        if (allow_wildcard && mount_id == 0)
+            return true;
+    }
+    return false;
+}
+#endif
+
 const MountedView* findView(const ResidentContext& context, void* storage,
                             std::uint64_t original_size,
                             std::uint64_t program_id = 0) {
     const std::uint64_t base_id = baseApplicationId(program_id);
+    const bool allow_wildcard = !program_id || isApplicationProgramId(program_id);
     for (unsigned priority = 0; priority < 3; priority++) {
         const std::uint64_t selected_id = priority == 0 ? program_id :
             priority == 1 ? base_id : 0;
         if (!selected_id && priority != 2)
+            continue;
+        if (priority == 2 && !allow_wildcard)
             continue;
         for (std::size_t index = 0; index < context.mount_count; index++) {
             const MountedView& mount = context.mounts[index];
@@ -314,6 +338,14 @@ extern "C" void layeredfsBindOpenResult(std::uint32_t result,
     // The callback selects only a fully published view. Catalog scanning,
     // file opening, and RomFS parsing run outside FS's open callback.
     if (!context->mount_count)
+        return;
+    // Applet guard (kaiHEN issue #41): skip calling into FS's original_size /
+    // original_read when no published mount targets this program ID (or its
+    // base application ID, or wildcard for applications only). System applets
+    // (swkbd, error, controller, HOME) with no explicit mod never re-enter FS
+    // storage methods inside the open hook, while explicitly modded applets
+    // (e.g. HOME themes) still match.
+    if (!LayeredFs::hasCandidateMount(*context, program_id))
         return;
     std::uint64_t original_size = 0;
     if (context->original_size(*output_slot, &original_size))

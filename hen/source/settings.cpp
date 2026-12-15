@@ -8,7 +8,8 @@
 
 namespace {
 
-constexpr const char* SettingsPath = "/kaihen/hen-settings.json";
+constexpr const char* SettingsPath       = "/kaihen/config/hen-settings.json";
+constexpr const char* LegacySettingsPath = "/kaihen/hen-settings.json";
 constexpr u64 MaxSettingsSize = 256;
 
 /// Parses {"notifications":true|false}. Unknown fields are ignored, so a
@@ -32,6 +33,8 @@ Result HenSettings::load(Handle fs_root) {
     SdReader reader;
     u64 size = 0;
     Result rc = reader.begin(fs_root, SettingsPath, &size);
+    if (R_FAILED(rc) && R_DESCRIPTION(rc) == 0x202)
+        rc = reader.begin(fs_root, LegacySettingsPath, &size);
     if (R_FAILED(rc)) {
         // First boot (or a removed file): keep the compiled defaults. The
         // first SetNotificationSetting writes the complete file. Startup does

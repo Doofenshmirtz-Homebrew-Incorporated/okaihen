@@ -49,13 +49,14 @@ class HenServer {
         u32 index;
     };
 
-    /// The sessions that the loop waits on, and the port before them while
-    /// HEN has it.
+    /// The sessions that the loop waits on, and the ports before them while
+    /// HEN has them.
     struct WaitList {
-        Handle handles[1 + 2 * MaxSessions];
-        SessionRef sessions[1 + 2 * MaxSessions]; ///< sessions[i] for handles[i], except the port.
+        Handle handles[2 + 2 * MaxSessions];
+        SessionRef sessions[2 + 2 * MaxSessions]; ///< sessions[i] for handles[i], except the ports.
         s32 count;
         s32 port_index; ///< -1 once the port is released.
+        s32 applet_port_index; ///< -1 until khen:usr is registered.
     };
 
     /// A request, copied out of the message buffer. Commands that make IPC
@@ -114,7 +115,7 @@ class HenServer {
     // The loop
     void collectWaits(WaitList& waits) const;
     void stepBetweenRequests();
-    void acceptSession();
+    void acceptSession(Handle port);
     Result serveSession(SessionRef session);
     Handle& sessionHandle(SessionRef session);
     void closeSession(SessionRef session);
@@ -190,6 +191,10 @@ class HenServer {
     void stepReloadPlugins();
 
     Handle port_ = INVALID_HANDLE;
+    /// The khen:usr port for system programs (e.g. Setting) that cannot get
+    /// a homebrew session through ldr:ro. Its sessions are served like
+    /// homebrew sessions, without a process handle of their own.
+    Handle applet_port_ = INVALID_HANDLE;
     Handle fs_root_ = INVALID_HANDLE;
     /// FS's SM session. Only the SM proxy uses it: programs get proxy
     /// sessions (GetServiceManager).

@@ -302,7 +302,8 @@ typedef enum {
 } HenHomebrewCommand;
 
 typedef enum {
-    /// Starts /kaihen/plugins/<name>.nso. Fails when the plugin runs.
+    /// Starts /kaihen/plugins/<name>/<name>.nso, even if its toolbox.json sets
+    /// "auto_start": false. Fails if the plugin is already running.
     HenPluginAction_Start = 1,
     /// Asks the plugin to close, and waits up to 5 seconds for it. It stays
     /// stopped until it is started, or the console restarts.
@@ -315,7 +316,7 @@ typedef enum {
 } HenPluginAction;
 
 typedef struct {
-    HenPluginName name; ///< The plugin's SD filename without .nso.
+    HenPluginName name; ///< The plugin's folder name (its .nso name without the extension).
     u32 action;         ///< HenPluginAction
     u32 reserved;
 } HenPluginActionRequest;

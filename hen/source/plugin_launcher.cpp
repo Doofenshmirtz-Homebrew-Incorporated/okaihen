@@ -6,6 +6,7 @@
 #include "plugin_launcher.hpp"
 #include "plugin_image.hpp"
 #include "../../common/code_mount_request.hpp"
+#include "../../common/plugin_folder.hpp"
 #include "../../common/result.hpp"
 #include "../../common/sd_writer.hpp"
 #include "../../libkaihen/source/cmif_server.hpp"
@@ -182,20 +183,19 @@ Result PluginLauncher::checkExecutable(const char* path) {
     return 0;
 }
 
+/// Moves a loose <name>.nso into its folder first, as the bootstrap does.
 Result PluginLauncher::preparePackage() {
     mark(HenPluginStage_Package);
     const char* name = outcome_.request.name.name;
-    if (ounce::samePluginName(name, "kaihen-overlay")) {
-        std::snprintf(executable_path_, sizeof(executable_path_), "/kaihen/bin/overlay/main");
-        std::snprintf(package_path_, sizeof(package_path_), "/kaihen/bin/overlay/exefs.nsp");
-        std::snprintf(package_name_, sizeof(package_name_),
-                      "@Sdcard:/kaihen/bin/overlay/exefs.nsp");
-    } else {
-        std::snprintf(executable_path_, sizeof(executable_path_), "/kaihen/plugins/%s.nso", name);
-        std::snprintf(package_path_, sizeof(package_path_), "/kaihen/plugin-packages/%s.nsp", name);
-        std::snprintf(package_name_, sizeof(package_name_),
-                      "@Sdcard:/kaihen/plugin-packages/%s.nsp", name);
-    }
+    FsFileSystem sd = {};
+    R_TRY(ounce::openPluginSdCard(fs_root_, &sd));
+    const Result moved = ounce::movePluginIntoFolder(&sd, name);
+    fsFsClose(&sd);
+    R_TRY(moved);
+    R_UNLESS(ounce::pluginFilePath(executable_path_, sizeof(executable_path_), "", name, ".nso") &&
+             ounce::pluginFilePath(package_path_, sizeof(package_path_), "", name, ".nsp") &&
+             ounce::pluginFilePath(package_name_, sizeof(package_name_), "@Sdcard:", name, ".nsp"),
+             MAKERESULT(Module_Libnx, LibnxError_BadInput));
     return writePackage();
 }
 

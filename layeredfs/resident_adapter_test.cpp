@@ -468,6 +468,58 @@ int main() {
     root.active = &unprepared;
     layeredfsBindOpenResult(0, &output_slot);
     assert(!LayeredFs::lookupStorage(&native_bindings, &native));
+
+    // Applet guard (kaiHEN issue #41): an unmodded system applet (e.g. swkbd
+    // 0400000000001008 or HOME 0100000000001000) must not invoke original_size
+    // or original_read even when a game mod or wildcard mount is published.
+    static unsigned guard_size_calls = 0;
+    static unsigned guard_read_calls = 0;
+    auto countingSize = [](void*, std::uint64_t* out) -> std::uint32_t {
+        guard_size_calls++;
+        *out = 0x200;
+        return 0;
+    };
+    auto countingRead = [](void*, std::int64_t, const LayeredFs::Buffer*,
+                           std::int64_t) -> std::uint32_t {
+        guard_read_calls++;
+        return 0;
+    };
+    const LayeredFs::MountedView wildcard_mount = {
+        {0x200, 0x200, &native_segment, 1, nullptr, nullptr},
+        &identity, 1, 0,
+    };
+    const LayeredFs::MountedView guard_mounts[2] = {prepared, wildcard_mount};
+    LayeredFs::StorageBindingTable guard_bindings = {};
+    LayeredFs::ResidentContext guard_context = {
+        countingRead, countingSize, guard_mounts, 2, 0, 0, 0, 0,
+        &guard_bindings,
+    };
+    root.active = &guard_context;
+    root.fallback = &guard_context;
+    backing[5] = 0x0400000000001008ull; // swkbd applet (unmodded)
+    layeredfsBindOpenResult(0, &output_slot);
+    assert(guard_size_calls == 0 && guard_read_calls == 0);
+    assert(!LayeredFs::lookupStorage(&guard_bindings, &native));
+    backing[5] = 0x0100000000001000ull; // HOME menu (unmodded)
+    layeredfsBindOpenResult(0, &output_slot);
+    assert(guard_size_calls == 0 && guard_read_calls == 0);
+    assert(!LayeredFs::lookupStorage(&guard_bindings, &native));
+
+    // An explicitly modded system applet (e.g. HOME theme) still binds.
+    const LayeredFs::MountedView home_theme = {
+        {0x200, 0x200, &native_segment, 1, nullptr, nullptr},
+        &identity, 1, 0x0100000000001000ull,
+    };
+    LayeredFs::ResidentContext home_context = {
+        nativeRead, nativeSize, &home_theme, 1, 0, 0, 0, 0,
+        &guard_bindings,
+    };
+    root.active = &home_context;
+    root.fallback = &home_context;
+    layeredfsBindOpenResult(0, &output_slot);
+    assert(LayeredFs::lookupStorage(&guard_bindings, &native) == &home_theme);
+    layeredfsRetireStorage(&native);
+    assert(!LayeredFs::lookupStorage(&guard_bindings, &native));
 #endif
     layeredfsContext = nullptr;
 }

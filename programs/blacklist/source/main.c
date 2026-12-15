@@ -38,7 +38,8 @@
 #define SD_DIR        "sdmc:/kaihen/blacklist"
 #define SD_PROPOSED   SD_DIR "/blacklist.json"
 #define SD_BACKUP     SD_DIR "/backup"
-#define SD_LOG        "sdmc:/switch/blacklist-actions.log"
+#define SD_LOG_DIR    "sdmc:/kaihen/logs"
+#define SD_LOG        SD_LOG_DIR "/blacklist-actions.log"
 
 #define MAX_FILE      0x10000
 #define META_RECORD   0x80      // one files.meta record
@@ -693,6 +694,8 @@ static Result log_action(Mode mode, Result rc, const char* body) {
         line[used++] = (*src == '\n') ? ' ' : *src;
     line[used++] = '\n';
     line[used] = 0;
+    mkdir("sdmc:/kaihen", 0777);
+    mkdir(SD_LOG_DIR, 0777);
     return sd_append(SD_LOG, line, used);
 }
 

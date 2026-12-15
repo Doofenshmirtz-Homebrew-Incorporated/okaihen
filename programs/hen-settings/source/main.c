@@ -106,7 +106,7 @@ static void draw(const HenSettings* settings, Cursor cursor, Result last_result,
     else if (R_FAILED(last_result))
         printf("  last result: 0x%x\n", last_result);
     else
-        printf("  %s\n", persisted ? "saved to /kaihen/hen-settings.json" : "not saved yet");
+        printf("  %s\n", persisted ? "saved to /kaihen/config/hen-settings.json" : "not saved yet");
     consoleUpdate(NULL);
 }
 

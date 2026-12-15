@@ -142,30 +142,17 @@ inline bool shouldQuarantinePlugin(const PluginBootGuardEntry& entry, const char
 #if defined(__SWITCH__) && !defined(LIBNX_HOST_TEST_TLS)
 #include <switch.h>
 #include "sd_writer.hpp"
+#include "../hen/source/plugin_image.hpp"
 
 namespace ounce {
 
-inline bool formatPluginGuardPath(char* out, size_t capacity,
-                                  const char* prefix, const char* name,
-                                  const char* suffix) {
-    const size_t a = __builtin_strlen(prefix);
-    const size_t b = __builtin_strlen(name);
-    const size_t c = __builtin_strlen(suffix);
-    if (a + b + c + 1 > capacity)
-        return false;
-    __builtin_memcpy(out, prefix, a);
-    __builtin_memcpy(out + a, name, b);
-    __builtin_memcpy(out + a + b, suffix, c + 1);
-    return true;
-}
-
-/// Streams `/kaihen/plugins/<name>.nso` from SD in 4 KiB chunks and writes
-/// its lowercase SHA-256 hex digest to `out_hex`.
+/// Streams `/kaihen/plugins/<name>/<name>.nso` from SD in 4 KiB chunks and
+/// writes its lowercase SHA-256 hex digest to `out_hex`.
 inline bool hashPluginFile(FsFileSystem* sd, const char* name, char out_hex[PluginGuardHashHexLen + 1]) {
     if (!sd || !name || !name[0] || !out_hex)
         return false;
     char path[FS_MAX_PATH];
-    if (!formatPluginGuardPath(path, sizeof(path), "/kaihen/plugins/", name, ".nso"))
+    if (!pluginFilePath(path, sizeof(path), "", name, ".nso"))
         return false;
     FsFile file = {};
     if (R_FAILED(fsFsOpenFile(sd, path, FsOpenMode_Read, &file)))
@@ -247,8 +234,8 @@ inline void clearPluginBootGuard(Handle fs_root) {
 }
 
 /// If a boot-guard file was left behind by a crashed boot, checks whether
-/// `/kaihen/plugins/<name>.nso` still has the same SHA-256 as the crashed
-/// build. If it matches (or no hash was recorded), renames it to
+/// `/kaihen/plugins/<name>/<name>.nso` still has the same SHA-256 as the
+/// crashed build. If it matches (or no hash was recorded), renames it to
 /// `.nso.disabled` and removes its cached `.nsp`. If the user updated the
 /// plugin between boots (hash changed), clears the guard and lets it load.
 inline bool quarantineCrashedPlugin(FsFileSystem* sd, char* out_name, size_t out_capacity) {
@@ -277,12 +264,12 @@ inline bool quarantineCrashedPlugin(FsFileSystem* sd, char* out_name, size_t out
             char src[FS_MAX_PATH];
             char dst[FS_MAX_PATH];
             char pkg[FS_MAX_PATH];
-            if (formatPluginGuardPath(src, sizeof(src), "/kaihen/plugins/", entry.name, ".nso") &&
-                formatPluginGuardPath(dst, sizeof(dst), "/kaihen/plugins/", entry.name, ".nso.disabled")) {
+            if (pluginFilePath(src, sizeof(src), "", entry.name, ".nso") &&
+                pluginFilePath(dst, sizeof(dst), "", entry.name, ".nso.disabled")) {
                 fsFsDeleteFile(sd, dst);
                 if (R_SUCCEEDED(fsFsRenameFile(sd, src, dst))) {
                     quarantined = true;
-                    if (formatPluginGuardPath(pkg, sizeof(pkg), "/kaihen/plugin-packages/", entry.name, ".nsp"))
+                    if (pluginFilePath(pkg, sizeof(pkg), "", entry.name, ".nsp"))
                         fsFsDeleteFile(sd, pkg);
                     const size_t nlen = __builtin_strlen(entry.name);
                     if (nlen < out_capacity)

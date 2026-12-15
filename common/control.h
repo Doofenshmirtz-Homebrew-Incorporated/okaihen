@@ -96,7 +96,7 @@ NX_INLINE Result henAdoptServiceManager(Service* s, Handle sm) {
 
 /// A plugin that publishes a service.
 typedef struct {
-    HenPluginName name; ///< The plugin's SD filename without .nso.
+    HenPluginName name; ///< The plugin's folder name (its .nso name without the extension).
     u64 process_id;     ///< HEN stops listing the plugin once this process has exited.
 } HenPluginRecord;
 
