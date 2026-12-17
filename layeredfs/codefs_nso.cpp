@@ -194,6 +194,69 @@ bool readLz4(const NsoVirtualView& view, NsoLz4Decoder* decoder,
     return true;
 }
 
+bool restartZbic(NsoZbicDecoder* decoder, size_t index) {
+    decoder->stream = layeredfsZbicStart(decoder->workspace,
+                                         sizeof(decoder->workspace));
+    decoder->input_begin = 0;
+    decoder->input_size = 0;
+    decoder->input_position = 0;
+    decoder->output_position = 0;
+    decoder->segment_index = static_cast<uint32_t>(index);
+    decoder->finished = 0;
+    return decoder->stream != nullptr;
+}
+
+bool readZbic(const NsoVirtualView& view, NsoZbicDecoder* decoder,
+              size_t index, uint64_t offset, uint8_t* output, size_t size) {
+    if (!decoder) return false;
+    if (!decoder->stream || decoder->segment_index != index ||
+        offset < decoder->output_position) {
+        if (!restartZbic(decoder, index)) return false;
+    }
+    const NsoSegment& segment = view.segments[index];
+    const uint64_t end = offset + size;
+    while (decoder->output_position < end) {
+        if (decoder->finished) return false;
+        // Bytes before the request are decoded into a scratch buffer.
+        uint8_t* target = decoder->skipped;
+        size_t capacity = sizeof(decoder->skipped);
+        if (decoder->output_position >= offset) {
+            target = output + (decoder->output_position - offset);
+            capacity = static_cast<size_t>(end - decoder->output_position);
+        } else if (offset - decoder->output_position < capacity) {
+            capacity = static_cast<size_t>(offset - decoder->output_position);
+        }
+        if (decoder->input_position == decoder->input_size) {
+            const uint64_t next = decoder->input_begin + decoder->input_size;
+            if (next >= segment.packed_size) return false;
+            uint64_t count = segment.packed_size - next;
+            if (count > NsoLz4WindowSize) count = NsoLz4WindowSize;
+            if (!readSource(view.source, segment.file_offset + next,
+                            decoder->input, static_cast<size_t>(count)))
+                return false;
+            decoder->input_begin = next;
+            decoder->input_size = count;
+            decoder->input_position = 0;
+        }
+        size_t consumed = static_cast<size_t>(decoder->input_position);
+        size_t produced = 0;
+        const int result = layeredfsZbicDecode(
+            decoder->stream, decoder->input,
+            static_cast<size_t>(decoder->input_size), &consumed,
+            target, capacity, &produced);
+        // A step that neither consumes nor produces would spin inside FS.
+        if (result < 0 ||
+            (!produced && consumed == decoder->input_position &&
+             result != 1))
+            return false;
+        decoder->input_position = consumed;
+        decoder->output_position += produced;
+        if (decoder->output_position > segment.original_size) return false;
+        decoder->finished = result == 1;
+    }
+    return true;
+}
+
 void applyPatches(const NsoVirtualView& view,
                   uint64_t mapped_offset, uint8_t* output, size_t size) {
     const uint64_t end = mapped_offset + size;
@@ -222,11 +285,13 @@ NsoViewStatus readSegment(const NsoVirtualView& view,
         ? static_cast<size_t>(original_available) : size;
     if (original_size) {
         if (view.original_flags & (1u << index)) {
-            if (view.original_flags & 0x80)
-                return NsoViewStatus::UnsupportedCompression;
-            if (!reader || !readLz4(view, reader->lz4, index, offset,
-                                    output, original_size))
-                return NsoViewStatus::ReadFailed;
+            const bool read = !reader ? false
+                : view.original_flags & 0x80
+                ? readZbic(view, reader->zbic, index, offset,
+                           output, original_size)
+                : readLz4(view, reader->lz4, index, offset,
+                          output, original_size);
+            if (!read) return NsoViewStatus::ReadFailed;
         } else if (!readSource(view.source, segment.file_offset + offset,
                                output, original_size)) {
             return NsoViewStatus::ReadFailed;
@@ -255,11 +320,6 @@ NsoViewStatus buildNsoVirtualView(NsoVirtualView* output,
     if (!isNso(output->header)) return NsoViewStatus::InvalidNso;
 
     output->original_flags = read32(output->header + 0x0c);
-    // A ZBIC segment needs the separate Zstd frame decoder. Do not publish
-    // a virtual header that this resident cannot serve in full.
-    if ((output->original_flags & 0x80) &&
-        (output->original_flags & 7))
-        return NsoViewStatus::UnsupportedCompression;
     output->name_offset = read32(output->header + 0x1c);
     output->name_size = read32(output->header + 0x2c);
     if (output->name_size &&
@@ -286,6 +346,21 @@ NsoViewStatus buildNsoVirtualView(NsoVirtualView* output,
                        output->segments[index - 1].original_size >
                        segment.memory_offset))
             return NsoViewStatus::InvalidNso;
+        // Do not publish a virtual header that this resident cannot serve in
+        // full: every ZBIC frame must fit the decoder's 2 MiB window.
+        if ((output->original_flags & 0x80) &&
+            (output->original_flags & (1u << index))) {
+            uint8_t frame[LAYEREDFS_ZBIC_FRAME_HEADER_MAX] = {};
+            const size_t frame_size =
+                segment.packed_size < sizeof(frame)
+                    ? static_cast<size_t>(segment.packed_size)
+                    : sizeof(frame);
+            if (!readSource(source, segment.file_offset, frame, frame_size))
+                return NsoViewStatus::ReadFailed;
+            if (!layeredfsZbicFrameFits(frame, frame_size,
+                                        segment.original_size))
+                return NsoViewStatus::UnsupportedCompression;
+        }
     }
 
     for (const NsoPatchRecord* patch = patches;

@@ -6,13 +6,19 @@ LIBOUNCE_NX ?= ../../../../api_reimplement/libounce-nx/nx
 include $(LIBOUNCE_NX)/switch2_cpu.mk
 # The built-in resident's code pages. HEN's heap layout (BuiltinCodeSize in
 # ../hen/source/layeredfs_heap_layout.hpp) must reserve the same size.
-BUILTIN_CODE_SIZE := 0x8000
+BUILTIN_CODE_SIZE := 0x10000
 A64_RESIDENT_FLAGS := $(SWITCH2_CPU) -mtp=soft -std=gnu++20 -O2 \
     -Wall -Wextra -Werror -MMD -MP -ffreestanding -fno-builtin \
     -fno-exceptions -fno-rtti -fPIE -mbranch-protection=bti \
     -DLAYEREDFS_RESIDENT_CODE_SIZE=$(BUILTIN_CODE_SIZE)
 # For code that runs once when a game starts.
 A64_RESIDENT_SMALL_FLAGS := $(A64_RESIDENT_FLAGS) -Os
+# The ZBIC decoder is the ZBIC-enabled Zstandard nup-loader ships, built for
+# size and pruned to its three entries (codefs_zbic.h).
+ZBIC_SOURCES := codefs_zbic.c codefs_zbic.h \
+    ../programs/nup-loader/source/zbic/zstd.h \
+    ../programs/nup-loader/source/zbic/zstd.inc
+ZBIC_HOST_FLAGS := -std=gnu11 -O2 -D_GNU_SOURCE -DLAYEREDFS_ZBIC_TEST -w
 
 .DEFAULT_GOAL := all
 
@@ -47,12 +53,27 @@ build:
 build/codefs-view-test: codefs_view.cpp codefs_view.hpp codefs_view_test.cpp | build
 	$(CXX) $(CXXFLAGS) codefs_view.cpp codefs_view_test.cpp -o $@
 
-build/codefs-nso-test: codefs_nso.cpp codefs_nso.hpp \
-                       codefs_nso_test.cpp | build
-	$(CXX) $(CXXFLAGS) codefs_nso.cpp codefs_nso_test.cpp -o $@
+build/codefs-zbic.host.o: $(ZBIC_SOURCES) | build
+	$(CC) $(ZBIC_HOST_FLAGS) -c $< -o $@
 
-build/codefs-nso.a64.o: codefs_nso.cpp codefs_nso.hpp | build
+build/codefs-nso-test: codefs_nso.cpp codefs_nso.hpp codefs_zbic.h \
+                       codefs_nso_test.cpp build/codefs-zbic.host.o | build
+	$(CXX) $(CXXFLAGS) codefs_nso.cpp codefs_nso_test.cpp \
+	    build/codefs-zbic.host.o -o $@
+
+build/codefs-nso.a64.o: codefs_nso.cpp codefs_nso.hpp codefs_zbic.h | build
 	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) -c $< -o $@
+
+build/codefs-zbic.full.a64.o: $(ZBIC_SOURCES) | build
+	$(A64_PREFIX)gcc $(SWITCH2_CPU) -mtp=soft -std=gnu11 -Os -w \
+	    -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns \
+	    -ffunction-sections -fdata-sections -fPIE \
+	    -mbranch-protection=bti -c $< -o $@
+
+build/codefs-zbic.a64.o: build/codefs-zbic.full.a64.o
+	$(A64_PREFIX)ld -r --gc-sections -u layeredfsZbicFrameFits \
+	    -u layeredfsZbicStart -u layeredfsZbicDecode \
+	    -u memcpy -u memmove -u memset $< -o $@
 
 build/codefs-ips-test: codefs_ips.cpp codefs_ips.hpp \
                        codefs_ips_test.cpp codefs_nso.hpp | build
@@ -221,7 +242,8 @@ build/codefs-runtime.a64.o: codefs_runtime.cpp codefs_bindings.hpp \
 	$(A64_PREFIX)g++ $(A64_RESIDENT_SMALL_FLAGS) -c $< -o $@
 
 build/codefs-ips-runtime.a64.o: codefs_ips_runtime.cpp codefs_bindings.hpp \
-                                codefs_ips.hpp codefs_nso.hpp fs_arena.hpp | build
+                                codefs_ips.hpp codefs_nso.hpp codefs_zbic.h \
+                                fs_arena.hpp | build
 	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) -c $< -o $@
 
 build/codefs-package.a64.o: codefs_package.cpp codefs_package.hpp | build
@@ -375,6 +397,7 @@ build/builtin-resident.elf: build/builtin-resident-header.o \
                             build/codefs-runtime.a64.o \
                             build/builtin-romfs_path_source.o \
                             build/codefs-nso.a64.o \
+                            build/codefs-zbic.a64.o \
                             build/codefs-ips.a64.o \
                             build/codefs-ips-runtime.a64.o \
                             build/codefs-package.a64.o \

@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "codefs_zbic.h"
+
 namespace LayeredFs {
 
 constexpr size_t NsoHeaderSize = 0x100;
@@ -78,10 +80,30 @@ struct NsoLz4Decoder {
     uint32_t phase;
 };
 
-// One reader owns the mutable decoder. Callers must not use the same reader
+// Streams one ZBIC segment (flag bit 7) like NsoLz4Decoder: forward reads
+// continue the frame, a backward seek or another segment restarts it.
+struct NsoZbicDecoder {
+    void* stream;
+    uint64_t input_begin;
+    uint64_t input_size;
+    uint64_t input_position;
+    uint64_t output_position;
+    uint32_t segment_index;
+    uint32_t finished;
+    // Everything above is the reader state; a fresh decoder clears only that.
+    uint8_t input[NsoLz4WindowSize];
+    uint8_t skipped[0x1000];
+    uint8_t workspace[LAYEREDFS_ZBIC_WORKSPACE_SIZE];
+};
+
+constexpr size_t NsoZbicStateSize = offsetof(NsoZbicDecoder, input);
+
+// One reader owns the mutable decoder for the view's compression: lz4 for
+// LZ4 segments, zbic for ZBIC segments. Callers must not use the same reader
 // from concurrent FS requests. A fresh reader can seek to any offset.
 struct NsoVirtualReader {
     NsoLz4Decoder* lz4;
+    NsoZbicDecoder* zbic = nullptr;
 };
 
 NsoViewStatus readNsoVirtualView(const NsoVirtualView& view,

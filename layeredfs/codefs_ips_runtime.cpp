@@ -15,15 +15,20 @@ namespace LayeredFs {
 namespace {
 
 constexpr uint64_t StateAllocationSize = 0x1000;
-constexpr uint64_t TemporaryDecoderAllocationSize = 0x21000;
+constexpr uint64_t Lz4DecoderAllocationSize = 0x21000;
+constexpr uint64_t ZbicDecoderAllocationSize =
+    (sizeof(NsoZbicDecoder) + 0xfff) & ~uint64_t(0xfff);
 constexpr uint64_t PatchBytesLimit = 0x1000000;
+// Patch bytes, their records, and one persistent decoder.
+constexpr uint64_t ArenaLimit =
+    PatchBytesLimit + 0x40000 + ZbicDecoderAllocationSize;
 constexpr size_t PatchRecordLimit = 8192;
 constexpr uint32_t InvalidFileResult = 0xd401;
 
 struct NsoFileState {
     NsoFileState(void* source_file, const FsBlockMethods& block_methods)
         : file(source_file), blocks(block_methods),
-          arena(block_methods, PatchBytesLimit + 0x40000),
+          arena(block_methods, ArenaLimit),
           patches{}, decoder(nullptr), decoder_busy(0), retained(false) {}
 
     void* file;
@@ -31,13 +36,26 @@ struct NsoFileState {
     FsArena arena;
     NsoVirtualView view;
     NsoIpsList patches;
-    NsoLz4Decoder* decoder;
+    void* decoder;
     uint32_t decoder_busy;
     bool retained;
 };
 
 static_assert(sizeof(NsoFileState) <= StateAllocationSize);
-static_assert(sizeof(NsoLz4Decoder) <= TemporaryDecoderAllocationSize);
+static_assert(sizeof(NsoLz4Decoder) <= Lz4DecoderAllocationSize);
+
+bool isZbic(const NsoFileState& state) {
+    return (state.view.original_flags & 0x80) != 0;
+}
+
+uint64_t decoderSize(const NsoFileState& state) {
+    return isZbic(state) ? sizeof(NsoZbicDecoder) : sizeof(NsoLz4Decoder);
+}
+
+uint64_t decoderAllocationSize(const NsoFileState& state) {
+    return isZbic(state) ? ZbicDecoderAllocationSize
+                         : Lz4DecoderAllocationSize;
+}
 
 bool readNsoSource(void* context, uint64_t offset,
                    void* output, size_t size) {
@@ -112,17 +130,20 @@ bool prepareState(NsoFileState* state,
     if (buildNsoVirtualView(&state->view, source,
                             state->patches.first) !=
         NsoViewStatus::Success) return false;
+    // Without the decoder's memory the game loads its native, unpatched NSO.
     if (state->view.original_flags & 7) {
-        state->decoder = static_cast<NsoLz4Decoder*>(
-            state->arena.allocate(sizeof(NsoLz4Decoder)));
+        state->decoder = state->arena.allocate(decoderSize(*state));
         if (!state->decoder) return false;
     }
     return true;
 }
 
-void clearDecoder(NsoLz4Decoder* decoder) {
-    auto* bytes = reinterpret_cast<uint8_t*>(decoder);
-    for (size_t index = 0; index < sizeof(*decoder); index++)
+// A ZBIC decoder's buffers need no clearing, only its state.
+void clearDecoder(const NsoFileState& state, void* decoder) {
+    auto* bytes = static_cast<uint8_t*>(decoder);
+    const size_t size = isZbic(state) ? NsoZbicStateSize
+                                      : sizeof(NsoLz4Decoder);
+    for (size_t index = 0; index < size; index++)
         bytes[index] = 0;
 }
 
@@ -133,7 +154,7 @@ uint32_t readPatched(void* view, uint64_t* count,
     if (!count || !buffer || !buffer->data || offset < 0 || size < 0 ||
         static_cast<uint64_t>(size) > buffer->capacity || option)
         return InvalidFileResult;
-    NsoLz4Decoder* decoder = nullptr;
+    void* decoder = nullptr;
     bool borrowed = false;
     if (state->decoder) {
         uint32_t unlocked = 0;
@@ -144,13 +165,15 @@ uint32_t readPatched(void* view, uint64_t* count,
         else {
             void* memory = nullptr;
             if (state->blocks.allocate(state->blocks.manager, &memory,
-                                       TemporaryDecoderAllocationSize) ||
+                                       decoderAllocationSize(*state)) ||
                 !memory) return InvalidFileResult;
-            decoder = static_cast<NsoLz4Decoder*>(memory);
-            clearDecoder(decoder);
+            decoder = memory;
+            clearDecoder(*state, decoder);
         }
     }
-    NsoVirtualReader reader = {decoder};
+    NsoVirtualReader reader = {};
+    if (isZbic(*state)) reader.zbic = static_cast<NsoZbicDecoder*>(decoder);
+    else reader.lz4 = static_cast<NsoLz4Decoder*>(decoder);
     size_t actual = 0;
     const NsoViewStatus result = readNsoVirtualView(
         state->view, &reader, static_cast<uint64_t>(offset), buffer->data,
@@ -159,7 +182,7 @@ uint32_t readPatched(void* view, uint64_t* count,
         __atomic_store_n(&state->decoder_busy, 0, __ATOMIC_RELEASE);
     } else if (decoder) {
         state->blocks.release(state->blocks.manager, decoder,
-                              TemporaryDecoderAllocationSize);
+                              decoderAllocationSize(*state));
     }
     if (result != NsoViewStatus::Success) return InvalidFileResult;
     *count = actual;

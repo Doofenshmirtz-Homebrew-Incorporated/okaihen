@@ -26,7 +26,7 @@ namespace LayeredFsHeapLayout {
 
 inline constexpr u64 HeapExpansion = LayeredFs::FsHeapExpansion;
 /// The resident's code pages: BUILTIN_CODE_SIZE in ../../layeredfs/Makefile.
-inline constexpr u64 BuiltinCodeSize = 0x8000;
+inline constexpr u64 BuiltinCodeSize = 0x10000;
 inline constexpr u64 DataOffset = BuiltinCodeSize;
 inline constexpr u64 StorageBindingsOffset = BuiltinCodeSize + 0x2000;
 inline constexpr u64 CodeFsBindingsOffset = StorageBindingsOffset + 0x1000;

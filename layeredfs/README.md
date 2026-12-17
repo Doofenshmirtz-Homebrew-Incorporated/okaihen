@@ -44,7 +44,7 @@ Patches named by build ID work as in Atmosphère:
 
 | Path | Effect |
 | --- | --- |
-| `sdmc:/kaihen/exefs_patches/<name>/<build-id>.ips` | Patches every game code file (NSO) with that build ID. A replacement in `exefs/` takes precedence. A code file stored with ZBIC compression is not patched. |
+| `sdmc:/kaihen/exefs_patches/<name>/<build-id>.ips` | Patches every game code file (NSO) with that build ID. A replacement in `exefs/` takes precedence. LZ4 and Switch 2's ZBIC (Zstandard) code files are both patched; a ZBIC frame with a window above 2 MiB is not, and the game loads it unpatched. |
 | `sdmc:/kaihen/nro_patches/<name>/<build-id>.ips` | Patches every NRO with that build ID when it is loaded. |
 
 A patch's file name is the build ID in hex, followed by `.ips` or `.ips32`
@@ -156,7 +156,7 @@ There is no file count limit. An unread file costs only its range records
 and its name relative to the title's romfs folder in the view region that HEN
 reserved in FS's heap; the view stores the folder and the cache path once.
 HEN grows FS's heap by `FsHeapExpansion` (6 MiB, `fs_image.hpp`), of which
-the views get all but the first 0x2e000 bytes or so. A view that does not fit
+the views get all but the first 0x36000 bytes or so. A view that does not fit
 is not published, and the game starts without it. HEN's own 8 MiB heap holds
 the catalog, ranges and view bytes while it prepares a view.
 
@@ -190,7 +190,12 @@ The view is bound to that CodeFS object (`codefs_bindings`) until its final
 release. A package member is a window into `exefs.nsp`
 (`codefs_package_runtime.cpp`). An NSO with a matching IPS patch becomes a
 virtual uncompressed NSO, decompressed and patched as it is read
-(`codefs_ips_runtime.cpp`). HEN is not involved, so a change on SD applies
+(`codefs_ips_runtime.cpp`). LZ4 segments stream through a 64 KiB window.
+ZBIC segments, Zstandard with Nintendo's magic and entropy-table coding,
+stream through the ZBIC-enabled Zstandard that nup-loader ships, built
+decode-only (`codefs_zbic.c`). Its decoder needs about 2.5 MiB from FS's
+block allocator while the NSO is open (`NsoZbicDecoder`); when that fails,
+or a frame's window exceeds 2 MiB, the game gets its native NSO. HEN is not involved, so a change on SD applies
 at the next mount.
 
 ## Constraints
@@ -207,8 +212,9 @@ at the next mount.
 - Staged code, gateways and mappings stay in FS until the FS process exits,
   because an FS worker may still be running in them. Restoring the entry
   branches does not prove quiescence.
-- The built-in image must fit its eight code pages (32768 bytes,
-  `BUILTIN_CODE_SIZE`); the build
+- The built-in image must fit its sixteen code pages (65536 bytes,
+  `BUILTIN_CODE_SIZE`, and `BuiltinCodeSize` in HEN's
+  `layeredfs_heap_layout.hpp`); the build
   checks this.
 
 ## Resident images
