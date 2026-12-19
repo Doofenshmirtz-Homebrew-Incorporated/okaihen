@@ -1966,7 +1966,9 @@ static void load_extra_sac_quirk(void) {
     spin_unlock(&g_sd_lock);
     if (R_FAILED(orc) || fh == INVALID_HANDLE) return;
 
-    char buf[1024];
+    // nup-loader writes the quirk ini from a 4 KiB buffer and extra_sac= is its last line, so a
+    // shorter read can cut it off. Static: read once, from init.
+    static char buf[4096];
     s_memset(buf, 0, sizeof(buf));
     const struct { u32 opt; u32 pad; s64 off; u64 sz; } rd = { 0u, 0u, 0ll, sizeof(buf) - 1 };
     u64 got = 0;
