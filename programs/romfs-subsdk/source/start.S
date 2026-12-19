@@ -62,6 +62,11 @@ rawSvcCloseHandle:
     svc     #0x16
     ret
 
+.global rawSvcSleepThread
+rawSvcSleepThread:
+    svc     #0x0b
+    ret
+
 .global rawSvcQueryMemory
 rawSvcQueryMemory:
     str     x1, [sp, #-16]!
@@ -121,6 +126,7 @@ nup_subsdk_svc_entry:
     mov     x19, sp                 // x19 = frame base (&regs[0])
 
     // Acquire a private 64 KiB stack slot (protects 4 KiB game threads)
+0:
     adrp    x9, subsdk_svc_stack_locks
     add     x9, x9, :lo12:subsdk_svc_stack_locks
     mov     w10, #0
@@ -136,7 +142,13 @@ nup_subsdk_svc_entry:
 3:
     add     w10, w10, #1
     and     w10, w10, #15
-    b       1b
+    cbnz    w10, 1b
+    // All 16 slots busy: sleep 50 us so a lower-priority holder on this core can run (spinning
+    // here would starve it, see spin_lock). x0 is saved in the frame; the kernel may clear the
+    // scratch registers, so start over from 0b.
+    mov     x0, #50000
+    svc     #0x0b
+    b       0b
 4:
     adrp    x12, subsdk_svc_stacks
     add     x12, x12, :lo12:subsdk_svc_stacks

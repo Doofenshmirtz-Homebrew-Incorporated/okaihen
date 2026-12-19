@@ -9,7 +9,7 @@ CFLAGS := -march=armv8-a+crc+crypto -mtune=cortex-a57 -fPIC -O2 -Wall -Wextra \
           -ffreestanding -fno-stack-protector -fno-builtin -fvisibility=hidden \
           -fno-asynchronous-unwind-tables -fno-unwind-tables
 LDFLAGS := -shared -nostdlib -Wl,-T,link.ld -Wl,--build-id=sha1 -Wl,-Bsymbolic \
-           -Wl,--version-script=module.ver -Wl,--exclude-libs=ALL -Wl,--hash-style=sysv
+           -Wl,-init,_init -Wl,--version-script=module.ver -Wl,--exclude-libs=ALL -Wl,--hash-style=sysv
 
 TARGET := romfs-subsdk
 
