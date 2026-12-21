@@ -32,6 +32,7 @@ enum GameTracePoint : u32 {
     GameTracePoint_DonorBuilt = 56,
     GameTracePoint_DonorBuildFailed = 57,
     GameTracePoint_FaultRecovered = 58,
+    GameTracePoint_SavedPolicyRejected = 59,
     GameTracePoint_Fault = 0xff,
 };
 

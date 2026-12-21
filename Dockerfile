@@ -29,7 +29,9 @@ RUN make -j"$(nproc)" \
         mkdir -p /out/ro /out/hen /out/attach /out/libkaihen \
         && cp ro/build/main /out/ro/main \
         && cp hen/build/main /out/hen/main \
-        && cp attach/build/subsdk /out/attach/subsdk \
+        && cp attach/build/subsdk_fps /out/attach/subsdk \
+        && cp attach/build/subsdk /out/attach/subsdk_cpu \
+        && cp attach/build/subsdk_fps /out/attach/subsdk_fps \
         && cp bootstrap/build/bootstrap.bin /out/bootstrap.bin \
         && cp libkaihen/build/kaihen-jit.o libkaihen/build/libkaihen.a \
               libkaihen/build/libkaihen_plugin.a /out/libkaihen/; \

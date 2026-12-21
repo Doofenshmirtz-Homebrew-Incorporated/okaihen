@@ -99,8 +99,11 @@ all: $(RELEASE_ZIP)
 kaihen:
 	$(MAKE) -f Makefile
 
-$(HBLOADER)/build/clean/main:
+HBLOADER_PATCHES := $(sort $(wildcard release/patches/hbloader-*.patch))
+
+$(HBLOADER)/build/clean/main: $(HBLOADER_PATCHES)
 	$(call checkout,$(HBLOADER),$(HBLOADER_URL),$(HBLOADER_COMMIT))
+	$(foreach patch,$(HBLOADER_PATCHES),git -C $(HBLOADER) apply $(CURDIR)/$(patch) &&) true
 	$(MAKE) -C $(HBLOADER)/switch2 -f Makefile.clean \
 	    KAIHEN_INCLUDE=$(CURDIR)/libkaihen/include
 
@@ -131,10 +134,13 @@ $(RELEASE_ZIP): kaihen $(HBLOADER)/build/clean/main \
 		$(STAGE)/sdcard/kaihen/bin/game $(STAGE)/sdcard/kaihen/bin/attach \
 		$(STAGE)/sdcard/kaihen/lib $(STAGE)/sdcard/switch/ounceshell
 	cp bootstrap/build/bootstrap.bin $(STAGE)/bootstrap.bin
+	cp bootstrap/build/bootstrap.bin $(STAGE)/sdcard/kaihen/bootstrap.bin
 	cp ro/build/main $(STAGE)/sdcard/kaihen/bin/ro/main
 	cp $(HBMENU)/build/nro/nro/hbmenu.nro $(STAGE)/sdcard/hbmenu.nro
 	cp hen/build/main $(STAGE)/sdcard/kaihen/bin/hen/main
-	cp attach/build/subsdk $(STAGE)/sdcard/kaihen/bin/attach/subsdk
+	cp attach/build/subsdk_fps $(STAGE)/sdcard/kaihen/bin/attach/subsdk
+	cp attach/build/subsdk $(STAGE)/sdcard/kaihen/bin/attach/subsdk_cpu
+	cp attach/build/subsdk_fps $(STAGE)/sdcard/kaihen/bin/attach/subsdk_fps
 	cp $(HBLOADER)/build/clean/main $(STAGE)/sdcard/kaihen/bin/game/main
 	cp $(SHARED_LIBRARIES) $(STAGE)/sdcard/kaihen/lib/
 	sh release/system-manifest.sh "$(VERSION)" $(STAGE)/sdcard $(SYSTEM_COMPONENTS)

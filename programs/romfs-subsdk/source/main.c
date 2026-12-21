@@ -1542,6 +1542,7 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
                 }
                 roff += ((h0 >> 16) & 0xFu) * 8u + (((h0 >> 20) & 0xFu) + ((h0 >> 24) & 0xFu) + ((h0 >> 28) & 0xFu)) * 12u;
                 u32 ipc_rc = req.is_tipc ? rd32(m + roff) : rd32(m + ((roff + 15u) & ~15u) + 8);
+                bool via_hen = false;
                 if (ipc_rc == 0x1015u && g_hen_sm != INVALID_HANDLE && subsdk_hen_proxy_allowed(name)) {
                     u8 save_m[0x100]; s_memcpy(save_m, m, 0x100);
                     Handle ph = INVALID_HANDLE;
@@ -1553,6 +1554,7 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
                         else write_reply(m, false, 0, NULL, 0, 0, ph, INVALID_HANDLE);
                         out_h = ph;
                         ipc_rc = 0;
+                        via_hen = true;
                     } else {
                         s_memcpy(m, save_m, 0x100);
                     }
@@ -1564,7 +1566,8 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
                     }
                     else if (s_strcmp(name, "aoc:u") == 0) sess_add(out_h, SESS_AOC);
                 }
-                if (s_strcmp(name, "fsp-srv") == 0 || s_strcmp(name, "aoc:u") == 0 || ipc_rc == 0x1015u) {
+                if (s_strcmp(name, "fsp-srv") == 0 || s_strcmp(name, "aoc:u") == 0 || ipc_rc == 0x1015u ||
+                    via_hen || subsdk_extra_sac_declares(name)) {
                     char lb[140]; size_t lp = 0;
                     lp = s_append(lb, sizeof(lb), lp, "[sm] ");
                     lp = s_append(lb, sizeof(lb), lp, name);
@@ -1572,6 +1575,7 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
                     lp = s_append_hex(lb, sizeof(lb), lp, ipc_rc);
                     lp = s_append(lb, sizeof(lb), lp, " h=");
                     lp = s_append_hex(lb, sizeof(lb), lp, out_h);
+                    if (via_hen) lp = s_append(lb, sizeof(lb), lp, " via=hen");
                     lp = s_append(lb, sizeof(lb), lp, "\n");
                     subsdk_log_line(lb);
                 }
@@ -2160,6 +2164,16 @@ void _init(void) {
         lp = s_append_u32(lb, sizeof(lb), lp, hooks);
         lp = s_append(lb, sizeof(lb), lp, " root=");
         lp = s_append(lb, sizeof(lb), lp, g_game_root);
+        lp = s_append(lb, sizeof(lb), lp, "\n");
+        subsdk_log_line(lb);
+    }
+    if (g_extra_sac_count) {
+        char lb[320]; size_t lp = 0;
+        lp = s_append(lb, sizeof(lb), lp, "[init] extra_sac:");
+        for (u32 i = 0; i < g_extra_sac_count; i++) {
+            lp = s_append(lb, sizeof(lb), lp, " ");
+            lp = s_append(lb, sizeof(lb), lp, g_extra_sac[i]);
+        }
         lp = s_append(lb, sizeof(lb), lp, "\n");
         subsdk_log_line(lb);
     }

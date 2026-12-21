@@ -78,24 +78,23 @@ void testToolbox() {
     ounce::PluginToolbox tb;
     const char empty[] = "{}";
     assert(ounce::parsePluginToolbox(empty, sizeof(empty) - 1, &tb));
-    assert(tb.auto_start == true && tb.requires_reboot == false && tb.load_priority == 50);
+    assert(tb.requires_reboot == false && tb.load_priority == 50);
 
     const char full[] =
         "\xEF\xBB\xBF{\n"
         "  \"name\": \"My \\\"Plugin\\\"\",\n"
-        "  \"nested\": { \"auto_start\": true, \"arr\": [1, \"}\", {\"x\": false}] },\n"
-        "  \"auto_start\": false,\n"
+        "  \"nested\": { \"requires_reboot\": false, \"arr\": [1, \"}\", {\"x\": false}] },\n"
         "  \"requires_reboot\": true,\n"
         "  \"load_priority\": -10\n"
         "}\n";
     assert(ounce::parsePluginToolbox(full, sizeof(full) - 1, &tb));
-    assert(tb.auto_start == false && tb.requires_reboot == true && tb.load_priority == -10);
+    assert(tb.requires_reboot == true && tb.load_priority == -10);
 
     // Wrong types keep defaults.
     const char wrong_types[] =
-        "{\"auto_start\": \"false\", \"requires_reboot\": 1, \"load_priority\": \"high\"}";
+        "{\"requires_reboot\": 1, \"load_priority\": \"high\"}";
     assert(ounce::parsePluginToolbox(wrong_types, sizeof(wrong_types) - 1, &tb));
-    assert(tb.auto_start == true && tb.requires_reboot == false && tb.load_priority == 50);
+    assert(tb.requires_reboot == false && tb.load_priority == 50);
 
     // Clamping huge integers.
     const char clamp_pos[] = "{\"load_priority\": 99999999999999}";
@@ -106,17 +105,17 @@ void testToolbox() {
     assert(tb.load_priority == -0x7FFFFFFF);
 
     // Malformed JSON fails and resets to defaults.
-    const char bad1[] = "{\"auto_start\": false";
+    const char bad1[] = "{\"requires_reboot\": true";
     assert(!ounce::parsePluginToolbox(bad1, sizeof(bad1) - 1, &tb));
-    assert(tb.auto_start == true && tb.load_priority == 50);
+    assert(tb.requires_reboot == false && tb.load_priority == 50);
 
-    const char bad2[] = "{\"auto_start\": false} trailing";
+    const char bad2[] = "{\"requires_reboot\": true} trailing";
     assert(!ounce::parsePluginToolbox(bad2, sizeof(bad2) - 1, &tb));
-    assert(tb.auto_start == true);
+    assert(tb.requires_reboot == false);
 
     const char bad3[] = "[]";
     assert(!ounce::parsePluginToolbox(bad3, sizeof(bad3) - 1, &tb));
-    assert(tb.auto_start == true);
+    assert(tb.requires_reboot == false);
 }
 
 void testFolderOrdering() {
@@ -132,7 +131,7 @@ void testFolderOrdering() {
     };
 
     ounce::insertPluginFolder(list, &count, 3, make("zeta", 50, ounce::PluginFolderState_Start));
-    ounce::insertPluginFolder(list, &count, 3, make("disabled", 1, ounce::PluginFolderState_AutoStartOff));
+    ounce::insertPluginFolder(list, &count, 3, make("disabled", 1, ounce::PluginFolderState_Manual));
     ounce::insertPluginFolder(list, &count, 3, make("Alpha", 50, ounce::PluginFolderState_Start));
     ounce::insertPluginFolder(list, &count, 3, make("first", 10, ounce::PluginFolderState_Start));
 

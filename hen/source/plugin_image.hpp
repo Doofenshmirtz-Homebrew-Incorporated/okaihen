@@ -90,10 +90,10 @@ inline bool pluginFilePath(char* out, size_t capacity, const char* prefix, const
 /// Settings from a plugin's optional toolbox.json. Missing keys and keys with
 /// the wrong type keep their defaults. A file that is not a single JSON
 /// object, or is larger than MaxToolboxSize, uses all defaults.
+/// Whether a plugin starts at boot is not one of them: that is the user's
+/// flags/manual.flag (plugin_folder.cpp), which a plugin update that replaces
+/// toolbox.json can't undo.
 struct PluginToolbox {
-    /// Start at boot and on HEN reload. A plugin with auto_start false can
-    /// still be started manually through HEN.
-    bool auto_start = true;
     /// Marks a static module for sysmodule managers. Parsed, but not used by
     /// kaiHEN.
     bool requires_reboot = false;
@@ -239,9 +239,7 @@ inline bool parsePluginToolbox(const char* text, size_t size, PluginToolbox* out
                 const char* word;
                 size_t length;
                 if (!readWord(cursor, &word, &length)) return false;
-                if (sameText(key, key_length, "auto_start"))
-                    readBool(word, length, &read.auto_start);
-                else if (sameText(key, key_length, "requires_reboot"))
+                if (sameText(key, key_length, "requires_reboot"))
                     readBool(word, length, &read.requires_reboot);
                 else if (sameText(key, key_length, "load_priority"))
                     readInteger(word, length, &read.load_priority);
@@ -259,7 +257,7 @@ inline bool parsePluginToolbox(const char* text, size_t size, PluginToolbox* out
 /// Whether a plugin folder is started, and if not, why.
 enum PluginFolderState : u8 {
     PluginFolderState_Start,        ///< Started at boot and by a HEN reload.
-    PluginFolderState_AutoStartOff, ///< toolbox.json has "auto_start": false.
+    PluginFolderState_Manual,       ///< Folder has flags/manual.flag.
     PluginFolderState_NoExecutable, ///< The folder has no <name>.nso.
     PluginFolderState_BadExecutable, ///< <name>.nso is incomplete or not an NSO.
     PluginFolderState_NameTooLong,  ///< The name has PluginNameSize characters or more.

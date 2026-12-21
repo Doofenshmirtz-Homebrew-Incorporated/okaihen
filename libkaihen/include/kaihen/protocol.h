@@ -302,8 +302,8 @@ typedef enum {
 } HenHomebrewCommand;
 
 typedef enum {
-    /// Starts /kaihen/plugins/<name>/<name>.nso, even if its toolbox.json sets
-    /// "auto_start": false. Fails if the plugin is already running.
+    /// Starts /kaihen/plugins/<name>/<name>.nso, even if its folder has
+    /// flags/manual.flag. Fails if the plugin is already running.
     HenPluginAction_Start = 1,
     /// Asks the plugin to close, and waits up to 5 seconds for it. It stays
     /// stopped until it is started, or the console restarts.

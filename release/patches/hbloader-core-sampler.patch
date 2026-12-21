@@ -1,0 +1,139 @@
+diff --git a/switch2/clean_main.cpp b/switch2/clean_main.cpp
+index 5977a16..6d41333 100644
+--- a/switch2/clean_main.cpp
++++ b/switch2/clean_main.cpp
+@@ -51,6 +51,125 @@ size_t g_heap_size = 0;
+ Result g_sm_result = 0;
+ bool g_sm_open = false;
+ 
++//-----------------------------------------------------------------------------
++// Core load (kaiHEN: the same sampler as the attach module's, for homebrew)
++//-----------------------------------------------------------------------------
++
++// A plugin's threads run only on the system's core, and the kernel gives a
++// core's idle time only to a thread on that core. In a game, kaiHEN's attach
++// module samples the game's cores (attach/source/attach.c); a homebrew
++// program runs in this loader's process instead, so the loader starts the
++// same sampler here: one thread, at the policy's lowest priority, that visits
++// each of the process's cores in turn, 100 ms on each, and keeps the result
++// in g_cpu_load. Status Monitor finds the block through ro:dmnt by its magic
++// ("HKCPULD1", version 1) and only reads it. The thread is created with
++// svcCreateThread, not threadCreate, so its TLS slot has no libnx ThreadVars:
++// the scan for threads that an NRO left behind (handleNroThreads) never
++// takes it for one. It starts before the baseline snapshot, which therefore
++// counts it, and lives as long as the process.
++constexpr u64 CpuLoadMagic = UINT64_C(0x31444C5550434B48); // "HKCPULD1"
++constexpr u32 CpuLoadVersion = 1;
++constexpr int CpuLoadCores = 8;
++constexpr s64 CpuSampleNs = 100000000; // each core's window: 100 ms
++constexpr s64 CpuSettleNs = 1000000;   // waits for the move to a core: 1 ms
++
++struct CpuLoad {
++    u64 magic;                  // CpuLoadMagic, set once the block is complete
++    u32 version;                // CpuLoadVersion
++    u32 core_mask;              // cores sampled (the process's, of 0-7)
++    u32 seq;                    // odd while a core is being written
++    u32 status;                 // 0: sampling; else why its thread could not start
++    u64 idle[CpuLoadCores];     // idle ticks over the core's last window
++    u64 window[CpuLoadCores];   // that window, in system ticks
++    u64 updated[CpuLoadCores];  // system tick it was taken (0: never)
++};
++static_assert(sizeof(CpuLoad) == 0xd8, "KaihenCpuLoad version 1");
++
++// In .data (the version makes it non-zero), near the start of the loader's
++// read-write region, where Status Monitor looks for it.
++alignas(64) volatile CpuLoad g_cpu_load = {0, CpuLoadVersion, 0, 0, 0, {}, {}, {}};
++alignas(16) u8 g_cpu_sampler_stack[0x1000];
++
++u64 cpuSystemTick() {
++    u64 tick;
++    __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(tick));
++    return tick;
++}
++
++// The idle ticks of core, read on that core (the kernel answers only there).
++bool cpuReadIdleOn(s32 core, u64* out) {
++    for (int attempt = 0; attempt < 20; attempt++) {
++        if (R_SUCCEEDED(svcGetInfo(out, InfoType_IdleTickCount, INVALID_HANDLE, static_cast<u64>(core)))) {
++            return true;
++        }
++        svcSleepThread(CpuSettleNs);
++    }
++    return false;
++}
++
++// Only system calls: the thread has no libnx thread state.
++void cpuSampler(void* argument) {
++    const u32 mask = static_cast<u32>(reinterpret_cast<uintptr_t>(argument));
++    for (;;) {
++        for (s32 core = 0; core < CpuLoadCores; core++) {
++            if (!(mask & (1u << core))) {
++                continue;
++            }
++            if (R_FAILED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core))) {
++                continue;
++            }
++            u64 before = 0;
++            u64 after = 0;
++            if (!cpuReadIdleOn(core, &before)) {
++                continue;
++            }
++            const u64 t0 = cpuSystemTick();
++            svcSleepThread(CpuSampleNs);
++            if (!cpuReadIdleOn(core, &after)) {
++                continue;
++            }
++            const u64 t1 = cpuSystemTick();
++            __atomic_add_fetch(&g_cpu_load.seq, 1, __ATOMIC_RELEASE); // odd: writing
++            g_cpu_load.idle[core] = after - before;
++            g_cpu_load.window[core] = t1 - t0;
++            g_cpu_load.updated[core] = t1;
++            __atomic_add_fetch(&g_cpu_load.seq, 1, __ATOMIC_RELEASE); // even: done
++        }
++    }
++}
++
++// Starts the sampler on the process's cores (of 0-7), at its lowest priority.
++// The block is published either way: status says why there is no sampler.
++void startCpuSampler() {
++    u64 cores = 0;
++    u64 priorities = 0;
++    Result rc = svcGetInfo(&cores, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
++    if (R_SUCCEEDED(rc)) {
++        rc = svcGetInfo(&priorities, InfoType_PriorityMask, CUR_PROCESS_HANDLE, 0);
++    }
++    const u32 mask = static_cast<u32>(cores & 0xFF);
++    if (R_SUCCEEDED(rc) && (mask == 0 || priorities == 0)) {
++        rc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
++    }
++    g_cpu_load.core_mask = mask;
++    if (R_SUCCEEDED(rc)) {
++        int lowest = 63; // the highest number is the lowest priority
++        while (lowest > 0 && !(priorities & (UINT64_C(1) << lowest))) {
++            lowest--;
++        }
++        Handle thread = INVALID_HANDLE;
++        rc = svcCreateThread(&thread, reinterpret_cast<void*>(cpuSampler),
++                             reinterpret_cast<void*>(static_cast<uintptr_t>(mask)),
++                             g_cpu_sampler_stack + sizeof(g_cpu_sampler_stack), lowest, -2);
++        if (R_SUCCEEDED(rc)) {
++            rc = svcStartThread(thread);
++            svcCloseHandle(thread); // a started thread runs on; only the handle goes
++        }
++    }
++    g_cpu_load.status = rc;
++    __atomic_store_n(&g_cpu_load.magic, CpuLoadMagic, __ATOMIC_RELEASE);
++}
++
+ size_t pageAlign(size_t size) {
+     return (size + PageSize - 1) & ~(PageSize - 1);
+ }
+@@ -1082,6 +1201,8 @@ int main() {
+     if (R_FAILED(g_sm_result) || !g_heap_base) {
+         return 1;
+     }
++    // Before runMenu's baseline snapshot, which then counts its thread.
++    startCpuSampler();
+ 
+     Result rc = ldrRoInitialize();
+     if (R_FAILED(rc)) {

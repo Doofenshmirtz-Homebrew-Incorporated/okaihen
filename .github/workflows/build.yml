@@ -41,7 +41,7 @@ jobs:
               --output type=local,dest=out .
           zip="okaihen.zip"
           (cd out && zip -q -r -X "$zip" ro hen attach bootstrap.bin libkaihen)
-          (cd out && sha256sum "$zip" ro/main hen/main attach/subsdk bootstrap.bin libkaihen/* > SHA256SUMS.txt)
+          (cd out && sha256sum "$zip" ro/main hen/main attach/subsdk attach/subsdk_cpu attach/subsdk_fps bootstrap.bin libkaihen/* > SHA256SUMS.txt)
           cat out/SHA256SUMS.txt
 
       - name: Upload build artifacts

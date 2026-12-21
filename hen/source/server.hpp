@@ -133,6 +133,7 @@ class HenServer {
     Result adoptServiceManager(Handle copied_session);
     Result adoptPlugin(const HenPluginRecord& plugin, Handle control_session);
     Result releaseControlPort();
+    Result takeBootPlugins();
 
     // Homebrew commands
     Result getCurrentGameProcessHandle(Handle* out_process);
@@ -189,6 +190,15 @@ class HenServer {
     void findReloadPlugins();
     Result listReloadPlugins();
     void stepReloadPlugins();
+
+    // Plugins that start at boot, when the bootstrap left them to HEN
+    // (TakeBootPlugins). The reload's list and steps start them; their
+    // outcomes go to /kaihen/plugin-status.txt, as the bootstrap writes it.
+    void findBootPlugins();
+    static void bootPluginMoveFailed(void* context, const char* name, Result rc);
+    void recordBootPlugin(const char* name, const char* text, u32 stage, Result result);
+    void recordBootPluginOutcome(const HenPluginName& name);
+    void writeBootPluginStatus();
 
     Handle port_ = INVALID_HANDLE;
     /// The khen:usr port for system programs (e.g. Setting) that cannot get
@@ -257,6 +267,13 @@ class HenServer {
     u32 reload_plugin_next_ = 0;
     u32 reload_plugin_attempts_ = 0;
     bool reload_plugin_starting_ = false;
+    /// The bootstrap left the boot plugins to HEN; they are listed once startup
+    /// is over, and reload_plugins_ then holds them (boot_plugins_listed_).
+    bool boot_plugins_taken_ = false;
+    bool boot_plugins_listed_ = false;
+    /// plugin-status.txt's text, built as the plugins are started.
+    char* boot_status_ = nullptr;
+    size_t boot_status_size_ = 0;
     bool boot_guard_armed_ = false;
     u64 boot_guard_clear_at_ = 0;
     u32 last_notified_launch_count_ = 0;

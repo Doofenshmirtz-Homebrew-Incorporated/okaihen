@@ -160,6 +160,8 @@ bool applySetting(Text section, Text key, Text value, KaihenConfig* config) {
         return parseBool(value, &config->modules_dropin);
     if (section.equals("hbloader") && key.equals("override_key"))
         return parseButton(value, &config->hbloader_override_button);
+    if (section.equals("log") && key.equals("sd"))
+        return parseBool(value, &config->log_sd);
     return true;
 }
 

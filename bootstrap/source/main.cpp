@@ -32,7 +32,7 @@ enum PluginOutcome : u32 {
     PluginOutcome_PackageFailed,   ///< Not started: its package could not be written.
     PluginOutcome_StartFailed,     ///< Starting it failed (skipped if terminated cleanly).
     PluginOutcome_Quarantined,     ///< Previous boot crashed; renamed to .nso.disabled.
-    PluginOutcome_AutoStartOff,    ///< Not started: its toolbox.json says "auto_start": false.
+    PluginOutcome_Manual,          ///< Not started: its folder has flags/manual.flag.
     PluginOutcome_NoExecutable,    ///< Not started: its folder has no <name>.nso.
     PluginOutcome_MoveFailed,      ///< Not started: <name>.nso could not be moved into its folder.
     PluginOutcome_BadExecutable,   ///< Not started: <name>.nso is incomplete or not an NSO.
@@ -425,8 +425,8 @@ static void _launchConnectServices(LaunchState* args, bool plugin) {
     }
 }
 
-/// After the plugins: gives RO HEN's control session and starts game
-/// arming. Then closes the bootstrap's handle of HEN's session.
+/// Gives RO HEN's control session and starts game arming. The caller then
+/// closes the bootstrap's handle of HEN's session (_launchCloseHen).
 static void _launchFinishStartup(LaunchState* args) {
     Service hen = {};
     serviceCreate(&hen, args->hen_session);
@@ -435,7 +435,9 @@ static void _launchFinishStartup(LaunchState* args) {
     if (R_SUCCEEDED(args->result)) {
         args->result = _launchArmGame(args, &hen);
     }
+}
 
+static void _launchCloseHen(LaunchState* args) {
     // RO retains a copy after handoff. Close only our kernel handle;
     // CMIF Close would invalidate the shared session underneath RO.
     svcCloseHandle(args->hen_session);
@@ -656,7 +658,7 @@ static const char* _launchPluginOutcomeText(PluginOutcome outcome) {
     case PluginOutcome_PackageFailed:   return "not started: its package could not be written";
     case PluginOutcome_StartFailed:     return "failed to start (skipped)";
     case PluginOutcome_Quarantined:     return "quarantined: previous boot crashed (renamed to .nso.disabled)";
-    case PluginOutcome_AutoStartOff:    return "not started: auto_start is false in its toolbox.json";
+    case PluginOutcome_Manual:          return "not started: flags/manual.flag (started by hand only)";
     case PluginOutcome_NoExecutable:    return "not started: no <name>.nso in its folder";
     case PluginOutcome_MoveFailed:      return "not started: its .nso could not be moved into its folder";
     case PluginOutcome_BadExecutable:   return "not started: <name>.nso is incomplete or not an NSO";
@@ -703,7 +705,7 @@ static void _launchMoveFailed(void* context, const char* name, Result rc) {
 
 static PluginOutcome _launchSkippedOutcome(ounce::PluginFolderState state) {
     switch (state) {
-    case ounce::PluginFolderState_AutoStartOff:  return PluginOutcome_AutoStartOff;
+    case ounce::PluginFolderState_Manual:        return PluginOutcome_Manual;
     case ounce::PluginFolderState_NoExecutable:  return PluginOutcome_NoExecutable;
     case ounce::PluginFolderState_BadExecutable: return PluginOutcome_BadExecutable;
     default:                                     return PluginOutcome_NameTooLong;
@@ -797,11 +799,37 @@ static void _launchRun(LaunchState* args, ounce::CompilerTlsScope& tls) {
         args->mark(BootstrapOperation_Complete);
         return;
     }
-    // A plugin that fails to start stops the plugins after it (it may still
-    // hold mig:usr), not the startup: HEN is running already.
-    _launchPlugins(args, tls, policy);
+    // The plugins start as soon as startup is over, started by HEN (as after
+    // a HEN reload) the moment its game arming is idle: a plugin that used FS
+    // during startup could keep startup from finishing (a hang at "Loading
+    // kaiHEN"), and a slow or broken plugin could hold it up. A HEN too old
+    // for that leaves them to the bootstrap, as before: a plugin that fails to
+    // start then stops the plugins after it (it may still hold mig:usr), not
+    // the startup, since HEN is running already.
+    bool hen_starts_plugins = false;
+    {
+        Service hen = {};
+        serviceCreate(&hen, args->hen_session);
+        args->mark(BootstrapOperation_PluginScan);
+        hen_starts_plugins = R_SUCCEEDED(henTakeBootPlugins(&hen));
+        if (!hen_starts_plugins) {
+            _launchPlugins(args, tls, policy);
+        }
+    }
     args->result = 0;
     _launchFinishStartup(args);
+    if (R_FAILED(args->result) && hen_starts_plugins) {
+        // RO or game arming did not start, so HEN, which starts the plugins
+        // from game arming, never will: they start here, as before, so that a
+        // failed step never leaves the console without its plugins.
+        const Result startup_result = args->result;
+        const BootstrapOperation startup_stage = args->stage;
+        args->result = 0;
+        _launchPlugins(args, tls, policy);
+        args->result = startup_result;
+        args->mark(startup_stage);
+    }
+    _launchCloseHen(args);
     if (R_SUCCEEDED(args->result)) {
         args->mark(BootstrapOperation_Complete);
     }
