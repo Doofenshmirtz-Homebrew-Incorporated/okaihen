@@ -553,7 +553,10 @@ Result GameArm::waitForInput() {
         if (choice == InputChoice::Unknown) {
             reapplyInputSettings();
         }
-        if (choice != InputChoice::Pressed || applicationRunning()) {
+        const bool want_arm = override_inverted_
+                                  ? (inverted_arm_allowed_ && choice == InputChoice::Released)
+                                  : (choice == InputChoice::Pressed);
+        if (!want_arm || applicationRunning()) {
             return 0;
         }
     }
@@ -719,8 +722,17 @@ GameArm::InputChoice GameArm::sampleOverrideButton() {
 
 Result GameArm::receiveGameMount() {
     Result rc = 0;
-    if (wait_request_tick_ &&
-        armGetSystemTick() - wait_request_tick_ > armNsToTicks(LaunchTimeoutNs)) {
+    const bool idle_inverted_park =
+        override_inverted_ && !auto_armed_ && status_.mounts == 0 && !step_started_;
+    if (idle_inverted_park) {
+        // Yield immediately whenever HEN needs the Loader gate for plugins/reloads.
+        if (!inverted_arm_allowed_) {
+            wait_request_tick_ = 0;
+            return restoreGate(0, State::OpenPackage);
+        }
+        wait_request_tick_ = armGetSystemTick();
+    } else if (wait_request_tick_ &&
+               armGetSystemTick() - wait_request_tick_ > armNsToTicks(LaunchTimeoutNs)) {
         // A launch that crashed or stalled mid-step before its CodeFS mount train
         // completed must not leave Loader parked and disable every later R launch.
         step_started_ = false;
@@ -733,8 +745,11 @@ Result GameArm::receiveGameMount() {
         rc = gate_->pending(ready);
         if (R_FAILED(rc)) return restoreGate(rc);
         if (!ready) {
+            const bool override_active = override_inverted_
+                                             ? (inverted_arm_allowed_ && !overrideButtonHeld())
+                                             : overrideButtonHeld();
             const bool give_up = status_.mounts == 0
-                                     ? (!auto_armed_ && !overrideButtonHeld())
+                                     ? (!auto_armed_ && !override_active)
                                      : armGetSystemTick() >= second_mount_deadline_;
             return give_up ? restoreGate(0, State::OpenPackage) : 0;
         }
@@ -790,8 +805,11 @@ Result GameArm::receiveGameMount() {
     if (R_FAILED(rc)) {
         return restoreGate(rc);
     }
-    if (matching && status_.mounts == 0 && !auto_armed_ && !overrideButtonHeld()) {
-        // Let go before the game started: it starts as it would without R.
+    const bool override_active = override_inverted_
+                                     ? !overrideButtonHeld()
+                                     : overrideButtonHeld();
+    if (matching && status_.mounts == 0 && !auto_armed_ && !override_active) {
+        // Let go before the game started (or held button in inverted mode): start stock.
         return restoreGate(0, State::OpenPackage);
     }
     if (!matching) {
@@ -1157,6 +1175,7 @@ Result GameArm::pollProcessExit() {
         if (containsEntry(entries, count, code_.address)) return 0;
     }
     endLaunch();
+    completed_exits_++;
     if (auto_arm_pending_) {
         R_TRY(openPackage());
         if (state_ == State::WaitForInput) {
@@ -1191,6 +1210,7 @@ Result GameArm::pollSwitch1Refusal() {
     if (!code_closed_tick_) code_closed_tick_ = now;
     if (armTicksToNs(now - code_closed_tick_) < Switch1ProcessTimeoutNs) return 0;
     endLaunch();
+    completed_exits_++;
     if (auto_arm_pending_) {
         R_TRY(openPackage());
         if (state_ == State::WaitForInput) {

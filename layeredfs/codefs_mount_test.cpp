@@ -237,8 +237,8 @@ void releaseDirectory(void* object) {
     directory->open = false;
 }
 
-/// kaiHEN's attach module: a 64-bit Switch 2 game gets a view with it even
-/// without mods, in the first subsdk slot after the mod's modules.
+/// kaiHEN's attach module: a 64-bit game (Switch 1 or 2) gets a view with it
+/// even without mods, in the first subsdk slot before the mod's modules.
 void testAttachModule(const CodeFsFileMethods& file_methods,
                       const CodeFsDirectoryMethods& directory_methods,
                       uint64_t program_id) {
@@ -276,30 +276,42 @@ void testAttachModule(const CodeFsFileMethods& file_methods,
     assert(result.status == CodeFsMountStatus::NativeOnly && workspace.module_count == 0);
     policy[0xc] = 1;
 
-    // Attach alone is only Switch 2 games (04 program IDs), while libinject +
-    // drop-in /kaihen/modules/*.nso also inject into 64-bit Switch 1 (01) games.
+    // Attach, libinject and drop-in /kaihen/modules/*.nso all inject into
+    // 64-bit Switch 1 (01) games; a 32-bit game still keeps its native view.
     const uint64_t switch1_id = 0x0100000000016001ull;
     std::memcpy(policy + 0x90, &switch1_id, sizeof(switch1_id));
     result = prepareCodeFsMount(&native_fs, &sd_fs, switch1_id, file_methods,
                                 directory_methods, &workspace, true);
+    assert(result.status == CodeFsMountStatus::Ready && workspace.module_count == 1);
+    assert(std::strcmp(workspace.module_paths[0], AttachModulePath) == 0);
+    assert(findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk0")->size ==
+           ModuleSize);
+
+    policy[0xc] = 0;
+    result = prepareCodeFsMount(&native_fs, &sd_fs, switch1_id, file_methods,
+                                directory_methods, &workspace, true);
     assert(result.status == CodeFsMountStatus::NativeOnly);
+    policy[0xc] = 1;
 
     dropin_folder_exists = true;
     result = prepareCodeFsMount(&native_fs, &sd_fs, switch1_id, file_methods,
                                 directory_methods, &workspace,
                                 CodeFsModule_Attach | CodeFsModule_LibInject | CodeFsModule_DropIn);
     assert(result.status == CodeFsMountStatus::Ready);
-    // Attach skipped on 01; libinject + 2 valid .nso drop-ins injected (3 modules).
-    assert(workspace.module_count == 3);
-    assert(std::strcmp(workspace.module_paths[0], LibInjectModulePath) == 0);
-    assert(std::strcmp(workspace.module_paths[1], "/kaihen/modules/cheat_mod.nso") == 0);
-    assert(std::strcmp(workspace.module_paths[2], "/kaihen/modules/fps_cap.NSO") == 0);
+    // Attach, libinject and 2 valid .nso drop-ins injected (4 modules).
+    assert(workspace.module_count == 4);
+    assert(std::strcmp(workspace.module_paths[0], AttachModulePath) == 0);
+    assert(std::strcmp(workspace.module_paths[1], LibInjectModulePath) == 0);
+    assert(std::strcmp(workspace.module_paths[2], "/kaihen/modules/cheat_mod.nso") == 0);
+    assert(std::strcmp(workspace.module_paths[3], "/kaihen/modules/fps_cap.NSO") == 0);
     const auto* m0 = findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk0");
     const auto* m1 = findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk1");
     const auto* m2 = findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk2");
-    assert(m0 && m0->source == CodeFsSource::Module && m0->source_index == 0 && m0->size == LibInjectSize);
-    assert(m1 && m1->source == CodeFsSource::Module && m1->source_index == 1 && m1->size == 0x3000);
-    assert(m2 && m2->source == CodeFsSource::Module && m2->source_index == 2 && m2->size == 0x6000);
+    const auto* m3 = findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk3");
+    assert(m0 && m0->source == CodeFsSource::Module && m0->source_index == 0 && m0->size == ModuleSize);
+    assert(m1 && m1->source == CodeFsSource::Module && m1->source_index == 1 && m1->size == LibInjectSize);
+    assert(m2 && m2->source == CodeFsSource::Module && m2->source_index == 2 && m2->size == 0x3000);
+    assert(m3 && m3->source == CodeFsSource::Module && m3->source_index == 3 && m3->size == 0x6000);
     dropin_folder_exists = false;
     std::memcpy(policy + 0x90, &program_id, sizeof(program_id));
 
@@ -325,6 +337,31 @@ void testAttachModule(const CodeFsFileMethods& file_methods,
     assert(mod && mod->source == CodeFsSource::Loose && mod->size == 500);
     module = findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk1");
     assert(module && module->source == CodeFsSource::Module);
+
+    // Per-game layeredfs = 0 (CodeFsModule_DisableLayeredFs) skips loose files,
+    // exefs.nsp and patches while still allowing attach independently.
+    loose_folder_exists = true;
+    loose_files = default_loose_files;
+    loose_file_count = 3;
+    patch_folder_exists = true;
+    result = prepareCodeFsMount(&native_fs, &sd_fs, program_id, file_methods,
+                                directory_methods, &workspace,
+                                CodeFsModule_DisableLayeredFs);
+    assert(result.status == CodeFsMountStatus::NativeOnly);
+    assert(workspace.loose_count == 0 && workspace.patch_count == 0 &&
+           !workspace.has_package);
+
+    result = prepareCodeFsMount(&native_fs, &sd_fs, program_id, file_methods,
+                                directory_methods, &workspace,
+                                CodeFsModule_DisableLayeredFs | CodeFsModule_Attach);
+    assert(result.status == CodeFsMountStatus::Ready);
+    assert(workspace.loose_count == 0 && workspace.patch_count == 0 &&
+           workspace.module_count == 1);
+    assert(findCodeFsViewEntry(workspace.view, workspace.view_count, "/main")->source ==
+           CodeFsSource::Native);
+    assert(findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk0")->source ==
+           CodeFsSource::Module);
+    patch_folder_exists = false;
 }
 
 } // namespace

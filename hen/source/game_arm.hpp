@@ -40,8 +40,18 @@ class GameArm {
     void clearNextPackage();
     void armNextLaunch();
     /// [hbloader] override_key of kaiHEN's configuration: the HidNpadButton
-    /// that, held at a game's launch, opens hbmenu.
-    void setOverrideButton(u64 button) { override_button_ = button; }
+    /// that, held at a game's launch, opens hbmenu (or suppresses it when
+    /// @p inverted is true, matching Atmosphère's '!' prefix).
+    void setOverrideButton(u64 button, bool inverted = false) {
+        override_button_ = button;
+        override_inverted_ = inverted;
+    }
+    /// Controls whether inverted override (!KEY) may auto-park Loader on HOME.
+    /// HenServer clears this while boot plugins, reloads, donor launches or
+    /// plugin actions need the Loader gate.
+    void setInvertedArmAllowed(bool allowed) { inverted_arm_allowed_ = allowed; }
+    /// Monotonic counter incremented each time an armed application exits.
+    u32 completedExitCount() const { return completed_exits_; }
     /// The FS-owned table is published only after the built-in resident and
     /// its CodeFS hooks are installed. Zero means LayeredFS is not active.
     Result setLayeredFsBindingTable(u64 address);
@@ -153,6 +163,9 @@ class GameArm {
     u64 second_mount_deadline_ = 0;
     bool input_ready_ = false;
     u64 override_button_ = HidNpadButton_R;
+    bool override_inverted_ = false;
+    bool inverted_arm_allowed_ = false;
+    u32 completed_exits_ = 0;
     /// When the pad settings may be applied again (reapplyInputSettings).
     u64 input_reapply_tick_ = 0;
     bool input_reapplied_logged_ = false;

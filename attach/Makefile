@@ -36,17 +36,17 @@ $(OUT)/attach_fps.o: source/attach.c | $(OUT)
 # A shared object without startup files. rtld relocates it, binds its
 # imports from the game's SDK and runs kaihenAttachInit as its DT_INIT. The
 # static libraries' symbols stay local to the module.
-$(OUT)/attach.elf: $(OUT)/crt0.o $(OUT)/attach.o attach.ld
+$(OUT)/attach.elf: $(OUT)/crt0.o $(OUT)/attach.o $(OUT)/mem_bridge.o attach.ld
 	$(PREFIX)gcc $(ARCH) -nostartfiles -shared -Wl,-T,attach.ld -Wl,--gc-sections \
 	    -Wl,-z,text -Wl,--build-id=sha1 -Wl,--hash-style=sysv -Wl,-init=kaihenAttachInit \
 	    -Wl,-Bsymbolic -Wl,--exclude-libs=ALL \
-	    $(OUT)/crt0.o $(OUT)/attach.o -L$(LIBOUNCE)/lib -lounce_core -lc -lgcc -o $@
+	    $(OUT)/crt0.o $(OUT)/attach.o $(OUT)/mem_bridge.o -L$(LIBOUNCE)/lib -lounce_core -lc -lgcc -o $@
 
-$(OUT)/attach_fps.elf: $(OUT)/crt0.o $(OUT)/attach_fps.o $(OUT)/fps.o attach.ld
+$(OUT)/attach_fps.elf: $(OUT)/crt0.o $(OUT)/attach_fps.o $(OUT)/fps.o $(OUT)/mem_bridge.o attach.ld
 	$(PREFIX)gcc $(ARCH) -nostartfiles -shared -Wl,-T,attach.ld -Wl,--gc-sections \
 	    -Wl,-z,text -Wl,--build-id=sha1 -Wl,--hash-style=sysv -Wl,-init=kaihenAttachInit \
 	    -Wl,-Bsymbolic -Wl,--exclude-libs=ALL \
-	    $(OUT)/crt0.o $(OUT)/attach_fps.o $(OUT)/fps.o -L$(LIBOUNCE)/lib -lounce_core -lc -lgcc -o $@
+	    $(OUT)/crt0.o $(OUT)/attach_fps.o $(OUT)/fps.o $(OUT)/mem_bridge.o -L$(LIBOUNCE)/lib -lounce_core -lc -lgcc -o $@
 
 $(OUT)/subsdk: $(OUT)/attach.elf
 	$(DEVKITPRO)/tools/bin/elf2nso $< $@
@@ -54,9 +54,15 @@ $(OUT)/subsdk: $(OUT)/attach.elf
 $(OUT)/subsdk_fps: $(OUT)/attach_fps.elf
 	$(DEVKITPRO)/tools/bin/elf2nso $< $@
 
+test: | $(OUT)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -I../libkaihen/include -Isource \
+	    source/mem_bridge.c tests/mem_bridge_test.c -o $(OUT)/mem_bridge_test
+	./$(OUT)/mem_bridge_test
+
 clean:
 	rm -rf $(OUT)
 
 -include $(OUT)/*.d
 
-.PHONY: all clean
+.PHONY: all test clean

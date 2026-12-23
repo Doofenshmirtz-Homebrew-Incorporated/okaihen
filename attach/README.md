@@ -2,10 +2,14 @@
 
 kaiHEN's attach module, `build/subsdk`. The release installs it as
 `sdmc:/kaihen/bin/attach/subsdk`, and LayeredFS adds it to the code of every
-64-bit Switch 2 game as one more `subsdk` while `[modules] attach` is on
-(`../hen/README.md`). It is on by default: Status Monitor's game cores and
-frame rate and plugins that reach the running game, such as a cheat engine,
-need it; `attach = 0` turns it off for every game or for one.
+**64-bit game** (Switch 1 `01` or Switch 2 `04` program ID) as one more
+`subsdk` while `[modules] attach` is on (`../hen/README.md`). It is on by
+default: Status Monitor's game cores and frame rate and plugins that reach
+the running game, such as a cheat engine, need it; `attach = 0` turns it off
+for every game or for one. 32-bit games cannot load this 64-bit module and
+keep their native code view. This is also the safe Switch 1 compat hook: it
+leaves stock `cmptldr` patches untouched, unlike re-donating `ldr:cmpt`,
+which Loader replaces.
 
 rtld runs the module's initializer before the game's `main`. It opens
 `ldr:ro` and sends `KaihenRoCommand_AttachProcess` with the game's process

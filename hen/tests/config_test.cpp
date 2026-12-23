@@ -20,6 +20,7 @@ void testDefaults() {
     assert(config.layeredfs_enabled);
     assert(config.modules_attach);
     assert(config.hbloader_override_button == KaihenButton_R);
+    assert(!config.hbloader_override_inverted);
     assert(!config.log_sd);
     assert(!problems.malformed_lines && !problems.invalid_values);
 }
@@ -61,7 +62,7 @@ void testProblemsKeepDefaults() {
         "[layeredfs]\n"
         "enabled = maybe\n"
         "[hbloader]\n"
-        "override_key = !R\n"
+        "override_key = !BOGUS\n"
         "override_key\n"
         "[unclosed\n"
         "[layeredfs]\n"
@@ -69,6 +70,7 @@ void testProblemsKeepDefaults() {
         &problems);
     assert(config.layeredfs_enabled);
     assert(config.hbloader_override_button == KaihenButton_R);
+    assert(!config.hbloader_override_inverted);
     assert(problems.invalid_values == 2 && problems.malformed_lines == 2);
 }
 
@@ -153,6 +155,33 @@ void testLogSection() {
     assert(!problems.malformed_lines && !problems.invalid_values);
 }
 
+void testInvertedOverrideAndPerGameLayeredFs() {
+    KaihenConfigProblems problems;
+    const KaihenConfig config = parse(
+        "[hbloader]\n"
+        "override_key = !R\n"
+        "[game.0400486024dec000]\n"
+        "layeredfs = 0\n"
+        "attach = 1\n",
+        &problems);
+    assert(config.hbloader_override_button == KaihenButton_R);
+    assert(config.hbloader_override_inverted);
+    assert(config.game_count == 1);
+    assert(config.games[0].has_layeredfs && !config.games[0].layeredfs);
+    assert(config.games[0].has_attach && config.games[0].attach);
+    assert(!problems.malformed_lines && !problems.invalid_values);
+
+    problems = {};
+    const KaihenConfig reset = parse(
+        "[hbloader]\n"
+        "override_key = !ZL\n"
+        "override_key = L\n",
+        &problems);
+    assert(reset.hbloader_override_button == KaihenButton_L);
+    assert(!reset.hbloader_override_inverted);
+    assert(!problems.invalid_values);
+}
+
 } // namespace
 
 int main() {
@@ -163,5 +192,6 @@ int main() {
     testLastValueWins();
     testModulesAndGames();
     testLogSection();
+    testInvertedOverrideAndPerGameLayeredFs();
     return 0;
 }

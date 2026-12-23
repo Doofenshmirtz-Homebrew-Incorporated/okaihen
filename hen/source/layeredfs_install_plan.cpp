@@ -706,11 +706,19 @@ Result LayeredFsInstallation::codeFsIdle(Handle storage, s64 pointer_offset,
     };
     Result result = 0;
     for (size_t i = 0; i < LayeredFs::CodeFsBindingCapacity &&
-                       R_SUCCEEDED(result); i++)
-        result = add(offsetof(Table, slots) +
-                     i * sizeof(LayeredFs::CodeFsBinding) +
-                     offsetof(LayeredFs::CodeFsBinding, state),
-                     &busy_slots, static_cast<u32>(i));
+                       R_SUCCEEDED(result); i++) {
+        u32 state = 0;
+        result = reader.read(plan_.codefs_binding_table +
+                             offsetof(Table, slots) +
+                             i * sizeof(LayeredFs::CodeFsBinding) +
+                             offsetof(LayeredFs::CodeFsBinding, state),
+                             &state, sizeof(state));
+        // NativeOnly holds no virtual files/directories or reader leases.
+        if (state != static_cast<u32>(LayeredFs::CodeFsBindingState::Empty) &&
+            state != static_cast<u32>(LayeredFs::CodeFsBindingState::NativeOnly)) {
+            busy_slots |= (1u << static_cast<u32>(i));
+        }
+    }
     for (size_t i = 0; i < LayeredFs::CodeFsDirectoryCapacity &&
                        R_SUCCEEDED(result); i++)
         result = add(offsetof(Table, directories) +

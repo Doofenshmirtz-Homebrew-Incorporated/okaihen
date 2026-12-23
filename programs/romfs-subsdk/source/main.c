@@ -147,6 +147,8 @@ static int s_strncmp(const char* a, const char* b, size_t n) {
 #define SUBSDK_MAX_EXTRA_SAC 16
 static char g_extra_sac[SUBSDK_MAX_EXTRA_SAC][16] = {};
 static u32  g_extra_sac_count = 0;
+static bool g_quirk_force_offline = false;
+static bool g_quirk_handheld_boost = false;
 
 static bool subsdk_is_quirk_blocked(const char* name) {
     return s_strncmp(name, "fsp", 3) == 0 || s_strncmp(name, "ldr", 3) == 0 ||
@@ -569,6 +571,18 @@ static bool sd_dir_exists(const char* path) {
     return R_SUCCEEDED(rc) && et == 0u; // 0 = Directory
 }
 
+static bool sd_file_exists(const char* path) {
+    if (g_sd == INVALID_HANDLE) return false;
+    char pbuf[SUBSDK_FS_MAX_PATH];
+    s_memset(pbuf, 0, sizeof(pbuf));
+    s_append(pbuf, sizeof(pbuf), 0, path);
+    u32 et = 0;
+    spin_lock(&g_sd_lock);
+    const Result rc = cmif_call_fs(g_sd, 7u, NULL, 0, &et, sizeof(et), pbuf, sizeof(pbuf), NULL, 0, NULL, 0, NULL, 0, NULL);
+    spin_unlock(&g_sd_lock);
+    return R_SUCCEEDED(rc) && et == 1u; // 1 = File
+}
+
 static size_t s_append_u32(char* dst, size_t cap, size_t pos, u32 v) {
     char rev[12];
     size_t n = 0;
@@ -673,8 +687,70 @@ static void format_save_dir(u64 app_id, u8 save_type, u16 save_idx, u64 sys_id,
 #define VHANDLE_BASE 0x4E550000u
 #define VHANDLE_MASK 0xFFFF0000u
 
-typedef enum { SESS_NONE = 0, SESS_SM, SESS_FSP_SRV, SESS_AOC } SessKind;
+typedef enum {
+    SESS_NONE = 0, SESS_SM, SESS_FSP_SRV, SESS_AOC,
+    SESS_NIFM, SESS_NIFM_GEN, SESS_NIFM_REQ,
+    SESS_ACC, SESS_ACC_MGR
+} SessKind;
 typedef enum { VOBJ_NONE = 0, VOBJ_STORAGE, VOBJ_FS, VOBJ_FILE, VOBJ_DIR, VOBJ_EVENT } VObjKind;
+
+#define NIFM_DOM_OBJ_MAX 16
+static u32 g_nifm_gen_objs[NIFM_DOM_OBJ_MAX] = {};
+static u32 g_nifm_req_objs[NIFM_DOM_OBJ_MAX] = {};
+static u32 g_acc_mgr_objs[NIFM_DOM_OBJ_MAX]  = {};
+static volatile u32 g_log_offline_cnt = 0;
+
+static void nifm_obj_add(u32 arr[NIFM_DOM_OBJ_MAX], u32 id) {
+    if (!id) return;
+    spin_lock(&g_lock);
+    int emp = -1;
+    for (int i = 0; i < NIFM_DOM_OBJ_MAX; i++) {
+        if (arr[i] == id) { spin_unlock(&g_lock); return; }
+        if (emp < 0 && arr[i] == 0) emp = i;
+    }
+    if (emp >= 0) arr[emp] = id;
+    spin_unlock(&g_lock);
+}
+
+static bool nifm_obj_has(const u32 arr[NIFM_DOM_OBJ_MAX], u32 id) {
+    if (!id) return false;
+    for (int i = 0; i < NIFM_DOM_OBJ_MAX; i++)
+        if (arr[i] == id) return true;
+    return false;
+}
+
+static void nifm_obj_del(u32 arr[NIFM_DOM_OBJ_MAX], u32 id) {
+    if (!id) return;
+    spin_lock(&g_lock);
+    for (int i = 0; i < NIFM_DOM_OBJ_MAX; i++)
+        if (arr[i] == id) { arr[i] = 0; break; }
+    spin_unlock(&g_lock);
+}
+
+static void extract_reply_obj(const u8* m, bool is_dom, Handle* out_move, u32* out_dom_obj) {
+    *out_move = INVALID_HANDLE;
+    *out_dom_obj = 0u;
+    const u32 h0 = rd32(m), h1 = rd32(m + 4);
+    size_t roff = 8;
+    if (h1 & 0x80000000u) {
+        const u32 sh = rd32(m + roff); roff += 4;
+        if (sh & 1u) roff += 8;
+        const u32 nc = (sh >> 1) & 0xFu;
+        const u32 nm = (sh >> 5) & 0xFu;
+        roff += nc * 4u;
+        if (nm) *out_move = rd32(m + roff);
+        roff += nm * 4u;
+    }
+    roff += ((h0 >> 16) & 0xFu) * 8u + (((h0 >> 20) & 0xFu) + ((h0 >> 24) & 0xFu) + ((h0 >> 28) & 0xFu)) * 12u;
+    if (is_dom) {
+        // cmifParseResponse: DomainOutHeader (16B) + CmifOutHeader (16B) + out_raw (0B) -> objects[0]
+        const size_t raw = (roff + 15u) & ~15u;
+        const u32 dh0 = rd32(m + raw);
+        const u32 num_objs = dh0 & 0xFFu;
+        if (num_objs > 0 && raw + 36u <= 0x100u)
+            *out_dom_obj = rd32(m + raw + 32u);
+    }
+}
 
 typedef struct { Handle h; SessKind kind; bool is_domain; u32 domain_root; } TrackedSess;
 typedef struct {
@@ -1565,9 +1641,17 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
                         __atomic_store_n(&g_fsp_via_sm, 1u, __ATOMIC_RELEASE);
                     }
                     else if (s_strcmp(name, "aoc:u") == 0) sess_add(out_h, SESS_AOC);
+                    else if (g_quirk_force_offline &&
+                             (s_strcmp(name, "nifm:u") == 0 || s_strcmp(name, "nifm:a") == 0))
+                        sess_add(out_h, SESS_NIFM);
+                    else if (g_quirk_force_offline &&
+                             (s_strcmp(name, "acc:u0") == 0 || s_strcmp(name, "acc:u1") == 0))
+                        sess_add(out_h, SESS_ACC);
                 }
                 if (s_strcmp(name, "fsp-srv") == 0 || s_strcmp(name, "aoc:u") == 0 || ipc_rc == 0x1015u ||
-                    via_hen || subsdk_extra_sac_declares(name)) {
+                    via_hen || subsdk_extra_sac_declares(name) ||
+                    (g_quirk_force_offline && (s_strcmp(name, "nifm:u") == 0 || s_strcmp(name, "nifm:a") == 0 ||
+                                               s_strcmp(name, "acc:u0") == 0 || s_strcmp(name, "acc:u1") == 0))) {
                     char lb[140]; size_t lp = 0;
                     lp = s_append(lb, sizeof(lb), lp, "[sm] ");
                     lp = s_append(lb, sizeof(lb), lp, name);
@@ -1582,6 +1666,131 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
             }
             regs[0] = krc;
             return 1;
+        }
+
+        if (g_quirk_force_offline &&
+            (s.kind == SESS_NIFM || s.kind == SESS_NIFM_GEN || s.kind == SESS_NIFM_REQ)) {
+            if (req.type == 5u || req.type == 7u)
+                return forward_control_track(regs, h, &s, m, &req, ubuf, usz) ? 1 : 0;
+            const bool dom = req.is_domain;
+            if (dom && req.domain_cmd == 2u) {
+                nifm_obj_del(g_nifm_gen_objs, req.domain_obj);
+                nifm_obj_del(g_nifm_req_objs, req.domain_obj);
+                return 0;
+            }
+            const bool is_gen = (s.kind == SESS_NIFM_GEN) || (dom && nifm_obj_has(g_nifm_gen_objs, req.domain_obj));
+            const bool is_req = (s.kind == SESS_NIFM_REQ) || (dom && nifm_obj_has(g_nifm_req_objs, req.domain_obj));
+            if (is_req) {
+                switch (req.cmd) {
+                case 0u: { // GetRequestState -> 1 (Unaccepted)
+                    const u32 st = 1u;
+                    write_reply(m, dom, 0, &st, sizeof(st), 0, INVALID_HANDLE, INVALID_HANDLE);
+                    regs[0] = 0;
+                    return 1;
+                }
+                case 1u: { // GetResult -> 0 (no error: suppresses HandleNetworkRequestErrorResult 2110-0101 popup)
+                    write_reply(m, dom, 0u, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+                    regs[0] = 0;
+                    return 1;
+                }
+                case 4u: { // Submit -> no-op
+                    write_reply(m, dom, 0, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+                    regs[0] = 0;
+                    return 1;
+                }
+                default:
+                    return 0;
+                }
+            }
+            if (is_gen) {
+                switch (req.cmd) {
+                case 4u: { // CreateRequest
+                    const Result krc = ubuf ? rawSvcSendSyncRequestWithUserBuffer(m, usz, h)
+                                            : rawSvcSendSyncRequest(h);
+                    if (R_SUCCEEDED(krc)) {
+                        Handle mh = INVALID_HANDLE; u32 oid = 0u;
+                        extract_reply_obj(m, dom, &mh, &oid);
+                        if (dom && oid) nifm_obj_add(g_nifm_req_objs, oid);
+                        else if (!dom && mh != INVALID_HANDLE) sess_add(mh, SESS_NIFM_REQ);
+                    }
+                    regs[0] = krc;
+                    return 1;
+                }
+                case 12u: // GetCurrentIpAddress
+                case 15u: // GetCurrentIpConfigInfo
+                    write_reply(m, dom, 0xd46eu, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+                    regs[0] = 0;
+                    return 1;
+                case 18u: { // GetInternetConnectionStatus
+                    if (__atomic_fetch_add(&g_log_offline_cnt, 1u, __ATOMIC_RELAXED) < 16u)
+                        subsdk_log_line("[offline] nifm GetInternetConnectionStatus -> 0xd46e\n");
+                    u8 z[12] = {};
+                    write_reply(m, dom, 0xd46eu, z, sizeof(z), 0, INVALID_HANDLE, INVALID_HANDLE);
+                    regs[0] = 0;
+                    return 1;
+                }
+                case 21u: { // IsAnyInternetRequestAccepted -> false
+                    if (__atomic_fetch_add(&g_log_offline_cnt, 1u, __ATOMIC_RELAXED) < 16u)
+                        subsdk_log_line("[offline] nifm IsAnyInternetRequestAccepted -> 0\n");
+                    const u8 no = 0u;
+                    write_reply(m, dom, 0, &no, sizeof(no), 0, INVALID_HANDLE, INVALID_HANDLE);
+                    regs[0] = 0;
+                    return 1;
+                }
+                default:
+                    return 0;
+                }
+            }
+            // IStaticService: CreateGeneralServiceOld (4) / CreateGeneralService (5)
+            if (req.cmd == 4u || req.cmd == 5u) {
+                const Result krc = ubuf ? rawSvcSendSyncRequestWithUserBuffer(m, usz, h)
+                                        : rawSvcSendSyncRequest(h);
+                if (R_SUCCEEDED(krc)) {
+                    Handle mh = INVALID_HANDLE; u32 oid = 0u;
+                    extract_reply_obj(m, dom, &mh, &oid);
+                    if (dom && oid) nifm_obj_add(g_nifm_gen_objs, oid);
+                    else if (!dom && mh != INVALID_HANDLE) sess_add(mh, SESS_NIFM_GEN);
+                }
+                regs[0] = krc;
+                return 1;
+            }
+            return 0;
+        }
+
+        if (g_quirk_force_offline && (s.kind == SESS_ACC || s.kind == SESS_ACC_MGR)) {
+            if (req.type == 5u || req.type == 7u)
+                return forward_control_track(regs, h, &s, m, &req, ubuf, usz) ? 1 : 0;
+            const bool dom = req.is_domain;
+            if (dom && req.domain_cmd == 2u) {
+                nifm_obj_del(g_acc_mgr_objs, req.domain_obj);
+                return 0;
+            }
+            const bool is_mgr = (s.kind == SESS_ACC_MGR) || (dom && nifm_obj_has(g_acc_mgr_objs, req.domain_obj));
+            if (is_mgr) {
+                if (req.cmd == 0u || req.cmd == 1u) { // CheckAvailability / GetAccountId
+                    if (__atomic_fetch_add(&g_log_offline_cnt, 1u, __ATOMIC_RELAXED) < 16u)
+                        subsdk_log_line("[offline] acc IManagerForApplication -> 0xc87c (unavailable)\n");
+                    // Module 124 (account), Desc 100 (NetworkServiceAccountUnavailable)
+                    write_reply(m, dom, 0xC87Cu, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+                    regs[0] = 0;
+                    return 1;
+                }
+                return 0;
+            }
+            // IAccountServiceForApplication: GetBaasAccountManagerForApplication (101)
+            if (req.cmd == 101u) {
+                const Result krc = ubuf ? rawSvcSendSyncRequestWithUserBuffer(m, usz, h)
+                                        : rawSvcSendSyncRequest(h);
+                if (R_SUCCEEDED(krc)) {
+                    Handle mh = INVALID_HANDLE; u32 oid = 0u;
+                    extract_reply_obj(m, dom, &mh, &oid);
+                    if (dom && oid) nifm_obj_add(g_acc_mgr_objs, oid);
+                    else if (!dom && mh != INVALID_HANDLE) sess_add(mh, SESS_ACC_MGR);
+                }
+                regs[0] = krc;
+                return 1;
+            }
+            return 0;
         }
 
         if (s.kind == SESS_AOC) {
@@ -1836,30 +2045,140 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
 
 // --- Mount RomFS slot in resident nupvfs.nso ---
 
+static void append_layer(char* layers, size_t cap, size_t* pos, u32* count, const char* path) {
+    if (!path || !path[0] || *count >= 16u)
+        return;
+    const size_t n = s_strlen(path);
+    if (*pos + n + 1u >= cap)
+        return;
+    s_memcpy(layers + *pos, path, n + 1u);
+    *pos += n + 1u;
+    (*count)++;
+}
+
 static void mount_slot_via_vfs(const char* rom_dir, u32 prog_idx, u32* out_slot, u64* out_size) {
     if (!g_vfs || !rom_dir || !rom_dir[0])
         return;
-    char layers[0x900];
+    static char layers[0x1800];
     size_t pos = 0;
     u32 count = 0;
 
-    const size_t n0 = s_strlen(rom_dir);
-    s_memcpy(layers + pos, rom_dir, n0 + 1);
-    pos += n0 + 1;
-    count++;
+    append_layer(layers, sizeof(layers), &pos, &count, rom_dir);
+
+    // Optional <app_root>/romfs_update for program 0 (matching native_boot.c and svc_hipc.c)
+    if (prog_idx == 0 && g_game_root[0]) {
+        char app[0x300];
+        size_t plen = s_strlen(g_game_root);
+        if (plen < sizeof(app)) {
+            s_memcpy(app, g_game_root, plen + 1u);
+            if (plen > 9 && s_strcmp(app + plen - 9, "/program1") == 0) { plen -= 9; app[plen] = '\0'; }
+            if (plen > 5 && s_strcmp(app + plen - 5, "/game") == 0) { plen -= 5; app[plen] = '\0'; }
+            char upd[0x340];
+            size_t up = s_append(upd, sizeof(upd), 0, app);
+            s_append(upd, sizeof(upd), up, "/romfs_update");
+            if (sd_dir_exists(upd))
+                append_layer(layers, sizeof(layers), &pos, &count, upd);
+        }
+    }
 
     if (g_title_id && (g_vfs_flags & NUPVFS_FLAG_MODS)) {
         char tid_hex[17];
         hex64(g_title_id, tid_hex);
-        char mod[0x120];
-        size_t mp = 0;
-        mp = s_append(mod, sizeof(mod), mp, "/kaihen/mods/");
-        mp = s_append(mod, sizeof(mod), mp, tid_hex);
-        mp = s_append(mod, sizeof(mod), mp, "/romfs");
-        if (pos + mp + 1 < sizeof(layers)) {
-            s_memcpy(layers + pos, mod, mp + 1);
-            pos += mp + 1;
-            count++;
+
+        // 1. Enabled named packs in /kaihen/mods/<tid>/packs/<name> (alphabetical)
+        char packs_dir[SUBSDK_FS_MAX_PATH];
+        s_memset(packs_dir, 0, sizeof(packs_dir));
+        size_t pdp = s_append(packs_dir, sizeof(packs_dir), 0, "/kaihen/mods/");
+        pdp = s_append(packs_dir, sizeof(packs_dir), pdp, tid_hex);
+        s_append(packs_dir, sizeof(packs_dir), pdp, "/packs");
+
+        Handle dir_h = INVALID_HANDLE;
+        const u32 mode = 1u; // ReadDirs
+        spin_lock(&g_sd_lock);
+        const Result orc = (g_sd != INVALID_HANDLE)
+            ? cmif_call_fs(g_sd, 9u /* OpenDirectory */, &mode, sizeof(mode), NULL, 0,
+                           packs_dir, sizeof(packs_dir), NULL, 0, NULL, 0, NULL, 0, &dir_h)
+            : 1u;
+        spin_unlock(&g_sd_lock);
+        if (R_SUCCEEDED(orc) && dir_h != INVALID_HANDLE) {
+            static char pnames[12][64];
+            u32 pcnt = 0;
+            SubsdkDirEntry ents[4];
+            for (;;) {
+                s64 got = 0;
+                const Result rrc = cmif_call_fs(dir_h, 0u /* Read */, NULL, 0, &got, sizeof(got),
+                                                NULL, 0, NULL, 0, NULL, 0, ents, sizeof(ents), NULL);
+                if (R_FAILED(rrc) || got <= 0) break;
+                for (s64 i = 0; i < got && pcnt < 12; i++) {
+                    const char* nm = ents[i].name;
+                    if (!nm[0] || nm[0] == '.' || nm[0] == '_')
+                        continue;
+                    if (s_strlen(nm) >= sizeof(pnames[0]))
+                        continue;
+                    char dis[0x240];
+                    size_t dp = s_append(dis, sizeof(dis), 0, packs_dir);
+                    dp = s_append(dis, sizeof(dis), dp, "/");
+                    dp = s_append(dis, sizeof(dis), dp, nm);
+                    s_append(dis, sizeof(dis), dp, "/.disabled");
+                    if (sd_file_exists(dis))
+                        continue;
+                    s_append(pnames[pcnt++], sizeof(pnames[0]), 0, nm);
+                }
+            }
+            sd_close_session(dir_h);
+
+            // Insertion sort alphabetically to match qsort(cmp_mod_pack)
+            for (u32 i = 1; i < pcnt; i++) {
+                char key[64];
+                s_memcpy(key, pnames[i], sizeof(key));
+                u32 j = i;
+                while (j > 0 && s_strcmp(pnames[j - 1], key) > 0) {
+                    s_memcpy(pnames[j], pnames[j - 1], sizeof(pnames[0]));
+                    j--;
+                }
+                s_memcpy(pnames[j], key, sizeof(key));
+            }
+            for (u32 i = 0; i < pcnt && count < 14u; i++) {
+                char cand[0x280];
+                if (prog_idx > 0) {
+                    size_t cp = s_append(cand, sizeof(cand), 0, packs_dir);
+                    cp = s_append(cand, sizeof(cand), cp, "/");
+                    cp = s_append(cand, sizeof(cand), cp, pnames[i]);
+                    cp = s_append(cand, sizeof(cand), cp, "/program");
+                    cp = s_append_u32(cand, sizeof(cand), cp, prog_idx);
+                    s_append(cand, sizeof(cand), cp, "/romfs");
+                    if (sd_dir_exists(cand)) {
+                        append_layer(layers, sizeof(layers), &pos, &count, cand);
+                        continue;
+                    }
+                }
+                size_t cp = s_append(cand, sizeof(cand), 0, packs_dir);
+                cp = s_append(cand, sizeof(cand), cp, "/");
+                cp = s_append(cand, sizeof(cand), cp, pnames[i]);
+                s_append(cand, sizeof(cand), cp, "/romfs");
+                if (sd_dir_exists(cand))
+                    append_layer(layers, sizeof(layers), &pos, &count, cand);
+            }
+        }
+
+        // 2. Flat title mods (highest priority)
+        if (prog_idx > 0 && count < 15u) {
+            char mod1[0x140];
+            size_t mp = s_append(mod1, sizeof(mod1), 0, "/kaihen/mods/");
+            mp = s_append(mod1, sizeof(mod1), mp, tid_hex);
+            mp = s_append(mod1, sizeof(mod1), mp, "/program");
+            mp = s_append_u32(mod1, sizeof(mod1), mp, prog_idx);
+            s_append(mod1, sizeof(mod1), mp, "/romfs");
+            if (sd_dir_exists(mod1))
+                append_layer(layers, sizeof(layers), &pos, &count, mod1);
+        }
+        if (count < 16u) {
+            char mod2[0x120];
+            size_t mp = s_append(mod2, sizeof(mod2), 0, "/kaihen/mods/");
+            mp = s_append(mod2, sizeof(mod2), mp, tid_hex);
+            s_append(mod2, sizeof(mod2), mp, "/romfs");
+            if (sd_dir_exists(mod2))
+                append_layer(layers, sizeof(layers), &pos, &count, mod2);
         }
     }
 
@@ -1952,7 +2271,10 @@ static void scan_dlcs_on_sd(void) {
     sd_close_session(dir_h);
 }
 
-static void load_extra_sac_quirk(void) {
+static void load_quirks(void) {
+    // Built-in default matching nupQuirksDefaultForceOffline()
+    g_quirk_force_offline = (g_title_id == 0x0100a7c01b792000ull);
+    g_quirk_handheld_boost = false;
     if (g_sd == INVALID_HANDLE || !g_title_id) return;
     char tid_hex[17];
     hex64(g_title_id, tid_hex);
@@ -1983,14 +2305,29 @@ static void load_extra_sac_quirk(void) {
     buf[got < sizeof(buf) ? got : sizeof(buf) - 1] = '\0';
 
     const char* p = buf;
+    if (got >= 3 && (u8)p[0] == 0xEF && (u8)p[1] == 0xBB && (u8)p[2] == 0xBF)
+        p += 3;
     while (*p) {
         const char* line = p;
         while (*p && *p != '\n' && *p != '\r') p++;
-        const size_t llen = (size_t)(p - line);
+        const char* end = p;
         while (*p == '\n' || *p == '\r') p++;
-        if (llen > 10 && s_strncmp(line, "extra_sac=", 10) == 0) {
-            const char* q = line + 10;
-            const char* end = line + llen;
+        while (line < end && (*line == ' ' || *line == '\t')) line++;
+        while (end > line && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if (line >= end || *line == '#' || *line == ';')
+            continue;
+        const char* eq = line;
+        while (eq < end && *eq != '=') eq++;
+        if (eq >= end) continue;
+        const char* kend = eq;
+        while (kend > line && (kend[-1] == ' ' || kend[-1] == '\t')) kend--;
+        const char* val = eq + 1;
+        while (val < end && (*val == ' ' || *val == '\t')) val++;
+        const size_t klen = (size_t)(kend - line);
+        const size_t vlen = (size_t)(end - val);
+
+        if (klen == 9 && s_strncmp(line, "extra_sac", 9) == 0) {
+            const char* q = val;
             while (q < end && g_extra_sac_count < SUBSDK_MAX_EXTRA_SAC) {
                 while (q < end && (*q == ' ' || *q == '\t' || *q == ',')) q++;
                 const char* tok = q;
@@ -2002,8 +2339,60 @@ static void load_extra_sac_quirk(void) {
                     g_extra_sac_count++;
                 }
             }
+        } else if (klen == 13 && s_strncmp(line, "force_offline", 13) == 0 && vlen > 0) {
+            g_quirk_force_offline = (*val != '0');
+        } else if (klen == 14 && s_strncmp(line, "handheld_boost", 14) == 0 && vlen > 0) {
+            g_quirk_handheld_boost = (*val != '0');
         }
     }
+}
+
+static void apply_handheld_boost_quirk(void) {
+    if (!g_quirk_handheld_boost || g_hen_sm == INVALID_HANDLE)
+        return;
+    // Check charger via psm (cmd 1 = GetChargerType, cmd 14 = IsEnoughPowerSupplied)
+    u64 svc_name = 0;
+    s_memcpy(&svc_name, "psm", 3);
+    Handle psm = INVALID_HANDLE;
+    if (R_FAILED(cmif_call(g_hen_sm, 1u, &svc_name, 8, NULL, 0, false, INVALID_HANDLE,
+                           NULL, 0, NULL, 0, NULL, &psm)) || psm == INVALID_HANDLE)
+        return;
+    u32 charger = 0;
+    u8 enough = 0;
+    const Result rc1 = cmif_call(psm, 1u, NULL, 0, &charger, sizeof(charger), false, INVALID_HANDLE,
+                                 NULL, 0, NULL, 0, NULL, NULL);
+    const Result rc2 = cmif_call(psm, 14u, NULL, 0, &enough, sizeof(enough), false, INVALID_HANDLE,
+                                 NULL, 0, NULL, 0, NULL, NULL);
+    sd_close_session(psm);
+    if (R_FAILED(rc1) || R_FAILED(rc2) || charger != 1u || !enough)
+        return;
+
+    // Open apm -> cmd 0 OpenSession -> cmd 0 SetPerformanceConfiguration(Normal=0, 0x30001)
+    svc_name = 0;
+    s_memcpy(&svc_name, "apm", 3);
+    Handle apm = INVALID_HANDLE;
+    if (R_FAILED(cmif_call(g_hen_sm, 1u, &svc_name, 8, NULL, 0, false, INVALID_HANDLE,
+                           NULL, 0, NULL, 0, NULL, &apm)) || apm == INVALID_HANDLE)
+        return;
+    Handle sess = INVALID_HANDLE;
+    Result arc = cmif_call(apm, 0u, NULL, 0, NULL, 0, false, INVALID_HANDLE,
+                           NULL, 0, NULL, 0, NULL, &sess);
+    if (R_SUCCEEDED(arc) && sess != INVALID_HANDLE) {
+        const struct { u32 mode; u32 cfg; } in = { 0u, 0x30001u };
+        arc = cmif_call(sess, 0u, &in, sizeof(in), NULL, 0, false, INVALID_HANDLE,
+                        NULL, 0, NULL, 0, NULL, NULL);
+        sd_close_session(sess);
+    }
+    sd_close_session(apm);
+    char lb[128]; size_t lp = 0;
+    lp = s_append(lb, sizeof(lb), lp, "[init] handheld_boost: charger=");
+    lp = s_append_u32(lb, sizeof(lb), lp, charger);
+    lp = s_append(lb, sizeof(lb), lp, " enough=");
+    lp = s_append_u32(lb, sizeof(lb), lp, enough ? 1u : 0u);
+    lp = s_append(lb, sizeof(lb), lp, " rc=");
+    lp = s_append_hex(lb, sizeof(lb), lp, arc);
+    lp = s_append(lb, sizeof(lb), lp, "\n");
+    subsdk_log_line(lb);
 }
 
 // --- Bind patched sdk's NUP_SVC_HOOK_MAGIC slot via svcQueryMemory ---
@@ -2137,13 +2526,14 @@ void _init(void) {
             }
         }
     }
-    load_extra_sac_quirk();
+    load_quirks();
+    apply_handheld_boost_quirk();
     scan_dlcs_on_sd();
 
     // 3. Activate patched sdk SVC thunks
     const u32 hooks = bind_sdk_svc_hooks();
     {
-        char lb[350]; size_t lp = 0;
+        char lb[380]; size_t lp = 0;
         lp = s_append(lb, sizeof(lb), lp, "[init] tid=");
         lp = s_append_hex(lb, sizeof(lb), lp, g_title_id);
         lp = s_append(lb, sizeof(lb), lp, " prog=");
@@ -2160,6 +2550,10 @@ void _init(void) {
         lp = s_append_u32(lb, sizeof(lb), lp, g_dlc_count);
         lp = s_append(lb, sizeof(lb), lp, " xsac=");
         lp = s_append_u32(lb, sizeof(lb), lp, g_extra_sac_count);
+        lp = s_append(lb, sizeof(lb), lp, " fo=");
+        lp = s_append_u32(lb, sizeof(lb), lp, g_quirk_force_offline ? 1u : 0u);
+        lp = s_append(lb, sizeof(lb), lp, " hhb=");
+        lp = s_append_u32(lb, sizeof(lb), lp, g_quirk_handheld_boost ? 1u : 0u);
         lp = s_append(lb, sizeof(lb), lp, " hooks=");
         lp = s_append_u32(lb, sizeof(lb), lp, hooks);
         lp = s_append(lb, sizeof(lb), lp, " root=");

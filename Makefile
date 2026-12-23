@@ -17,7 +17,7 @@ DEVKITPRO ?= /opt/devkitpro
 LIBOUNCE ?= $(DEVKITPRO)/libounce
 export DEVKITPRO LIBOUNCE
 
-COMPONENTS := libkaihen ro hen bootstrap attach programs/hen-settings programs/system-dumper
+COMPONENTS := libkaihen ro hen bootstrap attach plugin-host programs/echo-plugin programs/hen-settings programs/system-dumper
 
 all: $(COMPONENTS)
 

@@ -24,6 +24,7 @@
 #include <switch.h>
 
 #include "kaihen/protocol.h"
+#include "kaihen/attach_mem.h"
 
 /// Gets the ldr:ro session that hbloader passes to the NRO. The Service does
 /// not own the handle: do not close it. Returns LibnxError_NotFound when the
@@ -309,6 +310,17 @@ NX_INLINE Result henSetNotificationSetting(Service* s, u8 enabled) {
     return serviceDispatchIn(s, HenHomebrewCommand_SetNotificationSetting, enabled);
 }
 
+/// Launches an arbitrary BuiltInSystem program ID with a custom NSO from SD
+/// under that system module's signed ACID via pm:shell + fsp-ldr gate.
+NX_INLINE Result henLaunchDonorProgram(Service* s, const HenDonorLaunchRequest* req) {
+    return serviceDispatchIn(s, HenHomebrewCommand_LaunchDonorProgram, *req);
+}
+
+/// Polls the status of the current or last henLaunchDonorProgram request.
+NX_INLINE Result henGetDonorLaunchStatus(Service* s, HenDonorLaunchStatus* out) {
+    return serviceDispatchOut(s, HenHomebrewCommand_GetDonorLaunchStatus, *out);
+}
+
 /// Asks HEN to open adraw:a and create its applet sessions.
 NX_INLINE Result henProbeAdraw(Service* s, HenAdrawProbeResult* out) {
     return serviceDispatchOut(s, HenHomebrewCommand_ProbeAdraw, *out);
@@ -393,6 +405,15 @@ NX_INLINE Result henGetReloadStatus(Service* s, HenReloadStatus* out) {
     return serviceDispatchOut(s, HenHomebrewCommand_GetReloadStatus, *out);
 }
 
+/// Re-reads /kaihen/config/kaihen.ini live without rebooting or reloading HEN.
+NX_INLINE Result henReloadConfig(Service* s, HenConfigReloadResult* out) {
+    HenConfigReloadResult result = {};
+    Result rc = serviceDispatchOut(s, HenHomebrewCommand_ReloadConfig, result);
+    if (R_SUCCEEDED(rc) && out)
+        *out = result;
+    return rc;
+}
+
 /// Withdraws a reload that has changed nothing yet.
 NX_INLINE Result henCancelReload(Service* s) {
     return serviceDispatch(s, HenHomebrewCommand_CancelReload);
@@ -418,8 +439,8 @@ NX_INLINE Result kaihenOpenProcessMemoryService(Service* out) {
  *        pmdmntGetApplicationProcessId reports it.
  * @return NotFound when the application has no ldr:ro session with RO. A
  *         game that loads NROs and every program that hbloader starts have
- *         one, and every Switch 2 game does while kaiHEN's attach module is
- *         on ([modules] attach of kaiHEN's configuration, off by default).
+ *         one, and every 64-bit Switch 1/2 game does while kaiHEN's attach
+ *         module is on ([modules] attach of kaiHEN's configuration).
  */
 NX_INLINE Result kaihenGetApplicationProcess(Service* ro, u64 process_id, Handle* out) {
     return serviceDispatchIn(ro, KaihenRoMemoryCommand_GetApplicationProcess, process_id,
@@ -472,4 +493,175 @@ NX_INLINE Result kaihenWriteApplicationMemory(Service* ro, Handle process, u64 a
         .buffers = {{data, size}},
         .in_num_handles = 1,
         .in_handles = {process});
+}
+
+//-----------------------------------------------------------------------------
+// In-process memory bridge (HKMEM001) hosted by kaiHEN's attach module.
+// Gives ro:dmnt clients validated read/write/query access to game heap and
+// alias regions that svcMapProcessMemory cannot map directly.
+//-----------------------------------------------------------------------------
+
+/// Finds the attach module's HKMEM001 mailbox VA inside @p process by walking
+/// writable code regions via ro:dmnt.
+NX_INLINE Result kaihenAttachFindMailbox(Service* ro, Handle process, u64* out_mailbox_va) {
+    if (!ro || process == INVALID_HANDLE || !out_mailbox_va)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    *out_mailbox_va = 0;
+
+    u64 addr = 0;
+    for (;;) {
+        MemoryInfo info = {};
+        Result rc = kaihenQueryApplicationMemory(ro, process, addr, &info);
+        if (R_FAILED(rc))
+            return rc;
+        if ((info.type == MemType_CodeMutable || info.type == MemType_ModuleCodeMutable) &&
+            (info.perm & Perm_Rw) == Perm_Rw &&
+            info.size >= KAIHEN_MEM_OFFSET + sizeof(KaihenMemMailbox)) {
+            u64 magic = 0;
+            if (R_SUCCEEDED(kaihenReadApplicationMemory(ro, process,
+                                                        info.addr + KAIHEN_MEM_OFFSET,
+                                                        &magic, sizeof(magic))) &&
+                magic == KAIHEN_MEM_MAGIC) {
+                *out_mailbox_va = info.addr + KAIHEN_MEM_OFFSET;
+                return 0;
+            }
+        }
+        if (info.size == 0 || info.addr > UINT64_MAX - info.size)
+            break;
+        const u64 next = info.addr + info.size;
+        if (next <= addr)
+            break;
+        addr = next;
+    }
+    return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+}
+
+/// Issues a single validated mailbox transaction and waits up to @p timeout_ms
+/// (default 500 ms when 0) for attach's thread to complete it.
+NX_INLINE Result kaihenAttachMailboxCall(Service* ro, Handle process, u64 mailbox_va,
+                                         u32 cmd, u64 address, void* io_buf, u32 size,
+                                         MemoryInfo* out_info, u32 timeout_ms) {
+    if (!ro || process == INVALID_HANDLE || !mailbox_va || size > KAIHEN_MEM_DATA_MAX)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+
+    struct {
+        u32 req_seq;
+        u32 ack_seq;
+        u32 cmd;
+        u32 size;
+        u64 address;
+    } hdr = {};
+    Result rc = kaihenReadApplicationMemory(ro, process,
+                                            mailbox_va + __builtin_offsetof(KaihenMemMailbox, req_seq),
+                                            &hdr, sizeof(hdr));
+    if (R_FAILED(rc))
+        return rc;
+
+    if (cmd == KaihenMemCmd_Write && size > 0) {
+        if (!io_buf) return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        rc = kaihenWriteApplicationMemory(ro, process,
+                                          mailbox_va + __builtin_offsetof(KaihenMemMailbox, data),
+                                          io_buf, size);
+        if (R_FAILED(rc))
+            return rc;
+    }
+
+    const u32 next_seq = hdr.req_seq + 1u;
+    struct {
+        u32 cmd;
+        u32 size;
+        u64 address;
+    } args = {cmd, size, address};
+    rc = kaihenWriteApplicationMemory(ro, process,
+                                      mailbox_va + __builtin_offsetof(KaihenMemMailbox, cmd),
+                                      &args, sizeof(args));
+    if (R_FAILED(rc))
+        return rc;
+    rc = kaihenWriteApplicationMemory(ro, process,
+                                      mailbox_va + __builtin_offsetof(KaihenMemMailbox, req_seq),
+                                      &next_seq, sizeof(next_seq));
+    if (R_FAILED(rc))
+        return rc;
+
+    const u32 limit_ms = timeout_ms ? timeout_ms : 500u;
+    const u64 deadline = armGetSystemTick() + armNsToTicks((u64)limit_ms * 1000000ull);
+    struct {
+        u32 ack_seq;
+        u32 cmd;
+        u32 size;
+        u64 address;
+        Result result;
+        u32 page_info;
+        MemoryInfo mem_info;
+    } reply = {};
+    for (;;) {
+        rc = kaihenReadApplicationMemory(ro, process,
+                                         mailbox_va + __builtin_offsetof(KaihenMemMailbox, ack_seq),
+                                         &reply, sizeof(reply));
+        if (R_FAILED(rc))
+            return rc;
+        if (reply.ack_seq == next_seq)
+            break;
+        if (armGetSystemTick() >= deadline)
+            return KERNELRESULT(TimedOut);
+        svcSleepThread(1000000LL);
+    }
+
+    if (out_info)
+        *out_info = reply.mem_info;
+    if (R_FAILED(reply.result))
+        return reply.result;
+
+    if (cmd == KaihenMemCmd_Read && size > 0) {
+        if (!io_buf) return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        return kaihenReadApplicationMemory(ro, process,
+                                           mailbox_va + __builtin_offsetof(KaihenMemMailbox, data),
+                                           io_buf, size);
+    }
+    return 0;
+}
+
+NX_INLINE Result kaihenAttachQueryMemory(Service* ro, Handle process, u64 mailbox_va,
+                                         u64 address, MemoryInfo* out_info) {
+    return kaihenAttachMailboxCall(ro, process, mailbox_va, KaihenMemCmd_Query,
+                                   address, NULL, 0, out_info, 500);
+}
+
+NX_INLINE Result kaihenAttachReadMemory(Service* ro, Handle process, u64 mailbox_va,
+                                        u64 address, void* out_buf, size_t size) {
+    if (!out_buf && size > 0)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    u8* dst = (u8*)out_buf;
+    size_t done = 0;
+    while (done < size) {
+        const u32 chunk = (size - done > KAIHEN_MEM_DATA_MAX)
+                              ? KAIHEN_MEM_DATA_MAX
+                              : (u32)(size - done);
+        const Result rc = kaihenAttachMailboxCall(ro, process, mailbox_va, KaihenMemCmd_Read,
+                                                  address + done, dst + done, chunk, NULL, 500);
+        if (R_FAILED(rc))
+            return rc;
+        done += chunk;
+    }
+    return 0;
+}
+
+NX_INLINE Result kaihenAttachWriteMemory(Service* ro, Handle process, u64 mailbox_va,
+                                         u64 address, const void* in_buf, size_t size) {
+    if (!in_buf && size > 0)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    const u8* src = (const u8*)in_buf;
+    size_t done = 0;
+    while (done < size) {
+        const u32 chunk = (size - done > KAIHEN_MEM_DATA_MAX)
+                              ? KAIHEN_MEM_DATA_MAX
+                              : (u32)(size - done);
+        const Result rc = kaihenAttachMailboxCall(ro, process, mailbox_va, KaihenMemCmd_Write,
+                                                  address + done, (void*)(src + done), chunk,
+                                                  NULL, 500);
+        if (R_FAILED(rc))
+            return rc;
+        done += chunk;
+    }
+    return 0;
 }

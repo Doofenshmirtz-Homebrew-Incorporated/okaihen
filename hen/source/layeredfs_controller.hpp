@@ -34,6 +34,10 @@ class LayeredFsController {
     /// attach settings that installation gives the resident. Set before
     /// installation starts.
     void setConfig(const KaihenConfig& config);
+    /// Updates per-game LayeredFS/module settings live while Ready.
+    Result reloadConfig(const KaihenConfig& config);
+    /// True when the last observed application overlay has retired (monotonic exit count).
+    u32 retiredExitCount() const { return retired_exits_; }
     /// FS's SM session, once the bootstrap has given it to HEN. Installation
     /// waits for it; services are opened through the SM proxy.
     void setServiceManager(Handle sm_session);
@@ -92,6 +96,7 @@ class LayeredFsController {
     void stepInstallation();
     Result prepareInstallation();
     void failInstallation(Result result);
+    bool isGameLayeredFsDisabled(u64 program_id) const;
     Result publishModuleSettings(u64 binding_table);
 
     // Status
@@ -114,6 +119,7 @@ class LayeredFsController {
     u64 last_prepared_process_ = 0;
     u64 overlay_process_id_ = 0;
     u64 next_overlay_exit_check_ = 0;
+    u32 retired_exits_ = 0;
     /// What the last launch's scan found, for the status file: its mod
     /// folder's ID (zero before the first launch), its loose RomFS files,
     /// whether it has a romfs.bin, in how many parts (zero for one file),

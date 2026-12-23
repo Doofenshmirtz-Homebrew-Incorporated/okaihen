@@ -11,6 +11,8 @@
 #include "hen_reloader.hpp"
 #include "ro_reloader.hpp"
 #include "config.hpp"
+#include "auto_erpt.hpp"
+#include "../../common/plugin_host_protocol.h"
 #include "../../libkaihen/source/cmif_server.hpp"
 
 /// HEN's IPC server. It serves the mig:usr control port, on which the
@@ -146,6 +148,12 @@ class HenServer {
     void removeExitedPlugins();
 
     // Plugin actions
+    const PluginRecord* findPluginHost() const;
+    u32 pluginHostModuleCount() const;
+    bool pluginHostModuleName(u32 index, HenPluginName* out) const;
+    bool pluginHostModuleRunning(const HenPluginName& name, u64* out_pid) const;
+    bool pluginHostHasNroFile(const char* name) const;
+    Result pluginHostRunAction(const HenPluginActionRequest& request);
     void findStartupPlugins();
     Result readPluginStatus(char* text, u64* out_size);
     void addPluginProcess(const HenPluginName& name, u64 process_id);
@@ -199,6 +207,9 @@ class HenServer {
     void recordBootPlugin(const char* name, const char* text, u32 stage, Result result);
     void recordBootPluginOutcome(const HenPluginName& name);
     void writeBootPluginStatus();
+    Result requestDonorLaunch(const HenDonorLaunchRequest& request);
+    void stepDonorLaunch();
+    Result reloadConfig(HenConfigReloadResult* out);
 
     Handle port_ = INVALID_HANDLE;
     /// The khen:usr port for system programs (e.g. Setting) that cannot get
@@ -233,9 +244,17 @@ class HenServer {
     HenPluginActionRequest action_ = {};
     HenPluginActionStatus action_status_ = {};
     u64 action_deadline_ = 0;
+    HenDonorLaunchRequest donor_request_ = {};
+    HenDonorLaunchStatus donor_status_ = {};
+    bool donor_waiting_ = false;
+    u64 donor_deadline_ = 0;
     /// Borrows the members above it.
     HenReloader reloader_;
     RoReloader ro_reloader_;
+    AutoErpt auto_erpt_;
+    u32 last_erpt_game_exits_ = 0;
+    u32 last_erpt_overlay_exits_ = 0;
+    bool auto_erpt_boot_triggered_ = false;
     RoReloader::Outcome ro_outcome_ = {};
     HenReloadStatus reload_status_ = {};
     u64 reload_next_check_ = 0;

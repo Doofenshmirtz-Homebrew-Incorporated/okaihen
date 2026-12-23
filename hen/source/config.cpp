@@ -54,8 +54,14 @@ bool parseBool(Text value, bool* out) {
     return false;
 }
 
-/// A button by the name that Atmosphère's override_config.ini uses.
-bool parseButton(Text value, u64* out) {
+/// A button by the name that Atmosphère's override_config.ini uses, with optional leading '!'.
+bool parseButton(Text value, u64* out, bool* out_inverted) {
+    bool inverted = false;
+    if (value.size > 1 && value.data[0] == '!') {
+        inverted = true;
+        value.data++;
+        value.size--;
+    }
     struct Button {
         const char* name;
         u64 mask;
@@ -73,6 +79,7 @@ bool parseButton(Text value, u64* out) {
     for (const Button& button : Buttons) {
         if (value.equals(button.name)) {
             *out = button.mask;
+            *out_inverted = inverted;
             return true;
         }
     }
@@ -123,7 +130,7 @@ KaihenGameSettings* openGameSection(Text section, KaihenConfig* config) {
     if (config->game_count == KaihenMaxGameSections)
         return nullptr;
     KaihenGameSettings* game = &config->games[config->game_count++];
-    *game = KaihenGameSettings{program_id, false, false, false, false, false, false};
+    *game = KaihenGameSettings{program_id, false, false, false, false, false, false, false, false};
     return game;
 }
 
@@ -144,6 +151,11 @@ bool applyGameSetting(Text key, Text value, KaihenGameSettings* game) {
         game->has_dropin = game->has_dropin || parsed;
         return parsed;
     }
+    if (key.equals("layeredfs")) {
+        const bool parsed = parseBool(value, &game->layeredfs);
+        game->has_layeredfs = game->has_layeredfs || parsed;
+        return parsed;
+    }
     return true;
 }
 
@@ -159,7 +171,8 @@ bool applySetting(Text section, Text key, Text value, KaihenConfig* config) {
     if (section.equals("modules") && key.equals("dropin"))
         return parseBool(value, &config->modules_dropin);
     if (section.equals("hbloader") && key.equals("override_key"))
-        return parseButton(value, &config->hbloader_override_button);
+        return parseButton(value, &config->hbloader_override_button,
+                           &config->hbloader_override_inverted);
     if (section.equals("log") && key.equals("sd"))
         return parseBool(value, &config->log_sd);
     return true;

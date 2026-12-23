@@ -14,12 +14,13 @@ constexpr size_t CodeFsMaxPatches = 64;
 /// Horizon's Loader scans subsdk0..subsdk9 (10 slots total).
 constexpr size_t CodeFsMaxExtraModules = 10;
 
-/// Bitmask of auto-injected LayeredFS module groups.
+/// Bitmask of auto-injected LayeredFS module groups and per-game flags.
 enum CodeFsModuleFlags : uint32_t {
-    CodeFsModule_None      = 0,
-    CodeFsModule_Attach    = 1u << 0, ///< /kaihen/bin/attach/subsdk (Switch 2 04 titles)
-    CodeFsModule_LibInject = 1u << 1, ///< /kaihen/mangohud/subsdk9 (64-bit 01/04 titles)
-    CodeFsModule_DropIn    = 1u << 2, ///< /kaihen/modules/*.nso (64-bit 01/04 titles)
+    CodeFsModule_None             = 0,
+    CodeFsModule_Attach           = 1u << 0, ///< /kaihen/bin/attach/subsdk (64-bit 01/04 titles)
+    CodeFsModule_LibInject        = 1u << 1, ///< /kaihen/mangohud/subsdk9 (64-bit 01/04 titles)
+    CodeFsModule_DropIn           = 1u << 2, ///< /kaihen/modules/*.nso (64-bit 01/04 titles)
+    CodeFsModule_DisableLayeredFs = 1u << 3, ///< [game.<id>] layeredfs = 0: skip exefs/exefs.nsp/IPS mods
 };
 
 struct CodeFsPatchFile {

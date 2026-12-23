@@ -23,7 +23,7 @@ missing key or a value that does not parse, HEN uses the default
 | Section | Key | Default | Values |
 | --- | --- | --- | --- |
 | `layeredfs` | `enabled` | `1` | `1`/`true`: HEN installs LayeredFS and games get their mods. `0`/`false`: no mods. |
-| `modules` | `attach` | `0` | `1`: LayeredFS adds kaiHEN's attach module to every Switch 2 game, so that RO holds the game's process handle while it runs and plugins can reach the game (`../attach/README.md`). Turn it on for a plugin that needs it, such as a cheat engine. `0`: games run unchanged. Needs LayeredFS. |
+| `modules` | `attach` | `1` | `1`: LayeredFS adds kaiHEN's attach module to every 64-bit game (`01` Switch 1 or `04` Switch 2), so that RO holds the game's process handle while it runs and plugins can reach the game (`../attach/README.md`). Turn it on for a plugin that needs it, such as a cheat engine. `0`: games run unchanged. Needs LayeredFS. 32-bit Switch 1 games are not supported by this path. |
 | `hbloader` | `override_key` | `R` | The button that, held when a game starts, opens hbmenu: `A`, `B`, `X`, `Y`, `LS`, `RS`, `L`, `R`, `ZL`, `ZR`, `PLUS`, `MINUS`, `DLEFT`, `DUP`, `DRIGHT` or `DDOWN`, as in Atmosphère's `override_config.ini`. Atmosphère's `!` (hbmenu unless the button is held) is not supported. |
 
 A game's own section, `[game.<program ID>]` with the program ID in 16 hex

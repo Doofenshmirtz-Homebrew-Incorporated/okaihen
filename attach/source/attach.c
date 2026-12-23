@@ -32,6 +32,7 @@
 #include <switch/kernel/svc.h>
 #include <kaihen/protocol.h>
 #include "fps.h"
+#include "mem_bridge.h"
 
 /// rtld keeps its record of this module here; MOD0 points at it.
 __attribute__((visibility("hidden"), aligned(16))) u8 kaihenModuleObject[0x400];
@@ -97,8 +98,10 @@ volatile KaihenBlocks kaihenBlocks = { 0 };
 
 #define CPU_SAMPLE_NS   100000000LL   /* each core's window: 100 ms */
 #define CPU_SETTLE_NS     1000000LL   /* waits for the move to a core: 1 ms */
+#define MEM_BURST_STEP_NS 2000000LL   /* fast mailbox poll step while active: 2 ms */
+#define MEM_BURST_TICKS   20          /* stay in fast poll for 20 x 100ms = 2 s */
 
-static __attribute__((aligned(16))) u8 s_samplerStack[0x1000];
+static __attribute__((aligned(16))) u8 s_samplerStack[0x2000];
 
 static inline u64 systemTick(void) {
     u64 tick;
@@ -119,6 +122,7 @@ static bool readIdleOn(s32 core, u64* out) {
 
 static void sampler(void* arg) {
     const u32 mask = (u32)(uintptr_t)arg;
+    u32 burst_windows = 0;
     for (;;) {
         for (s32 core = 0; core < KAIHEN_CPU_CORES; core++) {
             if (!(mask & (1u << core)))
@@ -129,7 +133,20 @@ static void sampler(void* arg) {
             if (!readIdleOn(core, &before))
                 continue;
             const u64 t0 = systemTick();
-            svcSleepThread(CPU_SAMPLE_NS);
+            if (burst_windows > 0) {
+                /* Active burst: service mailbox every 2 ms across the 100 ms window. */
+                bool saw_req = false;
+                for (u32 step = 0; step < (CPU_SAMPLE_NS / MEM_BURST_STEP_NS); step++) {
+                    if (kaihenMemBridgePoll(&kaihenMemBox, svcQueryMemory))
+                        saw_req = true;
+                    svcSleepThread(MEM_BURST_STEP_NS);
+                }
+                burst_windows = saw_req ? MEM_BURST_TICKS : (burst_windows - 1);
+            } else {
+                svcSleepThread(CPU_SAMPLE_NS);
+                if (kaihenMemBridgePoll(&kaihenMemBox, svcQueryMemory))
+                    burst_windows = MEM_BURST_TICKS;
+            }
             if (!readIdleOn(core, &after))
                 continue;
             const u64 t1 = systemTick();
@@ -175,6 +192,8 @@ static void startCpuSampler(void) {
     }
     kaihenCpuLoad.status = rc;
     __atomic_store_n(&kaihenCpuLoad.magic, KAIHEN_CPU_MAGIC, __ATOMIC_RELEASE);
+    if (R_SUCCEEDED(rc))
+        kaihenMemBridgeInit(&kaihenMemBox);
 }
 
 /// rtld runs this (DT_INIT) after it relocated the game's modules, before the

@@ -368,28 +368,33 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
 
     // The requested ID is only a path candidate. We read the signed policy
     // and compare its ID before publishing any replacement.
-    scanPatchRoot(sd_filesystem, directory_methods, workspace);
     size_t loose_count = 0;
-    const CodeFsScanResult loose_scan = scanCodeFsDirectory(
-        sd_filesystem, workspace->loose_path, directory_methods,
-        &workspace->directory_entry, workspace->loose_files,
-        CodeFsMaxFiles, &loose_count);
-    if (loose_scan.status != CodeFsScanStatus::Success) loose_count = 0;
-    // A malformed package is ignored, as an absent one is.
+    CodeFsScanResult loose_scan = {CodeFsScanStatus::OpenFailed, 0};
     size_t package_count = 0;
-    workspace->has_package = readCodeFsPackage(
-        sd_filesystem, workspace->package_path, file_methods,
-        workspace->package_files, CodeFsMaxFiles, &package_count) ==
-        CodeFsPackageStatus::Success;
+    if ((module_flags & CodeFsModule_DisableLayeredFs) == 0) {
+        scanPatchRoot(sd_filesystem, directory_methods, workspace);
+        loose_scan = scanCodeFsDirectory(
+            sd_filesystem, workspace->loose_path, directory_methods,
+            &workspace->directory_entry, workspace->loose_files,
+            CodeFsMaxFiles, &loose_count);
+        if (loose_scan.status != CodeFsScanStatus::Success) loose_count = 0;
+        // A malformed package is ignored, as an absent one is.
+        workspace->has_package = readCodeFsPackage(
+            sd_filesystem, workspace->package_path, file_methods,
+            workspace->package_files, CodeFsMaxFiles, &package_count) ==
+            CodeFsPackageStatus::Success;
+    } else {
+        workspace->has_package = false;
+    }
     const bool has_mods = loose_count || workspace->has_package || workspace->patch_count;
 
     // Auto-injected modules:
-    //  - attach: Switch 2 games (04 program IDs)
+    //  - attach: any 64-bit game (01/04), giving RO its process handle
     //  - libinject & drop-in (/kaihen/modules/*.nso): any 64-bit game (01/04)
     uint64_t attach_size = 0;
     const bool want_attach =
         (module_flags & CodeFsModule_Attach) != 0 &&
-        (requested_program_id >> 56) == 0x04 &&
+        isApplicationProgramId(requested_program_id) &&
         sdFileSize(sd_filesystem, file_methods, AttachModulePath, &attach_size);
     uint64_t libinject_size = 0;
     const char* libinject_path = nullptr;

@@ -272,6 +272,16 @@ typedef enum {
     /// Opens adraw:a and asks for its applet sessions. Returns
     /// HenAdrawProbeResult. Read-only capability probe.
     HenHomebrewCommand_ProbeAdraw = 34,
+    /// Takes HenDonorLaunchRequest and launches an arbitrary BuiltInSystem
+    /// program_id with a custom NSO via pm:shell + fsp-ldr gate (as startRo
+    /// does). Non-blocking: poll HenHomebrewCommand_GetDonorLaunchStatus.
+    HenHomebrewCommand_LaunchDonorProgram = 35,
+    /// Returns HenDonorLaunchStatus of the current or last donor launch.
+    HenHomebrewCommand_GetDonorLaunchStatus = 36,
+    /// Re-reads sdmc:/kaihen/config/kaihen.ini live without reboot or HEN
+    /// reload, updating override_key (including '!' inversion) and LayeredFS
+    /// per-game/module settings. Returns HenConfigReloadResult.
+    HenHomebrewCommand_ReloadConfig = 39,
     /// Takes HenPluginActionRequest and starts, stops or restarts a plugin.
     /// The reply only says that HEN accepted it: GetPluginActionStatus
     /// follows it. A HEN without it answers KAIHEN_RESULT_UNKNOWN_COMMAND.
@@ -524,6 +534,39 @@ typedef struct {
 static_assert(sizeof(HenLayeredFsStatus) == 16, "LayeredFS status layout");
 #else
 _Static_assert(sizeof(HenLayeredFsStatus) == 16, "LayeredFS status layout");
+#endif
+
+/// Request for HenHomebrewCommand_LaunchDonorProgram.
+typedef struct {
+    u64 program_id;
+    char executable_path[128]; ///< SD path under /kaihen/, e.g. /kaihen/bin/donors/am-helper.nso
+} HenDonorLaunchRequest;
+
+/// Reply of HenHomebrewCommand_GetDonorLaunchStatus.
+typedef struct {
+    u32 busy;        ///< 1 while waiting for gate or launching, 0 when settled.
+    Result result;   ///< Launch result once busy == 0.
+    u64 program_id;  ///< Program ID of the current or last donor launch.
+    u64 process_id;  ///< Launched process ID on success, or 0.
+} HenDonorLaunchStatus;
+
+#ifdef __cplusplus
+static_assert(sizeof(HenDonorLaunchStatus) == 24, "HenDonorLaunchStatus layout");
+#else
+_Static_assert(sizeof(HenDonorLaunchStatus) == 24, "HenDonorLaunchStatus layout");
+#endif
+
+typedef struct {
+    u32 malformed_lines;
+    u32 invalid_values;
+    u32 ignored_game_sections;
+    u32 reserved;
+} HenConfigReloadResult;
+
+#ifdef __cplusplus
+static_assert(sizeof(HenConfigReloadResult) == 16, "HenConfigReloadResult layout");
+#else
+_Static_assert(sizeof(HenConfigReloadResult) == 16, "HenConfigReloadResult layout");
 #endif
 
 /// The reply of HenHomebrewCommand_GetStatus.

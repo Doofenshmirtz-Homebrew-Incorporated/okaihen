@@ -166,9 +166,16 @@ extern "C" void layeredfsObserveCodeFsMount(
                              requested_program_id, fileMethods(),
                              directoryMethods(), &slot->workspace,
                              module_flags);
-    publishCodeFsBinding(slot,
+    const bool ready =
         prepared.status == CodeFsMountStatus::Ready &&
-        slot->workspace.program_id == requested_program_id);
+        slot->workspace.program_id == requested_program_id;
+    if (ready) {
+        publishCodeFsBinding(slot, true);
+    } else {
+        // Release NativeOnly mounts immediately: unmodded apps/applets need no
+        // virtual view and must not pin CodeFsBinding slots or block HEN reload.
+        retireCodeFsBinding(layeredfsCodeFsBindings, filesystem);
+    }
 }
 
 extern "C" uint32_t layeredfsOpenCodeFsFile(

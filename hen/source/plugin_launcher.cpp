@@ -122,17 +122,56 @@ Result PluginLauncher::begin(const Request& request) {
     outcome_.new_control = INVALID_HANDLE;
     finished_.store(false, std::memory_order_relaxed);
     mark(HenPluginStage_None);
+    donor_mode_ = false;
     R_TRY(startThread(&thread_, threadMain, this, ActionStackSize));
     busy_ = true;
     return 0;
 }
 
+Result PluginLauncher::beginDonor(u64 program_id, const char* executable_path) {
+    R_UNLESS(!busy_, MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized));
+    R_UNLESS(fs_root_ != INVALID_HANDLE && sm_session_ != INVALID_HANDLE,
+             MAKERESULT(Module_Libnx, LibnxError_NotInitialized));
+    R_UNLESS(program_id && executable_path && executable_path[0] == '/',
+             MAKERESULT(Module_Libnx, LibnxError_BadInput));
+    donor_outcome_ = {};
+    donor_outcome_.program_id = program_id;
+    std::snprintf(donor_executable_path_, sizeof(donor_executable_path_), "%s", executable_path);
+    finished_.store(false, std::memory_order_relaxed);
+    donor_mode_ = true;
+    Result rc = startThread(&thread_, donorThreadMain, this, ActionStackSize);
+    if (R_FAILED(rc)) {
+        donor_mode_ = false;
+        return rc;
+    }
+    busy_ = true;
+    return 0;
+}
+
 bool PluginLauncher::takeOutcome(Outcome* out) {
-    if (!busy_ || !finished_.load(std::memory_order_acquire)) return false;
+    if (!busy_ || donor_mode_ || !finished_.load(std::memory_order_acquire)) return false;
     joinThread(&thread_);
     busy_ = false;
     *out = outcome_;
     return true;
+}
+
+bool PluginLauncher::takeDonorOutcome(DonorOutcome* out) {
+    if (!busy_ || !donor_mode_ || !finished_.load(std::memory_order_acquire)) return false;
+    joinThread(&thread_);
+    busy_ = false;
+    donor_mode_ = false;
+    *out = donor_outcome_;
+    return true;
+}
+
+void PluginLauncher::donorThreadMain(void* argument) {
+    auto* self = static_cast<PluginLauncher*>(argument);
+    constexpr char DonorPackagePath[] = "/kaihen/bin/donors/donor.nsp";
+    self->donor_outcome_.result = self->startSystemDonor(
+        self->donor_outcome_.program_id, self->donor_executable_path_,
+        DonorPackagePath, &self->donor_outcome_.process_id);
+    self->finished_.store(true, std::memory_order_release);
 }
 
 void PluginLauncher::threadMain(void* argument) {
@@ -659,17 +698,21 @@ Result PluginLauncher::startHen(HandOverHen hand_over, void* context, u64* out_p
 }
 
 Result PluginLauncher::startRo(u64 program_id, u64* out_process) {
+    return startSystemDonor(program_id, "/kaihen/bin/ro/main", "/kaihen/bin/ro/reload.nsp",
+                            out_process);
+}
+
+Result PluginLauncher::startSystemDonor(u64 program_id, const char* executable_path,
+                                        const char* package_path, u64* out_process) {
     *out_process = 0;
     R_TRY(openProcessManager());
-    constexpr char ExecutablePath[] = "/kaihen/bin/ro/main";
-    constexpr char PackagePath[] = "/kaihen/bin/ro/reload.nsp";
-    std::snprintf(package_name_, sizeof(package_name_), "@Sdcard:%s", PackagePath);
-    R_TRY(checkExecutable(ExecutablePath));
+    std::snprintf(package_name_, sizeof(package_name_), "@Sdcard:%s", package_path);
+    R_TRY(checkExecutable(executable_path));
     auto* policy = new (std::nothrow) SignedPolicy;
     R_UNLESS(policy, MAKERESULT(Module_Libnx, LibnxError_OutOfMemory));
     Result rc = readSignedPolicy(game_.loaderRoot(), program_id, NcmStorageId_BuiltInSystem,
                                  ProgramAttributes, policy);
-    if (R_SUCCEEDED(rc)) rc = writeExeFsPackage(fs_root_, ExecutablePath, PackagePath, *policy);
+    if (R_SUCCEEDED(rc)) rc = writeExeFsPackage(fs_root_, executable_path, package_path, *policy);
     delete policy;
     R_TRY(rc);
 

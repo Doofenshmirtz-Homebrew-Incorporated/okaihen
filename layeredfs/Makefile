@@ -13,12 +13,14 @@ A64_RESIDENT_FLAGS := $(SWITCH2_CPU) -mtp=soft -std=gnu++20 -O2 \
     -DLAYEREDFS_RESIDENT_CODE_SIZE=$(BUILTIN_CODE_SIZE)
 # For code that runs once when a game starts.
 A64_RESIDENT_SMALL_FLAGS := $(A64_RESIDENT_FLAGS) -Os
-# The ZBIC decoder is the ZBIC-enabled Zstandard nup-loader ships, built for
-# size and pruned to its three entries (codefs_zbic.h).
+# The ZBIC decoder is the ZBIC-enabled Zstandard shipped with the sources,
+# built for size and pruned to its three entries (codefs_zbic.h). The
+# default location is the sibling Load-inator checkout; pass ZBIC_DIR to
+# override with another path.
+ZBIC_DIR ?= ../../../Load-inator/source/zbic
 ZBIC_SOURCES := codefs_zbic.c codefs_zbic.h \
-    ../programs/nup-loader/source/zbic/zstd.h \
-    ../programs/nup-loader/source/zbic/zstd.inc
-ZBIC_HOST_FLAGS := -std=gnu11 -O2 -D_GNU_SOURCE -DLAYEREDFS_ZBIC_TEST -w
+    $(ZBIC_DIR)/zstd.h $(ZBIC_DIR)/zstd.inc
+ZBIC_HOST_FLAGS := -std=gnu11 -O2 -D_GNU_SOURCE -DLAYEREDFS_ZBIC_TEST -w -I$(ZBIC_DIR)
 
 .DEFAULT_GOAL := all
 
@@ -65,7 +67,7 @@ build/codefs-nso.a64.o: codefs_nso.cpp codefs_nso.hpp codefs_zbic.h | build
 	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) -c $< -o $@
 
 build/codefs-zbic.full.a64.o: $(ZBIC_SOURCES) | build
-	$(A64_PREFIX)gcc $(SWITCH2_CPU) -mtp=soft -std=gnu11 -Os -w \
+	$(A64_PREFIX)gcc $(SWITCH2_CPU) -mtp=soft -std=gnu11 -Os -w -I$(ZBIC_DIR) \
 	    -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns \
 	    -ffunction-sections -fdata-sections -fPIE \
 	    -mbranch-protection=bti -c $< -o $@

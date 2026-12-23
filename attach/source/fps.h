@@ -20,6 +20,7 @@
 // offset 0x100; its magic is set only by build/subsdk_fps).
 #pragma once
 #include <switch/types.h>
+#include <kaihen/attach_mem.h>
 
 #define KAIHEN_CPU_MAGIC   0x31444C5550434B48ull   /* "HKCPULD1" */
 #define KAIHEN_CPU_VERSION 1u
@@ -71,15 +72,19 @@ typedef struct {
     KaihenCpuLoad cpu;
     u8 pad[0x100 - sizeof(KaihenCpuLoad)];
     KaihenFps fps;
+    u8 pad_mem[0x100 - sizeof(KaihenFps)];
+    KaihenMemMailbox mem;
 } KaihenBlocks;
 
 _Static_assert(sizeof(KaihenCpuLoad) == 0xd8, "KaihenCpuLoad version 1");
 _Static_assert(__builtin_offsetof(KaihenBlocks, fps) == 0x100, "KaihenFps at 0x100");
 _Static_assert(__builtin_offsetof(KaihenFps, reserved) == 0x70, "KaihenFps version 2");
+_Static_assert(__builtin_offsetof(KaihenBlocks, mem) == KAIHEN_MEM_OFFSET, "KaihenMemMailbox at 0x200");
 
 extern volatile KaihenBlocks kaihenBlocks;
 #define kaihenCpuLoad (kaihenBlocks.cpu)
 #define kaihenFps     (kaihenBlocks.fps)
+#define kaihenMemBox  (kaihenBlocks.mem)
 
 /// Points the game's links to the SDK's window present at the frame counter, else the fallbacks (fps.c).
 void kaihenFpsInit(void);

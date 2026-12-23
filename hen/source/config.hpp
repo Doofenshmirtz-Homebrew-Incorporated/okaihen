@@ -52,14 +52,18 @@ struct KaihenGameSettings {
     /// dropin: whether the section sets it, and its value.
     bool has_dropin;
     bool dropin;
+    /// layeredfs: whether the section sets it, and its value (0 disables RomFS/ExeFS mods for this game).
+    bool has_layeredfs;
+    bool layeredfs;
 };
 
 struct KaihenConfig {
     /// [layeredfs] enabled: whether HEN installs LayeredFS.
     bool layeredfs_enabled = true;
     /// [modules] attach: whether LayeredFS adds kaiHEN's attach module to
-    /// Switch 2 games. On by default: Status Monitor's game cores
-    /// and frame rate, and plugins that reach the running game, need it. A
+    /// 64-bit games (Switch 1 01 or Switch 2 04). On by default: Status
+    /// Monitor's game cores and frame rate, and plugins that reach the
+    /// running game, need it. A
     /// game's section can override it (attach = 0).
     bool modules_attach = true;
     /// [modules] libinject: whether LayeredFS auto-injects /kaihen/mangohud/subsdk9
@@ -71,8 +75,10 @@ struct KaihenConfig {
     KaihenGameSettings games[KaihenMaxGameSections] = {};
     size_t game_count = 0;
     /// [hbloader] override_key: the button that, held at a game's launch,
-    /// opens hbmenu. One HidNpadButton.
+    /// opens hbmenu (or, with leading '!', suppresses hbmenu when held). One HidNpadButton.
     u64 hbloader_override_button = KaihenButton_R;
+    /// True when override_key had a leading '!' (open hbmenu unless button is held).
+    bool hbloader_override_inverted = false;
     /// [log] sd: append HEN's log to /kaihen/hen-log.txt every two seconds.
     bool log_sd = false;
 };

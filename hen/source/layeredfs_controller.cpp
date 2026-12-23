@@ -103,11 +103,43 @@ void LayeredFsController::setConfig(const KaihenConfig& config) {
             mask |= LayeredFs::CodeFsModule_DropIn;
             if (game.dropin) vals |= LayeredFs::CodeFsModule_DropIn;
         }
+        if (game.has_layeredfs) {
+            mask |= LayeredFs::CodeFsModule_DisableLayeredFs;
+            if (!game.layeredfs) vals |= LayeredFs::CodeFsModule_DisableLayeredFs;
+        }
         if (!mask) continue;
         LayeredFs::CodeFsModuleOverride& entry =
             module_settings_.overrides[module_settings_.override_count++];
         entry = {game.program_id, vals, mask};
     }
+}
+
+bool LayeredFsController::isGameLayeredFsDisabled(u64 program_id) const {
+    const u64 base_id = program_id & ~u64(0xfff);
+    const LayeredFs::CodeFsModuleOverride* base_match = nullptr;
+    for (u32 i = 0; i < module_settings_.override_count; i++) {
+        const auto& entry = module_settings_.overrides[i];
+        if ((entry.mask & LayeredFs::CodeFsModule_DisableLayeredFs) == 0)
+            continue;
+        if (entry.program_id == program_id)
+            return (entry.attach & LayeredFs::CodeFsModule_DisableLayeredFs) != 0;
+        if (entry.program_id == base_id && !base_match)
+            base_match = &entry;
+    }
+    if (base_match)
+        return (base_match->attach & LayeredFs::CodeFsModule_DisableLayeredFs) != 0;
+    return false;
+}
+
+Result LayeredFsController::reloadConfig(const KaihenConfig& config) {
+    const bool keep_enabled = enabled_;
+    setConfig(config);
+    enabled_ = keep_enabled;
+    if (status_.phase == HenLayeredFsPhase_Ready && installation_ &&
+        installation_->plan() && installation_->plan()->codefs_binding_table) {
+        return publishModuleSettings(installation_->plan()->codefs_binding_table);
+    }
+    return 0;
 }
 
 /// Writes the [modules] settings into the resident's CodeFS binding table,
@@ -290,9 +322,11 @@ void LayeredFsController::retireExitedOverlay() {
         memory.storage, memory.pointer_offset, memory.data_offset);
     if (R_SUCCEEDED(result)) {
         overlay_process_id_ = 0;
+        retired_exits_++;
         prepareSystemAppletOverlays();
     } else if (result != OverlayRetireBusy) {
         overlay_process_id_ = 0;
+        retired_exits_++;
         const HenApplicationLaunchStatus status =
             application_hook_.status();
         application_hook_.recordOverlay(
@@ -304,7 +338,8 @@ void LayeredFsController::retireExitedOverlay() {
 
 Result LayeredFsController::prepareApplicationOverlay(u64 program_id) {
     if (status_.phase != HenLayeredFsPhase_Ready ||
-        !installation_ || !LayeredFs::isApplicationProgramId(program_id))
+        !installation_ || !LayeredFs::isApplicationProgramId(program_id) ||
+        isGameLayeredFsDisabled(program_id))
         return 0;
 
     const u64 deadline = armGetSystemTick() +

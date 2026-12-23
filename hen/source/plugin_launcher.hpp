@@ -62,17 +62,27 @@ class PluginLauncher {
     void setFilesystemRoot(Handle root) { fs_root_ = root; }
     void setServiceManager(Handle session) { sm_session_ = session; }
 
+    struct DonorOutcome {
+        u64 program_id;
+        u64 process_id;
+        Result result;
+    };
+
     /// Starts the thread. On failure the request's handles stay the caller's.
     Result begin(const Request& request);
+    /// Starts an arbitrary BuiltInSystem donor program on the launcher thread.
+    Result beginDonor(u64 program_id, const char* executable_path);
     bool busy() const { return busy_; }
     /// True while an action needs the Loader gate and FS's memory to itself.
     /// Stopping does not, and must not pause game arming: PM can be waiting
     /// for a game launch that game arming has to finish first.
     bool ownsGate() const {
-        return busy_ && startsPlugin(outcome_.request.action);
+        return busy_ && (donor_mode_ || startsPlugin(outcome_.request.action));
     }
     /// True once the thread has finished; ends the action and returns it.
     bool takeOutcome(Outcome* out);
+    /// True once a donor launch thread has finished; ends it and returns it.
+    bool takeDonorOutcome(DonorOutcome* out);
     /// A HEN reload runs the functions below on a thread of its own while no
     /// action runs.
 
@@ -93,6 +103,10 @@ class PluginLauncher {
     /// Starts the RO at /kaihen/bin/ro/main beside the running one, whose
     /// program it runs as. On failure the new process is gone.
     Result startRo(u64 program_id, u64* out_process);
+    /// Starts any BuiltInSystem program_id with @p executable_path packaged
+    /// into @p package_path under that program's signed ACID.
+    Result startSystemDonor(u64 program_id, const char* executable_path,
+                            const char* package_path, u64* out_process);
     /// Asks the plugins to exit, waits 5 seconds, and ends those that are
     /// left, as well as every other process of HEN's program between
     /// own_process and new_process: a plugin starts after its HEN.
@@ -112,6 +126,7 @@ class PluginLauncher {
     struct ExitRequestCall;
 
     static void threadMain(void* argument);
+    static void donorThreadMain(void* argument);
     static void launchMain(void* argument);
     static void handoffMain(void* argument);
     static void exitRequestMain(void* argument);
@@ -146,12 +161,15 @@ class PluginLauncher {
     Handle sm_session_ = INVALID_HANDLE;
     u64 program_id_ = 0;
     bool busy_ = false;
+    bool donor_mode_ = false;
     Thread thread_ = {};
     std::atomic<bool> finished_{false};
     /// Exit requests without an answer yet. Only the action's thread uses it.
     ExitRequestCall* exit_requests_ = nullptr;
     std::atomic<HenPluginStage> stage_{HenPluginStage_None};
     Outcome outcome_ = {};
+    DonorOutcome donor_outcome_ = {};
+    char donor_executable_path_[128] = {};
     // Too large for the thread's stack.
     SignedPolicy policy_ = {};
     char executable_path_[FS_MAX_PATH] = {};

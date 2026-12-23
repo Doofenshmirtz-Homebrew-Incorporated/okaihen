@@ -22,8 +22,8 @@ homebrew might write to your Switch 2 and brick it forever, so be warned.
   an SM proxy, and serves the homebrew interface. See `hen/README.md`.
 - `layeredfs/`: game mods from the SD card. HEN installs it into the FS
   process when it starts. See `layeredfs/README.md`.
-- `attach/`: a small module that LayeredFS adds to Switch 2 games, so that
-  plugins can reach the running game. See `attach/README.md`.
+- `attach/`: a small module that LayeredFS adds to 64-bit Switch 1/2 games,
+  so that plugins can reach the running game. See `attach/README.md`.
 - `libkaihen/`: kaiHEN's homebrew API, with added JIT support, the plugin
   runtime (`pluginRuntimeInitialize*`), the plugin settings service and the
   in-process `.nro` payload loader. See `libkaihen/PLUGINS.md`.

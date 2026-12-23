@@ -111,6 +111,14 @@ int main() {
     assert(retireCodeFsBinding(&table, &second_object));
     assert(slot->state == static_cast<uint32_t>(CodeFsBindingState::Empty));
 
+    // Retiring directly from Building (unmodded / NativeOnly fast release)
+    // immediately returns the slot to Empty so HEN reload never sees [slots=0x1].
+    CodeFsBinding* unmodded = claimCodeFsBinding(&table, &second_object);
+    assert(unmodded == slot);
+    assert(unmodded->state == static_cast<uint32_t>(CodeFsBindingState::Building));
+    assert(retireCodeFsBinding(&table, &second_object));
+    assert(slot->state == static_cast<uint32_t>(CodeFsBindingState::Empty));
+
     assert(claimCodeFsDirectory(&table, &first_directory,
                                 &first_object, 2));
     assert(!claimCodeFsDirectory(&table, &first_directory,

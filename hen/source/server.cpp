@@ -64,9 +64,11 @@ bool hasBuffers(const HipcMetadata& meta) {
 HenServer::HenServer()
     : layeredfs_(game_, sm_proxy_), launcher_(game_, sm_proxy_),
       reloader_(game_, sm_proxy_, layeredfs_, launcher_),
-      ro_reloader_(game_, sm_proxy_, launcher_) {}
+      ro_reloader_(game_, sm_proxy_, launcher_),
+      auto_erpt_(sm_proxy_) {}
 
 HenServer::~HenServer() {
+    auto_erpt_.stop();
     // The installation's SD filesystem and RO session came through the FS
     // root and SM session: release them first.
     layeredfs_.closeInstallation();
@@ -228,10 +230,30 @@ void HenServer::stepBetweenRequests() {
         boot_guard_armed_ = false;
     }
     stepPluginAction();
+    stepDonorLaunch();
     stepReloadPlugins();
+    const bool allow_inverted =
+        layeredfs_.settled() && startup_plugins_found_ &&
+        !reload_plugins_ && !launcher_.busy() && !donor_waiting_ &&
+        !reloader_.busy() && !ro_reloader_.busy() &&
+        action_status_.phase != HenPluginActionPhase_Waiting;
+    game_.setInvertedArmAllowed(allow_inverted);
     if (!launcher_.ownsGate() && layeredfs_.step()) {
         game_.step();
     }
+    if (!auto_erpt_boot_triggered_ && layeredfs_.settled() && startup_plugins_found_ &&
+        !reload_plugins_) {
+        auto_erpt_boot_triggered_ = true;
+        auto_erpt_.triggerCheck();
+    }
+    const u32 game_exits = game_.completedExitCount();
+    const u32 overlay_exits = layeredfs_.retiredExitCount();
+    if (game_exits != last_erpt_game_exits_ || overlay_exits != last_erpt_overlay_exits_) {
+        last_erpt_game_exits_ = game_exits;
+        last_erpt_overlay_exits_ = overlay_exits;
+        auto_erpt_.triggerCheck();
+    }
+    auto_erpt_.step();
     stepLaunchNotifications();
     svcSleepThread(IdleSleepNs);
 }
@@ -594,7 +616,7 @@ void HenServer::serveHomebrewCommand(const ReceivedRequest& request, u32 index,
     case HenHomebrewCommand_GetPluginCount:
         removeExitedPlugins();
         reply.result = 0;
-        reply.setData(plugin_count_);
+        reply.setData(plugin_count_ + pluginHostModuleCount());
         break;
     case HenHomebrewCommand_GetPluginName: {
         u32 plugin = 0;
@@ -602,12 +624,18 @@ void HenServer::serveHomebrewCommand(const ReceivedRequest& request, u32 index,
             break;
         }
         std::memcpy(&plugin, request.data, sizeof(plugin));
-        if (plugin >= plugin_count_) {
-            reply.result = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+        if (plugin < plugin_count_) {
+            reply.result = 0;
+            reply.setData(plugins_[plugin].name);
             break;
         }
-        reply.result = 0;
-        reply.setData(plugins_[plugin].name);
+        HenPluginName hosted = {};
+        if (pluginHostModuleName(plugin - plugin_count_, &hosted)) {
+            reply.result = 0;
+            reply.setData(hosted);
+            break;
+        }
+        reply.result = MAKERESULT(Module_Libnx, LibnxError_NotFound);
         break;
     }
     case HenHomebrewCommand_GetNotificationSetting: {
@@ -656,6 +684,27 @@ void HenServer::serveHomebrewCommand(const ReceivedRequest& request, u32 index,
         }
         reply.result = 0;
         reply.setData(probe);
+        break;
+    }
+    case HenHomebrewCommand_LaunchDonorProgram: {
+        HenDonorLaunchRequest req = {};
+        if (request.data_size < sizeof(req)) {
+            break;
+        }
+        std::memcpy(&req, request.data, sizeof(req));
+        reply.result = requestDonorLaunch(req);
+        break;
+    }
+    case HenHomebrewCommand_GetDonorLaunchStatus:
+        reply.result = 0;
+        reply.setData(donor_status_);
+        break;
+    case HenHomebrewCommand_ReloadConfig: {
+        HenConfigReloadResult out = {};
+        reply.result = reloadConfig(&out);
+        if (R_SUCCEEDED(reply.result)) {
+            reply.setData(out);
+        }
         break;
     }
     case HenHomebrewCommand_SendNotification: {
@@ -735,12 +784,18 @@ void HenServer::serveHomebrewCommand(const ReceivedRequest& request, u32 index,
         if (!process) {
             removeExitedPlugins();
         }
-        if (process >= process_count_) {
-            reply.result = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+        if (process < process_count_) {
+            reply.result = 0;
+            reply.setData(processes_[process].name);
             break;
         }
-        reply.result = 0;
-        reply.setData(processes_[process].name);
+        HenPluginName hosted = {};
+        if (pluginHostModuleName(process - process_count_, &hosted)) {
+            reply.result = 0;
+            reply.setData(hosted);
+            break;
+        }
+        reply.result = MAKERESULT(Module_Libnx, LibnxError_NotFound);
         break;
     }
     case HenHomebrewCommand_GetPluginProcess: {
@@ -764,6 +819,12 @@ void HenServer::serveHomebrewCommand(const ReceivedRequest& request, u32 index,
             state.process_id = process->process_id;
             state.state = !process->process_id ? HenPluginState_Unknown :
                 process->closing ? HenPluginState_Closing : HenPluginState_Running;
+        } else {
+            u64 host_pid = 0;
+            if (pluginHostModuleRunning(name, &host_pid)) {
+                state.process_id = host_pid;
+                state.state = HenPluginState_Running;
+            }
         }
         reply.result = 0;
         reply.setData(state);
@@ -836,6 +897,7 @@ Result HenServer::adoptFilesystemRoot(Handle copied_root) {
     settings_.load(fs_root_);
     layeredfs_.setFilesystemRoot(fs_root_);
     launcher_.setFilesystemRoot(fs_root_);
+    auto_erpt_.setFilesystemRoot(fs_root_);
 
     // The configuration is read once, before game arming and LayeredFS
     // start. A file that cannot be read leaves the defaults.
@@ -845,7 +907,41 @@ Result HenServer::adoptFilesystemRoot(Handle copied_root) {
     hen::logConfigure(copied_root, config_.log_sd);
     hen::logWrite("hen fs-root 0x%x", static_cast<unsigned>(copied_root));
     layeredfs_.setConfig(config_);
-    game_.setOverrideButton(config_.hbloader_override_button);
+    game_.setOverrideButton(config_.hbloader_override_button,
+                            config_.hbloader_override_inverted);
+    return 0;
+}
+
+Result HenServer::reloadConfig(HenConfigReloadResult* out) {
+    if (fs_root_ == INVALID_HANDLE) {
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    }
+    if (reloader_.busy() || launcher_.ownsGate() || game_.holdsLoader()) {
+        return KAIHEN_RESULT_PLUGIN_BUSY;
+    }
+    KaihenConfig fresh = {};
+    KaihenConfigProblems problems = {};
+    Result rc = loadKaihenConfig(fs_root_, &fresh, &problems);
+    if (R_FAILED(rc)) {
+        return rc;
+    }
+    config_ = fresh;
+    hen::logConfigure(fs_root_, config_.log_sd);
+    game_.setOverrideButton(config_.hbloader_override_button,
+                            config_.hbloader_override_inverted);
+    rc = layeredfs_.reloadConfig(config_);
+    if (R_FAILED(rc)) {
+        return rc;
+    }
+    if (out) {
+        out->malformed_lines = problems.malformed_lines;
+        out->invalid_values = problems.invalid_values;
+        out->ignored_game_sections = problems.ignored_game_sections;
+        out->reserved = 0;
+    }
+    hen::logWrite("hen config reloaded (override=0x%llx inv=%u games=%zu)",
+                  static_cast<unsigned long long>(config_.hbloader_override_button),
+                  config_.hbloader_override_inverted ? 1u : 0u, config_.game_count);
     return 0;
 }
 
@@ -873,6 +969,7 @@ Result HenServer::adoptServiceManager(Handle copied_session) {
     sm_proxy_.setMaster(sm_session_);
     layeredfs_.setServiceManager(sm_session_);
     launcher_.setServiceManager(sm_session_);
+    auto_erpt_.setReady();
     return 0;
 }
 
@@ -1000,7 +1097,109 @@ Result HenServer::openPlugin(const HenPluginName& name, Handle* out_session) {
         }
         return rc;
     }
+    // Check dynamically hosted .nro modules via plugin-host.nso.
+    if (const PluginRecord* host = findPluginHost()) {
+        Service control = {};
+        serviceCreate(&control, host->control_session);
+        control.own_handle = false;
+        return serviceDispatchIn(&control, PluginHostCmd_OpenModuleSession, name,
+            .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
+            .out_handles = out_session);
+    }
     return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+}
+
+const HenServer::PluginRecord* HenServer::findPluginHost() const {
+    if (reloader_.busy()) return nullptr;
+    for (u32 i = 0; i < plugin_count_; i++) {
+        if (ounce::samePluginName(plugins_[i].name.name, HEN_PLUGIN_HOST_NAME) &&
+            plugins_[i].control_session != INVALID_HANDLE) {
+            return &plugins_[i];
+        }
+    }
+    return nullptr;
+}
+
+u32 HenServer::pluginHostModuleCount() const {
+    const PluginRecord* host = findPluginHost();
+    if (!host) return 0;
+    Service control = {};
+    serviceCreate(&control, host->control_session);
+    control.own_handle = false;
+    u32 count = 0;
+    if (R_FAILED(serviceDispatchOut(&control, PluginHostCmd_GetModuleCount, count)))
+        return 0;
+    return count > PLUGIN_HOST_MAX_MODULES ? PLUGIN_HOST_MAX_MODULES : count;
+}
+
+bool HenServer::pluginHostModuleName(u32 index, HenPluginName* out) const {
+    const PluginRecord* host = findPluginHost();
+    if (!host || !out) return false;
+    Service control = {};
+    serviceCreate(&control, host->control_session);
+    control.own_handle = false;
+    *out = {};
+    return R_SUCCEEDED(serviceDispatchInOut(&control, PluginHostCmd_GetModuleName, index, *out));
+}
+
+bool HenServer::pluginHostModuleRunning(const HenPluginName& name, u64* out_pid) const {
+    const PluginRecord* host = findPluginHost();
+    if (!host) return false;
+    Service control = {};
+    serviceCreate(&control, host->control_session);
+    control.own_handle = false;
+    u32 state = HenPluginState_Stopped;
+    if (R_FAILED(serviceDispatchInOut(&control, PluginHostCmd_GetModuleState, name, state)) ||
+        state != HenPluginState_Running) {
+        return false;
+    }
+    if (out_pid) *out_pid = host->process_id;
+    return true;
+}
+
+bool HenServer::pluginHostHasNroFile(const char* name) const {
+    if (!name || !name[0] || fs_root_ == INVALID_HANDLE) return false;
+    FsFileSystem sd = {};
+    if (R_FAILED(ounce::openPluginSdCard(fs_root_, &sd))) return false;
+    char path[FS_MAX_PATH] = {};
+    FsDirEntryType type = FsDirEntryType_Dir;
+    std::snprintf(path, sizeof(path), "/kaihen/plugins/%s/%s.nro", name, name);
+    bool found = R_SUCCEEDED(fsFsGetEntryType(&sd, path, &type)) && type == FsDirEntryType_File;
+    if (!found) {
+        std::snprintf(path, sizeof(path), "/kaihen/plugins/%s.nro", name);
+        found = R_SUCCEEDED(fsFsGetEntryType(&sd, path, &type)) && type == FsDirEntryType_File;
+    }
+    fsFsClose(&sd);
+    return found;
+}
+
+Result HenServer::pluginHostRunAction(const HenPluginActionRequest& request) {
+    const PluginRecord* host = findPluginHost();
+    if (!host) return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    Service control = {};
+    serviceCreate(&control, host->control_session);
+    control.own_handle = false;
+
+    u32 cmd = PluginHostCmd_ReloadModule;
+    HenPluginOutcome ok_outcome = HenPluginOutcome_Published;
+    if (request.action == HenPluginAction_Start) {
+        cmd = PluginHostCmd_LoadModule;
+    } else if (request.action == HenPluginAction_Stop ||
+               request.action == HenPluginAction_ForceStop) {
+        cmd = PluginHostCmd_UnloadModule;
+        ok_outcome = HenPluginOutcome_Stopped;
+    }
+
+    const Result rc = serviceDispatchIn(&control, cmd, request.name);
+    action_status_ = {};
+    action_status_.phase = HenPluginActionPhase_Finished;
+    action_status_.stage = HenPluginStage_Done;
+    action_status_.result = rc;
+    action_status_.outcome = R_SUCCEEDED(rc) ? ok_outcome : HenPluginOutcome_None;
+    action_status_.process_id = R_SUCCEEDED(rc) && ok_outcome != HenPluginOutcome_Stopped
+                                    ? host->process_id
+                                    : 0;
+    return 0;
 }
 
 void HenServer::postOverlayToast(const char* title, const char* body,
@@ -1231,6 +1430,13 @@ Result HenServer::requestPluginAction(const HenPluginActionRequest& request) {
         return KAIHEN_RESULT_PLUGIN_BUSY;
     }
     removeExitedPlugins();
+    // Instant .nro lifecycle via plugin-host.nso (zero Loader gate / .nsp cost).
+    if (!ounce::samePluginName(request.name.name, HEN_PLUGIN_HOST_NAME) &&
+        findPluginHost() &&
+        (pluginHostModuleRunning(request.name, nullptr) ||
+         pluginHostHasNroFile(request.name.name))) {
+        return pluginHostRunAction(request);
+    }
     const PluginProcess* process = findPluginProcess(request.name);
     if (process && !process->process_id) {
         return KAIHEN_RESULT_PLUGIN_UNKNOWN;
@@ -1313,6 +1519,62 @@ void HenServer::beginPluginAction() {
         outcome.result = rc;
         outcome.new_control = INVALID_HANDLE;
         finishPluginAction(outcome);
+    }
+}
+
+Result HenServer::requestDonorLaunch(const HenDonorLaunchRequest& request) {
+    if (reload_plugins_ || reloader_.busy() || launcher_.busy() || donor_waiting_ ||
+        action_status_.phase == HenPluginActionPhase_Waiting ||
+        action_status_.phase == HenPluginActionPhase_Running) {
+        return KAIHEN_RESULT_PLUGIN_BUSY;
+    }
+    if ((request.program_id & 0xFF00000000000000ULL) != 0x0400000000000000ULL) {
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    bool terminated = false;
+    for (size_t i = 0; i < sizeof(request.executable_path); i++) {
+        if (request.executable_path[i] == '\0') {
+            terminated = true;
+            break;
+        }
+    }
+    if (!terminated || std::strncmp(request.executable_path, "/kaihen/", 8) != 0 ||
+        std::strstr(request.executable_path, "..") != nullptr) {
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    donor_request_ = request;
+    donor_status_ = {};
+    donor_status_.busy = 1;
+    donor_status_.program_id = request.program_id;
+    donor_waiting_ = true;
+    donor_deadline_ = armGetSystemTick() + armNsToTicks(15000000000ULL);
+    return 0;
+}
+
+void HenServer::stepDonorLaunch() {
+    PluginLauncher::DonorOutcome outcome = {};
+    if (launcher_.takeDonorOutcome(&outcome)) {
+        donor_status_.busy = 0;
+        donor_status_.result = outcome.result;
+        donor_status_.program_id = outcome.program_id;
+        donor_status_.process_id = outcome.process_id;
+        return;
+    }
+    if (!donor_waiting_) {
+        return;
+    }
+    if (game_.gateIsFree() && layeredfs_.canPause()) {
+        donor_waiting_ = false;
+        const Result rc = launcher_.beginDonor(donor_request_.program_id,
+                                               donor_request_.executable_path);
+        if (R_FAILED(rc)) {
+            donor_status_.busy = 0;
+            donor_status_.result = rc;
+        }
+    } else if (armGetSystemTick() >= donor_deadline_) {
+        donor_waiting_ = false;
+        donor_status_.busy = 0;
+        donor_status_.result = KAIHEN_RESULT_PLUGIN_BUSY;
     }
 }
 

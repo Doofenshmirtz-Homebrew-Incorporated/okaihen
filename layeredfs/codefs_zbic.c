@@ -21,8 +21,8 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
-#include "../programs/nup-loader/source/zbic/zstd.h"
-#include "../programs/nup-loader/source/zbic/zstd.inc"
+#include "zstd.h"
+#include "zstd.inc"
 #pragma GCC diagnostic pop
 
 #if !__STDC_HOSTED__
