@@ -669,6 +669,9 @@ Result PluginLauncher::startHen(HandOverHen hand_over, void* context, u64* out_p
                                 Handle* out_session) {
     *out_process = 0;
     *out_session = INVALID_HANDLE;
+    // HEN reload: the cached NPDM must be re-read by the successor, so the
+    // new HEN's donor launches process a FRESH policy.
+    policy_.size = 0;
     R_TRY(openProcessManager());
     std::snprintf(executable_path_, sizeof(executable_path_), "/kaihen/bin/hen/main");
     std::snprintf(package_path_, sizeof(package_path_), "/kaihen/bin/hen/reload.nsp");
