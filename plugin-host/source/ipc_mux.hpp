@@ -7,6 +7,9 @@
 
 #ifdef __SWITCH__
 #include <switch.h>
+#else
+#include <condition_variable>
+#include <mutex>
 #endif
 
 namespace plugin_host {
@@ -16,6 +19,8 @@ constexpr size_t MuxMaxSessions = 32;
 
 struct MuxServiceSlot {
     bool active;
+    bool retiring;
+    u32 in_flight;
     char name[KAIHEN_NRO_NAME_SIZE];
     PluginServiceHandler handler;
     PluginServiceHandlerEx handler_ex;
@@ -25,6 +30,7 @@ struct MuxServiceSlot {
 
 struct MuxSessionSlot {
     bool active;
+    bool closing;
     Handle server_handle;
     u32 service_index;
     u32 session_id;
@@ -53,10 +59,10 @@ class IpcMux {
     bool hasService(const char* name) const;
 
     /// Creates a new kernel session pair bound to @p name and returns its
-    /// client handle in @p out_client.
+    /// client handle in @p out_client. Refuses retiring services.
     Result openSession(const char* name, Handle* out_client);
 
-    /// Host-testable dispatch helper (invokes the bound service handler).
+    /// Host-testable dispatch helper (tracks in_flight identically to worker).
     Result dispatchScalar(const char* name, u32 command_id,
                           const void* input, size_t input_size,
                           void* output, size_t* output_size,
@@ -64,7 +70,9 @@ class IpcMux {
 
   private:
     int findServiceLocked(const char* name) const;
-    void closeSessionsForServiceLocked(u32 service_index);
+    bool hasSessionsForServiceLocked(u32 service_index) const;
+    void reapClosingSessions();
+    void decrementInFlight(u32 service_index);
 
 #ifdef __SWITCH__
     static void workerMain(void* arg);
@@ -78,6 +86,9 @@ class IpcMux {
     Handle wake_read_ = INVALID_HANDLE;
     Thread worker_ = {};
     bool running_ = false;
+#else
+    mutable std::mutex lock_;
+    std::condition_variable cv_;
 #endif
 
     MuxServiceSlot services_[MuxMaxServices] = {};

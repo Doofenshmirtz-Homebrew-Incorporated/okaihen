@@ -48,6 +48,7 @@ class NroLoader {
     int findModule(const char* name) const;
     bool resolveNroPath(const char* name, char out_path[FS_MAX_PATH]) const;
     bool isQuarantinedOrManual(const char* name) const;
+    bool hasConflictingNso(const char* name) const;
 
     IpcMux& mux_;
     bool ro_initialized_ = false;

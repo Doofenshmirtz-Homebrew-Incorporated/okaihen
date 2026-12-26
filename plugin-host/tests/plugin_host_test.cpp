@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Host unit tests for plugin-host: NRO0 header validation, IpcMux routing,
 // session teardown, and CrashModuleMap PC-to-module attribution.
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include "crash_guard.hpp"
@@ -102,6 +105,156 @@ void testIpcMux() {
     assert(echo_ctx.closed_sessions == 2);
 }
 
+struct SlowCtx {
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    std::atomic<bool> finished{false};
+    std::atomic<u32> closed_before_finish{0};
+    std::atomic<u32> closed_sessions{0};
+};
+
+Result slowHandler(u32 cmd_id, const void*, size_t,
+                   void* output, size_t* output_size,
+                   PluginServiceBuffers*, void* context) {
+    auto* ctx = static_cast<SlowCtx*>(context);
+    ctx->entered.store(true, std::memory_order_release);
+    while (!ctx->release.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ctx->finished.store(true, std::memory_order_release);
+    if (output && output_size) {
+        std::memcpy(output, &cmd_id, sizeof(cmd_id));
+        *output_size = sizeof(cmd_id);
+    }
+    return 0;
+}
+
+void slowOnClose(u32, void* context) {
+    auto* ctx = static_cast<SlowCtx*>(context);
+    if (!ctx->finished.load(std::memory_order_acquire))
+        ctx->closed_before_finish.fetch_add(1, std::memory_order_acq_rel);
+    ctx->closed_sessions.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void testUnregisterWaitsForInFlightCommand() {
+    IpcMux mux;
+    SlowCtx ctx;
+    assert(mux.registerService("slow", nullptr, slowHandler, slowOnClose, &ctx) == 0);
+
+    Handle h1 = INVALID_HANDLE, h2 = INVALID_HANDLE;
+    assert(mux.openSession("slow", &h1) == 0);
+    assert(mux.openSession("slow", &h2) == 0);
+
+    std::atomic<Result> cmd_rc{0xFFFFFFFFu};
+    std::thread worker([&]() {
+        u32 out = 0;
+        size_t out_sz = 0;
+        PluginServiceBuffers bufs = {};
+        cmd_rc.store(mux.dispatchScalar("slow", 7, nullptr, 0, &out, &out_sz, &bufs),
+                     std::memory_order_release);
+        assert(out == 7 && out_sz == sizeof(u32));
+    });
+
+    while (!ctx.entered.load(std::memory_order_acquire))
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    std::atomic<bool> unreg_done{false};
+    std::thread unreg([&]() {
+        mux.unregisterService("slow");
+        unreg_done.store(true, std::memory_order_release);
+    });
+
+    // Wait until service is marked retiring; openSession must refuse it, and
+    // unregisterService must still be blocked on the in-flight command.
+    while (mux.hasService("slow"))
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Handle h3 = INVALID_HANDLE;
+    assert(mux.openSession("slow", &h3) != 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    assert(!unreg_done.load(std::memory_order_acquire));
+    assert(ctx.closed_sessions.load(std::memory_order_acquire) == 0);
+
+    // Release the command; unregisterService must now finish and close both sessions
+    // strictly after the handler completed.
+    ctx.release.store(true, std::memory_order_release);
+    worker.join();
+    unreg.join();
+
+    assert(cmd_rc.load(std::memory_order_acquire) == 0);
+    assert(unreg_done.load(std::memory_order_acquire));
+    assert(ctx.closed_before_finish.load(std::memory_order_acquire) == 0);
+    assert(ctx.closed_sessions.load(std::memory_order_acquire) == 2);
+}
+
+void testUnloadPluginAWhilePluginBHandlesCommands() {
+    IpcMux mux;
+    SlowCtx ctx_a;
+    MockPluginCtx ctx_b;
+    assert(mux.registerService("modA", nullptr, slowHandler, slowOnClose, &ctx_a) == 0);
+    assert(mux.registerService("modB", nullptr, mockHandler, mockOnClose, &ctx_b) == 0);
+
+    Handle ha = INVALID_HANDLE, hb = INVALID_HANDLE;
+    assert(mux.openSession("modA", &ha) == 0);
+    assert(mux.openSession("modB", &hb) == 0);
+
+    std::atomic<bool> stop_b{false};
+    std::atomic<u32> b_ok{0};
+    std::atomic<u32> b_err{0};
+
+    // Thread continuously dispatching commands on plugin B while A unloads.
+    std::thread runner_b([&]() {
+        while (!stop_b.load(std::memory_order_acquire)) {
+            u32 in_val = 1, out_val = 0;
+            size_t out_sz = 0;
+            PluginServiceBuffers bufs = {};
+            if (mux.dispatchScalar("modB", 1, &in_val, sizeof(in_val),
+                                   &out_val, &out_sz, &bufs) == 0 &&
+                out_sz == sizeof(u32) && out_val == 42) {
+                b_ok.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                b_err.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+
+    // Thread holding an in-flight command on plugin A while main unloads A.
+    std::thread runner_a([&]() {
+        u32 out = 0;
+        size_t out_sz = 0;
+        PluginServiceBuffers bufs = {};
+        assert(mux.dispatchScalar("modA", 9, nullptr, 0, &out, &out_sz, &bufs) == 0);
+        assert(out == 9);
+    });
+
+    while (!ctx_a.entered.load(std::memory_order_acquire))
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    std::thread releaser([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        ctx_a.release.store(true, std::memory_order_release);
+    });
+
+    mux.unregisterService("modA");
+    runner_a.join();
+    releaser.join();
+
+    // Give plugin B additional time after A is gone to confirm B stays healthy.
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    stop_b.store(true, std::memory_order_release);
+    runner_b.join();
+
+    assert(!mux.hasService("modA"));
+    assert(mux.hasService("modB"));
+    assert(ctx_a.closed_before_finish.load(std::memory_order_acquire) == 0);
+    assert(ctx_a.closed_sessions.load(std::memory_order_acquire) == 1);
+    assert(b_err.load(std::memory_order_acquire) == 0);
+    assert(b_ok.load(std::memory_order_acquire) > 0);
+    assert(ctx_b.closed_sessions == 0);
+
+    mux.unregisterService("modB");
+    assert(ctx_b.closed_sessions == 1);
+}
+
 void testCrashGuard() {
     CrashModuleMap map;
     assert(map.registerModule("echo", 0x7100000000ull, 0x10000));
@@ -125,6 +278,8 @@ void testCrashGuard() {
 int main() {
     testNroFormat();
     testIpcMux();
+    testUnregisterWaitsForInFlightCommand();
+    testUnloadPluginAWhilePluginBHandlesCommands();
     testCrashGuard();
     std::puts("plugin-host test: PASS");
     return 0;

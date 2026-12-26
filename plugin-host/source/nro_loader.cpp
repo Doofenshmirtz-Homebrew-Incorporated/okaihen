@@ -95,6 +95,18 @@ bool NroLoader::isQuarantinedOrManual(const char* name) const {
     return isFileOnSd(sd, path);
 }
 
+bool NroLoader::hasConflictingNso(const char* name) const {
+    FsFileSystem* sd = hostApiSdCard();
+    if (!sd || !name || !name[0]) return false;
+    char path[FS_MAX_PATH] = {};
+    std::snprintf(path, sizeof(path), "/kaihen/plugins/%s/flags/manual.flag", name);
+    if (isFileOnSd(sd, path)) return false;
+    std::snprintf(path, sizeof(path), "/kaihen/plugins/%s/%s.nso", name, name);
+    if (isFileOnSd(sd, path)) return true;
+    std::snprintf(path, sizeof(path), "/kaihen/plugins/%s.nso", name);
+    return isFileOnSd(sd, path);
+}
+
 void NroLoader::scanAndLoadAll() {
     FsFileSystem* sd = hostApiSdCard();
     if (!sd) return;
@@ -148,6 +160,10 @@ void NroLoader::scanAndLoadAll() {
     for (size_t i = 0; i < count; i++) {
         if (isQuarantinedOrManual(candidates[i])) {
             hostApiLog(candidates[i], "skipped (quarantined or manual.flag)");
+            continue;
+        }
+        if (hasConflictingNso(candidates[i])) {
+            hostApiLog(candidates[i], "skipped: conflicting .nso present");
             continue;
         }
         const Result rc = loadModule(candidates[i]);

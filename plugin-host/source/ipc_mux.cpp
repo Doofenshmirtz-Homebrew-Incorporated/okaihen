@@ -29,12 +29,19 @@ struct ScopedLock {
 };
 #define MUX_LOCK() ScopedLock _guard(&lock_)
 #else
-#define MUX_LOCK() ((void)0)
+#define MUX_LOCK() std::lock_guard<std::mutex> _guard(lock_)
 #endif
 
 bool sameName(const char* a, const char* b) {
     return a && b && std::strcmp(a, b) == 0;
 }
+
+struct PendingCloseCallback {
+    void (*fn)(u32, void*);
+    u32 session_id;
+    void* context;
+    u32 service_index;
+};
 
 } // namespace
 
@@ -107,19 +114,69 @@ int IpcMux::findServiceLocked(const char* name) const {
     return -1;
 }
 
-void IpcMux::closeSessionsForServiceLocked(u32 service_index) {
-    auto* svc = &services_[service_index];
+bool IpcMux::hasSessionsForServiceLocked(u32 service_index) const {
     for (size_t i = 0; i < MuxMaxSessions; i++) {
-        if (!sessions_[i].active || sessions_[i].service_index != service_index)
-            continue;
-        const u32 sid = sessions_[i].session_id;
+        if (sessions_[i].active && sessions_[i].service_index == service_index)
+            return true;
+    }
+    return false;
+}
+
+void IpcMux::decrementInFlight(u32 service_index) {
+    if (service_index >= MuxMaxServices) return;
 #ifdef __SWITCH__
-        if (sessions_[i].server_handle != INVALID_HANDLE)
-            svcCloseHandle(sessions_[i].server_handle);
+    MUX_LOCK();
+    if (services_[service_index].in_flight > 0)
+        services_[service_index].in_flight--;
+#else
+    {
+        std::lock_guard<std::mutex> guard(lock_);
+        if (services_[service_index].in_flight > 0)
+            services_[service_index].in_flight--;
+    }
+    cv_.notify_all();
 #endif
-        sessions_[i] = {};
-        if (svc->on_session_closed)
-            svc->on_session_closed(sid, svc->context);
+}
+
+/// Closes sessions marked `closing` (only ever run on the worker thread while
+/// running, or directly during non-threaded teardown) and invokes their
+/// `on_session_closed` callbacks outside `lock_` with `in_flight` held.
+void IpcMux::reapClosingSessions() {
+    PendingCloseCallback pending[MuxMaxSessions] = {};
+    size_t pending_count = 0;
+
+    {
+        MUX_LOCK();
+        bool service_idle[MuxMaxServices] = {};
+        for (size_t s = 0; s < MuxMaxServices; s++)
+            service_idle[s] = (services_[s].in_flight == 0);
+
+        for (size_t i = 0; i < MuxMaxSessions; i++) {
+            if (!sessions_[i].active || !sessions_[i].closing)
+                continue;
+            const u32 sidx = sessions_[i].service_index;
+            if (sidx < MuxMaxServices && !service_idle[sidx])
+                continue;
+            const u32 sid = sessions_[i].session_id;
+#ifdef __SWITCH__
+            if (sessions_[i].server_handle != INVALID_HANDLE)
+                svcCloseHandle(sessions_[i].server_handle);
+#endif
+            sessions_[i] = {};
+            if (sidx < MuxMaxServices && services_[sidx].active &&
+                services_[sidx].on_session_closed) {
+                services_[sidx].in_flight++;
+                pending[pending_count++] = {
+                    services_[sidx].on_session_closed, sid,
+                    services_[sidx].context, sidx
+                };
+            }
+        }
+    }
+
+    for (size_t i = 0; i < pending_count; i++) {
+        pending[i].fn(pending[i].session_id, pending[i].context);
+        decrementInFlight(pending[i].service_index);
     }
 }
 
@@ -130,6 +187,8 @@ Result IpcMux::registerService(const char* name, PluginServiceHandler handler,
         return BadInput;
     MUX_LOCK();
     int idx = findServiceLocked(name);
+    if (idx >= 0 && services_[idx].retiring)
+        return BadInput;
     if (idx < 0) {
         for (size_t i = 0; i < MuxMaxServices; i++) {
             if (!services_[i].active) {
@@ -142,6 +201,8 @@ Result IpcMux::registerService(const char* name, PluginServiceHandler handler,
 
     MuxServiceSlot& slot = services_[idx];
     slot.active = true;
+    slot.retiring = false;
+    slot.in_flight = 0;
     size_t n = 0;
     for (; n + 1 < KAIHEN_NRO_NAME_SIZE && name[n]; n++)
         slot.name[n] = name[n];
@@ -154,22 +215,81 @@ Result IpcMux::registerService(const char* name, PluginServiceHandler handler,
 }
 
 void IpcMux::unregisterService(const char* name) {
-    MUX_LOCK();
-    const int idx = findServiceLocked(name);
-    if (idx < 0) return;
-    closeSessionsForServiceLocked(static_cast<u32>(idx));
-    services_[idx] = {};
+    int idx = -1;
+    {
+        MUX_LOCK();
+        idx = findServiceLocked(name);
+        if (idx < 0) return;
+        services_[idx].retiring = true;
+    }
+
+    const u32 sidx = static_cast<u32>(idx);
+
+    // 1. Wait until every in-flight command on this service has finished
+    //    (including its sendReply) before closing any client session handles.
 #ifdef __SWITCH__
-    if (wake_write_ != INVALID_HANDLE)
-        svcSignalEvent(wake_write_);
+    for (;;) {
+        bool drained = false;
+        {
+            MUX_LOCK();
+            drained = (services_[sidx].in_flight == 0);
+        }
+        if (drained) break;
+        svcSleepThread(1000000LL);
+    }
+
+    // 2. Mark all client sessions for this service as closing and wake the
+    //    worker thread (the sole owner that closes active session handles).
+    bool wait_for_worker = false;
+    {
+        MUX_LOCK();
+        for (size_t i = 0; i < MuxMaxSessions; i++) {
+            if (sessions_[i].active && sessions_[i].service_index == sidx)
+                sessions_[i].closing = true;
+        }
+        wait_for_worker = running_;
+    }
+
+    if (wait_for_worker) {
+        for (;;) {
+            if (wake_write_ != INVALID_HANDLE)
+                svcSignalEvent(wake_write_);
+            bool done = false;
+            {
+                MUX_LOCK();
+                done = !hasSessionsForServiceLocked(sidx) &&
+                       services_[sidx].in_flight == 0;
+            }
+            if (done) break;
+            svcSleepThread(1000000LL);
+        }
+    } else {
+        reapClosingSessions();
+    }
+#else
+    {
+        std::unique_lock<std::mutex> lk(lock_);
+        cv_.wait(lk, [&]() { return services_[sidx].in_flight == 0; });
+        for (size_t i = 0; i < MuxMaxSessions; i++) {
+            if (sessions_[i].active && sessions_[i].service_index == sidx)
+                sessions_[i].closing = true;
+        }
+    }
+    reapClosingSessions();
 #endif
+
+    // 3. Zero the service slot now that zero commands and zero sessions remain.
+    {
+        MUX_LOCK();
+        services_[sidx] = {};
+    }
 }
 
 u32 IpcMux::serviceCount() const {
     MUX_LOCK();
     u32 count = 0;
     for (const auto& s : services_)
-        if (s.active) count++;
+        if (s.active && !s.retiring) count++;
     return count;
 }
 
@@ -178,7 +298,7 @@ bool IpcMux::serviceNameAt(u32 index, char out[KAIHEN_NRO_NAME_SIZE]) const {
     MUX_LOCK();
     u32 seen = 0;
     for (const auto& s : services_) {
-        if (!s.active) continue;
+        if (!s.active || s.retiring) continue;
         if (seen == index) {
             std::memcpy(out, s.name, KAIHEN_NRO_NAME_SIZE);
             return true;
@@ -190,7 +310,8 @@ bool IpcMux::serviceNameAt(u32 index, char out[KAIHEN_NRO_NAME_SIZE]) const {
 
 bool IpcMux::hasService(const char* name) const {
     MUX_LOCK();
-    return findServiceLocked(name) >= 0;
+    const int idx = findServiceLocked(name);
+    return idx >= 0 && !services_[idx].retiring;
 }
 
 Result IpcMux::openSession(const char* name, Handle* out_client) {
@@ -199,7 +320,8 @@ Result IpcMux::openSession(const char* name, Handle* out_client) {
     *out_client = INVALID_HANDLE;
     MUX_LOCK();
     const int svc_idx = findServiceLocked(name);
-    if (svc_idx < 0) return NotFound;
+    if (svc_idx < 0 || services_[svc_idx].retiring)
+        return NotFound;
 
     for (size_t i = 0; i < MuxMaxSessions; i++) {
         if (sessions_[i].active) continue;
@@ -209,6 +331,7 @@ Result IpcMux::openSession(const char* name, Handle* out_client) {
         const Result rc = svcCreateSession(&server, &client, false, 0);
         if (R_FAILED(rc)) return rc;
         sessions_[i].active = true;
+        sessions_[i].closing = false;
         sessions_[i].server_handle = server;
         sessions_[i].service_index = static_cast<u32>(svc_idx);
         sessions_[i].session_id = next_session_id_++;
@@ -218,6 +341,7 @@ Result IpcMux::openSession(const char* name, Handle* out_client) {
         return 0;
 #else
         sessions_[i].active = true;
+        sessions_[i].closing = false;
         sessions_[i].server_handle = static_cast<Handle>(i + 1);
         sessions_[i].service_index = static_cast<u32>(svc_idx);
         sessions_[i].session_id = next_session_id_++;
@@ -232,17 +356,27 @@ Result IpcMux::dispatchScalar(const char* name, u32 command_id,
                               const void* input, size_t input_size,
                               void* output, size_t* output_size,
                               PluginServiceBuffers* buffers) {
+    u32 svc_idx = MuxMaxServices;
     PluginServiceHandler h = nullptr;
     PluginServiceHandlerEx hex = nullptr;
     void* ctx = nullptr;
     {
         MUX_LOCK();
         const int idx = findServiceLocked(name);
-        if (idx < 0) return NotFound;
-        h = services_[idx].handler;
-        hex = services_[idx].handler_ex;
-        ctx = services_[idx].context;
+        if (idx < 0 || services_[idx].retiring) return NotFound;
+        svc_idx = static_cast<u32>(idx);
+        h = services_[svc_idx].handler;
+        hex = services_[svc_idx].handler_ex;
+        ctx = services_[svc_idx].context;
+        services_[svc_idx].in_flight++;
     }
+
+    struct Guard {
+        IpcMux* mux;
+        u32 idx;
+        ~Guard() { mux->decrementInFlight(idx); }
+    } guard{this, svc_idx};
+
     if (hex)
         return hex(command_id, input, input_size, output, output_size, buffers, ctx);
     if (h)
@@ -257,6 +391,10 @@ void IpcMux::workerMain(void* arg) {
 
 void IpcMux::workerLoop() {
     for (;;) {
+        if (wake_read_ != INVALID_HANDLE)
+            svcClearEvent(wake_read_);
+        reapClosingSessions();
+
         Handle wait_handles[2 + MuxMaxSessions] = {};
         u32 slot_map[2 + MuxMaxSessions] = {};
         s32 count = 0;
@@ -265,7 +403,11 @@ void IpcMux::workerLoop() {
         {
             MUX_LOCK();
             for (u32 i = 0; i < MuxMaxSessions; i++) {
-                if (sessions_[i].active && sessions_[i].server_handle != INVALID_HANDLE) {
+                if (sessions_[i].active && !sessions_[i].closing &&
+                    sessions_[i].server_handle != INVALID_HANDLE) {
+                    const u32 sidx = sessions_[i].service_index;
+                    if (sidx < MuxMaxServices && services_[sidx].retiring)
+                        continue;
                     slot_map[count] = i;
                     wait_handles[count++] = sessions_[i].server_handle;
                 }
@@ -273,10 +415,13 @@ void IpcMux::workerLoop() {
         }
         s32 idx = -1;
         const Result rc = svcWaitSynchronization(&idx, wait_handles, count, UINT64_MAX);
+        if (rc == KERNELRESULT(InvalidHandle)) {
+            // Re-collect cleanly if a handle ever changed unexpectedly.
+            continue;
+        }
         if (R_FAILED(rc) || idx == Wait_Stop)
             break;
         if (idx == Wait_Wake) {
-            svcClearEvent(wake_read_);
             continue;
         }
         if (idx >= Wait_FirstSession && idx < count) {
@@ -287,7 +432,7 @@ void IpcMux::workerLoop() {
 
 void IpcMux::serveSession(u32 slot_index) {
     Handle server = INVALID_HANDLE;
-    u32 svc_idx = 0;
+    u32 svc_idx = MuxMaxServices;
     u32 sid = 0;
     PluginServiceHandler h = nullptr;
     PluginServiceHandlerEx hex = nullptr;
@@ -296,27 +441,41 @@ void IpcMux::serveSession(u32 slot_index) {
 
     {
         MUX_LOCK();
-        if (!sessions_[slot_index].active) return;
-        server = sessions_[slot_index].server_handle;
+        if (!sessions_[slot_index].active || sessions_[slot_index].closing)
+            return;
         svc_idx = sessions_[slot_index].service_index;
+        if (svc_idx >= MuxMaxServices || !services_[svc_idx].active ||
+            services_[svc_idx].retiring)
+            return;
+        server = sessions_[slot_index].server_handle;
         sid = sessions_[slot_index].session_id;
-        if (svc_idx < MuxMaxServices && services_[svc_idx].active) {
-            h = services_[svc_idx].handler;
-            hex = services_[svc_idx].handler_ex;
-            on_close = services_[svc_idx].on_session_closed;
-            ctx = services_[svc_idx].context;
-        }
+        h = services_[svc_idx].handler;
+        hex = services_[svc_idx].handler_ex;
+        on_close = services_[svc_idx].on_session_closed;
+        ctx = services_[svc_idx].context;
+        services_[svc_idx].in_flight++;
     }
+
+    // Covers every early return, sendReply(), and on_close() callback.
+    struct InFlightGuard {
+        IpcMux* mux;
+        u32 idx;
+        ~InFlightGuard() { mux->decrementInFlight(idx); }
+    } in_flight_guard{this, svc_idx};
 
     s32 dummy = 0;
     Result rc = svcReplyAndReceive(&dummy, &server, 1, INVALID_HANDLE, 0);
     if (R_FAILED(rc)) {
-        MUX_LOCK();
-        if (sessions_[slot_index].active && sessions_[slot_index].session_id == sid) {
-            svcCloseHandle(sessions_[slot_index].server_handle);
-            sessions_[slot_index] = {};
+        bool closed = false;
+        {
+            MUX_LOCK();
+            if (sessions_[slot_index].active && sessions_[slot_index].session_id == sid) {
+                svcCloseHandle(sessions_[slot_index].server_handle);
+                sessions_[slot_index] = {};
+                closed = true;
+            }
         }
-        if (on_close) on_close(sid, ctx);
+        if (closed && on_close) on_close(sid, ctx);
         return;
     }
 
@@ -328,12 +487,16 @@ void IpcMux::serveSession(u32 slot_index) {
             ounce::writeReply(message, 0, nullptr, 0);
             (void)ounce::sendReply(server);
         }
-        MUX_LOCK();
-        if (sessions_[slot_index].active && sessions_[slot_index].session_id == sid) {
-            svcCloseHandle(sessions_[slot_index].server_handle);
-            sessions_[slot_index] = {};
+        bool closed = false;
+        {
+            MUX_LOCK();
+            if (sessions_[slot_index].active && sessions_[slot_index].session_id == sid) {
+                svcCloseHandle(sessions_[slot_index].server_handle);
+                sessions_[slot_index] = {};
+                closed = true;
+            }
         }
-        if (on_close) on_close(sid, ctx);
+        if (closed && on_close) on_close(sid, ctx);
         return;
     }
 

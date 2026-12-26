@@ -14,8 +14,8 @@ Legacy kaiHEN plugins run as separate HOS `mig` processes (`/kaihen/plugins/<nam
 - **Zero client breakage:** `henGetPluginCount`, `henGetPluginName`, `henOpenPlugin`, `kaihenPluginSettings*`, and `ounce-hbmenu` Settings → Plugins work identically.
 
 ### Authoritative Reference Paths on This Machine
-- **ABI Header (v1):** `/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/libkaihen/include/kaihen/plugin_nro.h` (synced in `/home/miella/Documents/ns2/libokaihen/include/kaihen/plugin_nro.h`)
-- **Static Shim Library:** `libkaihen_nro.a` + `kaihen_nro.specs` under `/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/libkaihen/` (and `/home/miella/Documents/ns2/libokaihen/`)
+- **ABI & Support Headers (v1):** `/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/libkaihen/include/kaihen/plugin_nro.h` and `plugin_nro_support.h` (synced in `/home/miella/Documents/ns2/libokaihen/include/kaihen/`)
+- **Static Shim Library:** `libkaihen_nro.a` (includes `plugin_nro_support.o`) + `kaihen_nro.specs` (includes `-u smGetServiceOverride`) under `/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/libkaihen/` (and `/home/miella/Documents/ns2/libokaihen/`)
 - **Working Reference `.nro` Plugin:** `/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/programs/echo-plugin/` (`source/main.c`, `Makefile`)
 - **Host Implementation:** `/home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/plugin-host/source/` (`host_api.cpp`, `nro_loader.cpp`, `ipc_mux.cpp`, `crash_guard.cpp`, `main.cpp`)
 - **Host Unit Test for ABI:** `/home/miella/Documents/ns2/libokaihen/tests/test_plugin_nro.c`
@@ -29,6 +29,8 @@ Legacy kaiHEN plugins run as separate HOS `mig` processes (`/kaihen/plugins/<nam
 3. **NEVER leave a background thread running past `shutdown()`.** `plugin-host` unmaps the `.nro` via `ldrRoUnloadNro` right after `shutdown()` returns. Any surviving thread executing `.nro` instructions will immediately crash `plugin-host`.
 4. **NEVER close borrowed handles** (`borrow_sm_session()`, `borrow_fs_root()`, `borrow_fs_process()`). Only close handles you opened yourself (e.g. via `smGetService`).
 5. **NEVER call `fsInitialize()`, `fsdevMountSdmc()`, `socketInitializeDefault()`, `smInitialize()` (raw), or `svcExitProcess()`.** The host owns process-global sessions.
+6. **NEVER install both `.nso` and `.nro` of the same plugin.** Both would start (patching FS twice, spawning duplicate virtual controllers, or colliding on port 5000). Both `plugin-host.nso` (`NroLoader::scanAndLoadAll` skips any `.nro` with an active `.nso`) and the staging scripts (`send-kaihen.cjs` / `send-kaihen-ns2jb.cjs` reject duplicate names across formats) enforce this.
+7. **NEVER use `__thread` / `thread_local` variables in a `.nro` plugin.** `plugin_nro_support.c` provides one shared 256-byte TLS block (`g_kaihen_nro_tls`) solely to satisfy `libounce_core`'s `g_fsPriority`.
 
 ---
 
@@ -37,13 +39,14 @@ Legacy kaiHEN plugins run as separate HOS `mig` processes (`/kaihen/plugins/<nam
 | Subsystem | Handled by `libkaihen_nro.a`? | What the Plugin Must Do |
 |---|---|---|
 | **Startup / Entry / CRT0** | **Yes** (`nro_crt0.S`, `nro_runtime.c` zero `.bss`, relocate `DT_RELA`/`DT_RELR`, run `.init_array`/`.fini_array`) | Delete `main()`, `__nx_applet_type`, `__nx_heap_size`, `__appInit()`, `__appExit()`, `pluginRuntimeInitialize*`, `svcSignalEvent(ready)`, `pluginRuntimeExit()`. Export `KAIHEN_DEFINE_NRO_PLUGIN(...)`. |
-| **Heap (`malloc`, `calloc`, `realloc`, `free`, `memalign`, `aligned_alloc`, `posix_memalign`)** | **Yes** (`nro_shim_alloc.c` routes all standard + newlib `_r` allocators to `host->alloc`/`free`) | Works as-is. Before large allocations (`>= 1 MiB`), call `host->heap_ensure_free(bytes)` so the host grows its heap first. Free all allocations in `shutdown()`. |
+| **Heap (`malloc`, `calloc`, `realloc`, `free`, `memalign`, `aligned_alloc`, `posix_memalign`)** | **Yes** (`nro_shim_alloc.c` routes all standard + newlib `_r` allocators to `host->alloc`/`free`) | Works as-is. Before large contiguous allocations (`>= 1 MiB`), call `host->heap_ensure_free(bytes)` — the host probes with `memalign(0x1000, bytes)` and only grows its shared 16 MiB heap in 2 MiB steps if no contiguous block fits. Free all allocations in `shutdown()`. |
+| **`libounce_core` Runtime Shims & Worker Gate** | **Yes** (`plugin_nro_support.c` in `libkaihen_nro.a`, forced in by `-u smGetServiceOverride` in `kaihen_nro.specs`) | Provides `smGetServiceOverride`, `envHasRandomSeed`/`envGetRandomSeed`, `appletGetAppletResourceUserId`, `__aarch64_read_tp`, `__syscall_getreent`, `kaihenNroOpenSdCard(&fs)`, and `KaihenNroWorker` (`kaihenNroWorkerStart`/`Accept`/`Enter`/`Leave`/`Stop`). Include `<kaihen/plugin_nro_support.h>` when using `libounce_core`. |
 | **SM Services (`smGetService`, `smInitialize`, `smExit`)** | **Yes** (`nro_shim_services.c` forwards `smGetService*` to `host->sm_get_service` on HEN's wildcard FS SM proxy) | Keep `smGetService(&srv, "...")` calls as-is; always `serviceClose(&srv)` in `shutdown()`. |
-| **Borrowed Handles (`pluginRuntimeBorrow*`)** | **Yes** (`nro_shim_services.c`) | Keep `pluginRuntimeBorrowSmSession()`, `pluginRuntimeBorrowFilesystemRoot()`, `pluginRuntimeBorrowFilesystemProcess()`. Do not close them. |
+| **Borrowed Handles (`pluginRuntimeBorrow*`)** | **Yes** (`nro_shim_services.c`) | Keep `pluginRuntimeBorrowSmSession()`, `pluginRuntimeBorrowFilesystemRoot()`, `pluginRuntimeBorrowFilesystemProcess()`. Do not close them. Note: incoming IPC request handles are closed by `IpcMux` (`PluginServiceBuffers` v1 does not forward incoming handles); request handles such as the FS process handle from HEN directly instead. |
 | **BSD Sockets (`socket`, `bind`, `listen`, `accept`, `connect`, `send`, `recv`, `setsockopt`, `getsockopt`, `shutdown`, `close`, `poll`, `fcntl`, `errno`)** | **Yes** (`nro_shim_services.c` lazily initializes host BSD on first `socket()`) | Delete `socketInitializeDefault()` / `socketExit()`. Ensure all sockets are closed in `shutdown()` (and use `poll()` with short timeouts so accept/recv loops wake up on stop flag!). |
-| **IPC Service (`PluginService`)** | **Yes** (`pluginServiceStart`/`StartEx`/`Stop` forward to `host->service_register`/`unregister`) | Either pass `handle_cmd_fn` directly to `KAIHEN_DEFINE_NRO_PLUGIN(...)` (preferred — auto-registered in `IpcMux`) OR call `pluginServiceStart*` in `init` and `pluginServiceStop` in `shutdown`. Keep `kaihenPluginSettingsHandle` unchanged! |
-| **Threads** | **NO — MUST REWRITE** | Replace `threadCreate`/`threadStart`/`threadWaitForExit`/`threadClose` with **`host->thread_create(name, entry, arg, stack_size, prio, &handle)`** and **`host->thread_join(handle)`**. Every thread must exit cleanly when `shutdown()` sets an atomic stop flag. |
-| **SD Card Files (`fopen` / `FsFileSystem` / `fsdev`)** | **NO — MUST REWRITE** | Replace `fsInitialize`/`fsOpenSdCardFileSystem`/`fopen("sdmc:/...")` with **`host->fs_open_file`, `fs_read_file`, `fs_write_file`, `fs_get_file_size`, `fs_flush_file`, `fs_close_file`, `fs_create_file`, `fs_delete_file`, `fs_create_dir`, `fs_delete_dir_recursively`, `fs_rename_file`, `fs_get_entry_type`**. Paths are SD-root relative (`"/kaihen/..."`, NO `"sdmc:"` prefix!). Note: `close(fd)` in `libkaihen_nro.a` is BSD socket `close`, NOT file `close`! |
+| **IPC Service (`PluginService`)** | **Yes** (`pluginServiceStart`/`StartEx`/`Stop` forward to `host->service_register`/`unregister`) | Either pass `handle_cmd_fn` directly to `KAIHEN_DEFINE_NRO_PLUGIN(...)` (preferred — auto-registered in `IpcMux`) OR call `pluginServiceStart*` in `init` and `pluginServiceStop` in `shutdown`. Keep `kaihenPluginSettingsHandle` unchanged! Note: all `.nro` plugins share one `IpcMux` command thread, so long-running commands briefly block commands for other `.nro` plugins. |
+| **Threads** | **Helper provided** (`KaihenNroWorker` in `plugin_nro_support.h`) | Replace `threadCreate`/`threadStart`/`threadWaitForExit`/`threadClose` with **`KaihenNroWorker`** (or **`host->thread_create` / `host->thread_join`** directly). Every thread must exit cleanly when `shutdown()` signals stop. |
+| **SD Card Files (`fopen` / `FsFileSystem` / `fsdev`)** | **Helper provided** (`kaihenNroOpenSdCard` or `host->fs_*`) | Either call **`kaihenNroOpenSdCard(&sd)`** (opens a plugin-owned `FsFileSystem` from the host's FS root so `libounce`'s `fsFs*`/`fsFile*`/`fsDir*` work — close with `fsFsClose()` in `shutdown()`, never call `fsInitialize()`/`fsExit()`), or use **`host->fs_*`** directly with SD-root relative paths (`"/kaihen/..."`, NO `"sdmc:"` prefix). Note: `close(fd)` in `libkaihen_nro.a` is BSD socket `close`, NOT file `close`! |
 | **Settings Persistence** | **Helper provided** | Use `host->settings_read("name", buf, cap, &out_sz)` / `host->settings_write("name", buf, sz)` (reads/writes `/kaihen/config/<name>.cfg`). |
 | **Logging** | **Helper provided** | Use `host->log("name", "message")` (appends to `/kaihen/logs/plugin-host.log`) or `host->fs_*` for a dedicated `/kaihen/logs/<name>.log`. |
 
@@ -185,31 +188,33 @@ $(OUT)/myplugin.nro: $(OUT)/myplugin.elf
 > **Critical Linker Traps:**
 > - **Do NOT link `-lkaihen_plugin`** — that pulls in standalone `.nso` `mig:usr` startup. Link **`-lkaihen_nro`** instead.
 > - **If using C++ (`g++`):** add `-fno-exceptions -fno-rtti` and keep `KAIHEN_DEFINE_NRO_PLUGIN(...)` outside anonymous namespaces (`extern "C"` linkage is already inside `plugin_nro.h`).
-> - **If linking libounce helpers (`serviceDispatch*`, `svc*`, `smEncodeName`, `hid*`):** link `-L$(LIBOUNCE)/lib -lounce_core` **AFTER** `-lkaihen_nro` so `libkaihen_nro.a`'s shims (`malloc`, `smGetService`, `socket`, `pluginService*`) override `libounce_core`'s symbols!
+> - **If linking libounce helpers (`serviceDispatch*`, `svc*`, `smEncodeName`, `hid*`, `fsFs*`):** link `-L$(LIBOUNCE)/lib -lounce_core` **AFTER** `-lkaihen_nro`. `kaihen_nro.specs` already passes `-u smGetServiceOverride` so `plugin_nro_support.o` is pulled out of `libkaihen_nro.a` before `libounce_core`'s `sm.o` / `env.o` / `applet.o` even for plugins that only call `hidInitialize()`. If you use a custom specs file or link line, pass `-Wl,-u,smGetServiceOverride` (or compile `plugin_nro_support.c` directly into the plugin).
 > - **Verify `.nro` header:** confirm `magic == "NRO0"` at offset `+0x10`, `image_size` and `bss_size` are 4 KiB-aligned (`plugin-host`'s `parseNroHeader` rejects unaligned segments).
 
 ---
 
 ## 6. Per-Plugin Migration Notes (Priority Order)
 
-1. **`libinject-plugin` (Easiest, high impact — currently disabled in `plugins-disabled/`):**
-   - Replace `fsdev`/SD config writes with `host->fs_*` or `host->settings_*`.
-   - Keep `clkrst`/`ts`/`tc`/`fan`/`psm` `smGetService` calls as-is (auto-shimmed via `libkaihen_nro.a`).
-   - Route telemetry polling thread through `host->thread_create` + stop flag + `host->thread_join` in `shutdown()`.
-   - Remove `pluginRuntimeInitializeWithService` / `main()`; expose its IPC handler via `KAIHEN_DEFINE_NRO_PLUGIN("libinject", ...)`.
+1. **`libinject-plugin` (Easiest, high impact):**
+   - **Keep the registered service name `"libinject-plugin"`** (NOT `"libinject"`), because its clients open it by that exact name (`KAIHEN_DEFINE_NRO_PLUGIN("libinject-plugin", ...)`).
+   - Replace `fsdev`/SD config writes with `host->fs_*`, `host->settings_*`, or `kaihenNroOpenSdCard()`.
+   - Keep `clkrst`/`ts`/`tc`/`fan`/`psm` `smGetService` calls as-is (auto-shimmed via `libkaihen_nro.a` + `plugin_nro_support`).
+   - Route telemetry polling thread through `KaihenNroWorker` (or `host->thread_create`/`thread_join` in `shutdown()`).
 2. **`ftpd` (Medium — sockets + SD I/O):**
    - BSD sockets are already shimmed by `libkaihen_nro.a` (drop `socketInitializeDefault`/`socketExit`).
-   - Replace SD file/directory calls (`opendir`/`fopen`/`fread`/`fwrite`) with `host->fs_*` (note: if `ftpd` needs directory listing, add `fs_open_dir`/`fs_read_dir`/`fs_close_dir` to `KaihenHostApi` — bump `struct_size` cleanly while keeping ABI v1 backwards compatible — or borrow `host->borrow_fs_root()` to open a temporary `FsFileSystem` SD clone).
-   - Ensure `poll()` uses a 100 ms timeout and closes the listening socket + client sockets cleanly in `shutdown()`.
+   - Use `kaihenNroOpenSdCard(&sd)` so existing `fsFs*`/`fsFile*`/`fsDir*` directory listing and file I/O work without `fsInitialize()`.
+   - Ensure `poll()` uses a short timeout and closes the listening socket + client sockets cleanly in `shutdown()`.
+   - Expect slightly lower peak throughput than standalone `ftpd.nso` because buffers and network sessions are shared with other `.nro` plugins.
 3. **`padbridge` (Medium — USB:HS + `hid:sys`):**
-   - `usb:hs` and `hid:sys` open via shimmed `smGetService` (HEN's wildcard SM proxy).
-   - Replace worker thread with `host->thread_create`/`host->thread_join`.
+   - `usb:hs` and `hid:sys` open via shimmed `smGetService` (HEN's wildcard SM proxy); `plugin_nro_support` prevents `hid.o` from pulling `applet.o`/`env.o`.
+   - Use `KaihenNroWorker` (`host->thread_create`/`thread_join`) for the worker thread.
    - Replace `/kaihen/padbridge.off` and `/kaihen/config/padbridge.cfg` checks with `host->fs_get_entry_type` / `host->settings_read`.
 4. **`nupvfs` (Careful — high-throughput VFS + large buffers):**
-   - Call `host->heap_ensure_free(0x400000)` before allocating its 3 MiB lookup table (or keep the 3 MiB cache allocated cleanly and freed in `shutdown()`).
-   - Uses `PluginServiceHandlerEx` (`PluginServiceBuffers` with HIPC MapAlias send/recv buffers) — already supported by `plugin-host`'s `IpcMux`!
-   - Keep `sigpatch` FS-process handle donation via `borrow_fs_process()` or `NupVfsCmd_GiveFsProcess`.
-   - **Test `nupvfs.nso` side-by-side first** before retiring it so Load-inator always has a working VFS fallback.
+   - Call `host->heap_ensure_free(...)` before allocating large lookup caches and free everything in `shutdown()`.
+   - Uses `PluginServiceHandlerEx` (`PluginServiceBuffers` with HIPC MapAlias send/recv buffers) — supported by `plugin-host`'s `IpcMux`.
+   - **Incoming handles (`NupVfsCmd_GiveFsProcess`):** `IpcMux` closes incoming request handles (`PluginServiceBuffers` v1 does not pass request handles to plugins), so Load-inator cannot hand over the FS process handle via IPC. Ask HEN for the FS process handle directly instead (verify on-console when testing `nupvfs.nro`).
+   - Because all `.nro` plugins share one `IpcMux` command thread, mounting a large mod folder briefly blocks commands for other `.nro` plugins.
+   - **Never install `nupvfs.nso` and `nupvfs.nro` together** — both would patch FS. Keep `nupvfs.nro` in `plugins-disabled/` while testing other `.nro` plugins first.
 
 ---
 

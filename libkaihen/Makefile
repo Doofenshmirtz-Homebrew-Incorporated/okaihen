@@ -56,7 +56,10 @@ $(OUT)/nro_crt0.o: source/nro_crt0.S | $(OUT)
 $(OUT)/nro_%.o: source/nro_%.c include/kaihen/plugin_nro.h | $(OUT)
 	$(TOOLS)gcc $(CFLAGS) -c $< -o $@
 
-$(OUT)/libkaihen_nro.a: $(OUT)/nro_crt0.o $(OUT)/nro_runtime.o $(OUT)/nro_shim_alloc.o $(OUT)/nro_shim_services.o
+$(OUT)/plugin_nro_support.o: source/plugin_nro_support.c include/kaihen/plugin_nro_support.h include/kaihen/plugin_nro.h | $(OUT)
+	$(TOOLS)gcc $(CFLAGS) -c $< -o $@
+
+$(OUT)/libkaihen_nro.a: $(OUT)/nro_crt0.o $(OUT)/nro_runtime.o $(OUT)/nro_shim_alloc.o $(OUT)/nro_shim_services.o $(OUT)/plugin_nro_support.o
 	rm -f $@
 	$(TOOLS)ar rcs $@ $^
 

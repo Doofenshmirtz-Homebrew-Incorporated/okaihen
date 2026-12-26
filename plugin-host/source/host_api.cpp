@@ -504,18 +504,32 @@ void hostApiLog(const char* tag, const char* message) {
 }
 
 Result hostApiEnsureHeapFree(size_t min_free_bytes) {
+    if (min_free_bytes == 0) return 0;
     mutexLock(&g_state.heap_lock);
     Result rc = 0;
-    const size_t wanted = g_state.current_heap_size + min_free_bytes;
-    size_t target = g_state.current_heap_size;
-    while (target < wanted && target < MaxHeapSize)
-        target += HeapStepSize;
-    if (target > g_state.current_heap_size) {
+
+    // Probe with memalign for an actual contiguous page-aligned block so
+    // heap fragmentation never fools us, while reused space causes zero growth.
+    void* probe = memalign(0x1000, min_free_bytes);
+    if (probe) {
+        std::free(probe);
+        mutexUnlock(&g_state.heap_lock);
+        return 0;
+    }
+
+    while (g_state.current_heap_size < MaxHeapSize) {
+        size_t next = g_state.current_heap_size + HeapStepSize;
+        if (next > MaxHeapSize) next = MaxHeapSize;
         void* addr = nullptr;
-        rc = svcSetHeapSize(&addr, target);
-        if (R_SUCCEEDED(rc)) {
-            g_state.current_heap_size = target;
-            fake_heap_end = static_cast<char*>(addr) + target;
+        rc = svcSetHeapSize(&addr, next);
+        if (R_FAILED(rc)) break;
+        g_state.current_heap_size = next;
+        fake_heap_end = static_cast<char*>(addr) + next;
+        probe = memalign(0x1000, min_free_bytes);
+        if (probe) {
+            std::free(probe);
+            rc = 0;
+            break;
         }
     }
     mutexUnlock(&g_state.heap_lock);

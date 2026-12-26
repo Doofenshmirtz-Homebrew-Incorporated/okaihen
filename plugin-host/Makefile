@@ -43,7 +43,7 @@ $(OUT)/plugin-host.nso: $(OUT)/plugin-host.elf
 
 test: | $(OUT)
 	$(CXX) -std=gnu++20 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers \
-	    -fsanitize=address,undefined -I../libkaihen/include -Isource \
+	    -pthread -fsanitize=address,undefined -I../libkaihen/include -Isource \
 	    source/ipc_mux.cpp source/crash_guard.cpp tests/plugin_host_test.cpp \
 	    -o $(OUT)/plugin_host_test
 	./$(OUT)/plugin_host_test
