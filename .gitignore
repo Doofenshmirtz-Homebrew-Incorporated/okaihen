@@ -22,3 +22,7 @@ compile_commands.json
 /overlay/build/
 **/build_ns2/
 *.a
+
+# Local RE workspace (firmware dumps, third-party clones) and SDKs
+/re/
+/tools/cuda13.5/
