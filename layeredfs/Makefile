@@ -14,10 +14,9 @@ A64_RESIDENT_FLAGS := $(SWITCH2_CPU) -mtp=soft -std=gnu++20 -O2 \
 # For code that runs once when a game starts.
 A64_RESIDENT_SMALL_FLAGS := $(A64_RESIDENT_FLAGS) -Os
 # The ZBIC decoder is the ZBIC-enabled Zstandard shipped with the sources,
-# built for size and pruned to its three entries (codefs_zbic.h). The
-# default location is the sibling Load-inator checkout; pass ZBIC_DIR to
-# override with another path.
-ZBIC_DIR ?= ../../../Load-inator/source/zbic
+# built for size and pruned to its three entries (codefs_zbic.h). zbic/ is a
+# copy of Load-inator's source/zbic; pass ZBIC_DIR to build another one.
+ZBIC_DIR ?= zbic
 ZBIC_SOURCES := codefs_zbic.c codefs_zbic.h \
     $(ZBIC_DIR)/zstd.h $(ZBIC_DIR)/zstd.inc
 ZBIC_HOST_FLAGS := -std=gnu11 -O2 -D_GNU_SOURCE -DLAYEREDFS_ZBIC_TEST -w -I$(ZBIC_DIR)
@@ -47,7 +46,8 @@ all: build/codefs-view-test build/codefs-scan-test \
      build/resident-adapter-test build/resident-adapter-versioned-test \
      build/resident-package-test build/tail-image-test \
      build/storage-identity-test \
-     build/storage-bindings-test
+     build/storage-bindings-test \
+     build/handoff-broker-test
 
 build:
 	mkdir -p $@
@@ -321,6 +321,10 @@ build/storage-bindings-test: storage_bindings.cpp storage_bindings_test.cpp \
                              storage_bindings.hpp resident_adapter.hpp | build
 	$(CXX) $(CXXFLAGS) storage_bindings.cpp storage_bindings_test.cpp -o $@
 
+build/handoff-broker-test: handoff_broker.cpp handoff_broker_test.cpp \
+                           handoff_broker.hpp resident_adapter.hpp | build
+	$(CXX) $(CXXFLAGS) handoff_broker.cpp handoff_broker_test.cpp -o $@
+
 test: all
 	./build/romfs-compose-test
 	./build/romfs-image-test
@@ -348,6 +352,7 @@ test: all
 	./build/tail-image-test
 	./build/storage-identity-test
 	./build/storage-bindings-test
+	./build/handoff-broker-test
 
 # The built-in resident has BUILTIN_CODE_SIZE code pages and is installed by
 # HEN.
@@ -363,6 +368,11 @@ build/builtin-resident-adapter.o: resident_adapter.cpp \
                                   resident_adapter.hpp \
                                   resident_memory_layout.h | build
 	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) -DLAYEREDFS_VERSIONED \
+	    -DLAYEREDFS_BUILTIN -c $< -o $@
+
+build/builtin-handoff-broker.o: handoff_broker.cpp handoff_broker.hpp \
+                                resident_adapter.hpp | build
+	$(A64_PREFIX)g++ $(A64_RESIDENT_SMALL_FLAGS) -DLAYEREDFS_VERSIONED \
 	    -DLAYEREDFS_BUILTIN -c $< -o $@
 
 build/builtin-%.o: %.cpp | build
@@ -384,6 +394,7 @@ build/builtin-resident.elf: build/builtin-resident-header.o \
                             build/builtin-resident-entry.o \
                             build/codefs-entry.o \
                             build/builtin-resident-adapter.o \
+                            build/builtin-handoff-broker.o \
                             build/builtin-overlay_map.o \
                             build/builtin-storage_identity.o \
                             build/builtin-storage_bindings.o \

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -260,17 +261,39 @@ void testCrashGuard() {
     assert(map.registerModule("echo", 0x7100000000ull, 0x10000));
     assert(map.registerModule("ftpd", 0x7200000000ull, 0x40000));
 
-    char mod[CrashNameCapacity] = {};
     uint64_t off = 0;
-    assert(map.resolve(0x7100001234ull, mod, &off));
-    assert(std::strcmp(mod, "echo") == 0 && off == 0x1234);
+    const CrashModuleEntry* mod = map.findFault(0x7100001234ull, 0x7200000010ull, &off);
+    assert(mod && std::strcmp(mod->name, "echo") == 0 && off == 0x1234);
 
-    assert(map.resolve(0x720003fffcull, mod, &off));
-    assert(std::strcmp(mod, "ftpd") == 0 && off == 0x3fffc);
+    mod = map.findFault(0x720003fffcull, 0, &off);
+    assert(mod && std::strcmp(mod->name, "ftpd") == 0 && off == 0x3fffc);
 
-    assert(!map.resolve(0x7100010000ull, mod, &off));
+    // A call through a null pointer, and a fault in a host function.
+    mod = map.findFault(0, 0x7100000040ull, &off);
+    assert(mod && std::strcmp(mod->name, "echo") == 0 && off == 0x40);
+    mod = map.findFault(0x8000000000ull, 0x7200000080ull, &off);
+    assert(mod && std::strcmp(mod->name, "ftpd") == 0 && off == 0x80);
+    // The host's own fault.
+    assert(!map.findFault(0x8000000000ull, 0x8000000100ull, &off));
+
+    assert(!map.find(0x7100010000ull));
     map.unregisterModule("echo");
-    assert(!map.resolve(0x7100001234ull, mod, &off));
+    assert(!map.find(0x7100001234ull));
+}
+
+void testCrashMarker() {
+    const std::string crashed(64, 'a');
+    const std::string updated(64, 'b');
+    CrashModuleMap map;
+    assert(map.registerModule("my plugin", 0x1000, 0x1000, crashed.c_str()));
+    const std::string marker = std::string(CrashMarkerTag) + " " + map.find(0x1000)->sha256 + "\n";
+    assert(crashMarkerApplies(marker.data(), marker.size(), crashed.c_str()));
+    assert(!crashMarkerApplies(marker.data(), marker.size(), updated.c_str()));
+
+    // Without a hash, as older builds wrote it, it applies until removed.
+    const std::string old = "quarantined by plugin-host crash_guard\n";
+    assert(crashMarkerApplies(old.data(), old.size(), updated.c_str()));
+    assert(crashMarkerApplies("", 0, updated.c_str()));
 }
 
 } // namespace
@@ -281,6 +304,7 @@ int main() {
     testUnregisterWaitsForInFlightCommand();
     testUnloadPluginAWhilePluginBHandlesCommands();
     testCrashGuard();
+    testCrashMarker();
     std::puts("plugin-host test: PASS");
     return 0;
 }

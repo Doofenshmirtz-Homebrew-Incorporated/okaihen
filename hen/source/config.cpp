@@ -170,11 +170,15 @@ bool applySetting(Text section, Text key, Text value, KaihenConfig* config) {
         return parseBool(value, &config->modules_libinject);
     if (section.equals("modules") && key.equals("dropin"))
         return parseBool(value, &config->modules_dropin);
+    if (section.equals("modules") && key.equals("creport"))
+        return parseBool(value, &config->modules_creport);
     if (section.equals("hbloader") && key.equals("override_key"))
         return parseButton(value, &config->hbloader_override_button,
                            &config->hbloader_override_inverted);
     if (section.equals("log") && key.equals("sd"))
         return parseBool(value, &config->log_sd);
+    if (section.equals("log") && key.equals("debug"))
+        return parseBool(value, &config->log_debug);
     return true;
 }
 

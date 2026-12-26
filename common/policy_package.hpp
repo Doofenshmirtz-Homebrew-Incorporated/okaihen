@@ -25,10 +25,11 @@ Result saveSignedPolicy(Handle fs_root, const char* path, const SignedPolicy& po
 /// Writes an ExeFS PFS0 containing `main` (copied from @p executable_path) and
 /// `main.npdm` (@p policy). Only sets game-sized system_resource_size when
 /// @p boost_meta is true (never for HEN or plugins, which share the small
-/// system/applet pool).
+/// system/applet pool). With @p marker_name, the package also gets a small file
+/// of that name, by which LayeredFS tells it from the program's own code.
 Result writeExeFsPackage(Handle fs_root, const char* executable_path,
                          const char* package_path, const SignedPolicy& policy,
-                         bool boost_meta = false);
+                         bool boost_meta = false, const char* marker_name = nullptr);
 
 // Build a policy-only PFS0 containing /main.npdm with unsigned META
 // system_resource_size (+0x14) raised to at least min_sysres (leaving ACI0 and

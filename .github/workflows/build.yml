@@ -35,6 +35,9 @@ jobs:
           docker pull "$image"
           docker tag "$image" ounce-devkit:latest
 
+      - name: Run the host tests
+        run: docker build --target test --build-arg DEVKIT_IMAGE=ounce-devkit .
+
       - name: Build okaihen
         run: |
           docker build --build-arg DEVKIT_IMAGE=ounce-devkit \

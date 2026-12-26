@@ -23,6 +23,10 @@
 /// waiting for Loader, and Loader for this thread.
 class PluginLauncher {
   public:
+    /// The multi-core system program (bsdsocket: System Pool, cores 0..7,
+    /// SVC 0x50/0x51) used by plugins that opt into "multicore": true.
+    static constexpr u64 MulticoreProgramId = 0x0400000000000012ull;
+
     struct Request {
         HenPluginName name;
         HenPluginAction action;
@@ -34,6 +38,8 @@ class PluginLauncher {
         /// when the process was not stopped, unless an exit request that
         /// the plugin has not answered still uses it.
         Handle old_control;
+        /// True when LayeredFS's FS handoff broker hook is installed.
+        bool handoff_ready;
     };
 
     struct Outcome {
@@ -68,21 +74,44 @@ class PluginLauncher {
         Result result;
     };
 
+    /// An action on a .nro plugin inside plugin-host.
+    struct HostedAction {
+        HenPluginActionRequest request;
+        u64 host_process;
+        /// plugin-host's control session. The thread has it to itself: a
+        /// second request on it would wait for the first one's answer.
+        Handle host_control;
+        Result result;
+    };
+
     /// Starts the thread. On failure the request's handles stay the caller's.
     Result begin(const Request& request);
     /// Starts an arbitrary BuiltInSystem donor program on the launcher thread.
     Result beginDonor(u64 program_id, const char* executable_path);
+    /// Has plugin-host load, unload or reload a plugin. The plugin's own code
+    /// runs meanwhile and can call HEN, so HEN's main loop must not wait for
+    /// it. On failure host_control stays the caller's.
+    Result beginHosted(const HenPluginActionRequest& request, u64 host_process,
+                       Handle host_control);
     bool busy() const { return busy_; }
+    /// The action that plugin-host is running, or null.
+    const HostedAction* hostedAction() const {
+        return busy_ && mode_ == Mode::Hosted ? &hosted_action_ : nullptr;
+    }
     /// True while an action needs the Loader gate and FS's memory to itself.
     /// Stopping does not, and must not pause game arming: PM can be waiting
     /// for a game launch that game arming has to finish first.
     bool ownsGate() const {
-        return busy_ && (donor_mode_ || startsPlugin(outcome_.request.action));
+        return busy_ && (mode_ == Mode::Donor ||
+                         (mode_ == Mode::Plugin && startsPlugin(outcome_.request.action)));
     }
     /// True once the thread has finished; ends the action and returns it.
     bool takeOutcome(Outcome* out);
     /// True once a donor launch thread has finished; ends it and returns it.
     bool takeDonorOutcome(DonorOutcome* out);
+    /// True once a hosted action's thread has finished; ends it and returns
+    /// it. The caller owns host_control again.
+    bool takeHostedAction(HostedAction* out);
     /// A HEN reload runs the functions below on a thread of its own while no
     /// action runs.
 
@@ -121,12 +150,18 @@ class PluginLauncher {
     HenPluginStage stage() const { return stage_.load(std::memory_order_relaxed); }
 
   private:
+    /// What the thread runs, and so which outcome it leaves.
+    enum class Mode { Plugin, Donor, Hosted };
+
     struct LaunchCall;
     struct HandoffCall;
     struct ExitRequestCall;
 
     static void threadMain(void* argument);
     static void donorThreadMain(void* argument);
+    static void hostedThreadMain(void* argument);
+    Result startAction(Mode mode, ThreadFunc entry);
+    bool takeFinished(Mode mode);
     static void launchMain(void* argument);
     static void handoffMain(void* argument);
     static void exitRequestMain(void* argument);
@@ -136,13 +171,14 @@ class PluginLauncher {
     Result openProcessManager();
     Result checkExecutable(const char* path);
     Result preparePackage();
-    Result writePackage();
+    Result writePackage(u64 target_program, SignedPolicy& target_policy);
     Result stopOldProcess();
     Result waitForExit(bool* out_refused);
     Result sendExitRequest(u64 process, Handle control, bool takes_control);
     ExitRequestCall** findExitRequest(u64 process);
     void releaseExitRequest(ExitRequestCall** link, Handle* out_control);
     Result startNewProcess();
+    Result startNewProcessOn(bool multicore, bool* out_retry);
     Result startProcess(u64 process);
     Result launchProcess(u64 program_id, u64* out_process);
     Result parkAndLaunch(GameMemory& memory, GameMount& mount, LaunchCall& call,
@@ -151,7 +187,7 @@ class PluginLauncher {
     Result startThreadAndHandOff(HandoffCall** call, u64 process);
     static Result adoptPlugin(HandoffCall& call);
     static Result adoptHen(HandoffCall& call);
-    Result handOff(u64 process);
+    Result handOff(u64 process, Handle broker_client, bool* out_adopted);
     bool abandonHandOff(HandoffCall& call, u64 process);
     Result terminate(u64 process);
 
@@ -161,7 +197,7 @@ class PluginLauncher {
     Handle sm_session_ = INVALID_HANDLE;
     u64 program_id_ = 0;
     bool busy_ = false;
-    bool donor_mode_ = false;
+    Mode mode_ = Mode::Plugin;
     Thread thread_ = {};
     std::atomic<bool> finished_{false};
     /// Exit requests without an answer yet. Only the action's thread uses it.
@@ -169,9 +205,13 @@ class PluginLauncher {
     std::atomic<HenPluginStage> stage_{HenPluginStage_None};
     Outcome outcome_ = {};
     DonorOutcome donor_outcome_ = {};
+    HostedAction hosted_action_ = {};
     char donor_executable_path_[128] = {};
     // Too large for the thread's stack.
     SignedPolicy policy_ = {};
+    SignedPolicy multicore_policy_ = {};
+    /// The plugin asks for all cores, and the broker is there.
+    bool request_multicore_ = false;
     char executable_path_[FS_MAX_PATH] = {};
     char package_path_[FS_MAX_PATH] = {};
     char package_name_[FS_MAX_PATH] = {};

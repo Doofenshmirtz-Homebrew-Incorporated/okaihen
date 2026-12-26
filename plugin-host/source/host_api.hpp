@@ -23,8 +23,12 @@ FsFileSystem* hostApiSdCard();
 /// before ldrRoUnloadNro unmaps its code.
 void hostApiJoinPluginThreads(const char* plugin_name);
 
-/// Appends one line to /kaihen/logs/plugin-host.log.
+/// Appends one line to /kaihen/logs/plugin-host.log while [log] sd or debug
+/// is on. Plugins' own messages (KaihenHostApi::log) go the same way.
 void hostApiLog(const char* tag, const char* message);
+
+/// The same for a failure that the user should find: logged in any case.
+void hostApiLogProblem(const char* tag, const char* message);
 
 /// Ensures the process heap has grown enough to satisfy @p min_free_bytes
 /// (up to the host's configured maximum heap cap).

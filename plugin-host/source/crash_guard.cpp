@@ -35,9 +35,9 @@ alignas(16) u8 __nx_exception_stack[0x2000];
 u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
 
 void __libnx_exception_handler(ThreadExceptionDump* ctx) {
-    char mod_name[plugin_host::CrashNameCapacity] = {};
     uint64_t mod_off = 0;
-    const bool matched = plugin_host::crashModuleMap().resolve(ctx->pc.x, mod_name, &mod_off);
+    const plugin_host::CrashModuleEntry* module =
+        plugin_host::crashModuleMap().findFault(ctx->pc.x, ctx->lr.x, &mod_off);
 
     const Handle fs_root = plugin_host::crashGuardFsRoot();
     if (fs_root != INVALID_HANDLE) {
@@ -51,7 +51,7 @@ void __libnx_exception_handler(ThreadExceptionDump* ctx) {
             static_cast<unsigned long long>(ctx->lr.x),
             static_cast<unsigned long long>(ctx->far.x),
             static_cast<unsigned>(ctx->esr),
-            matched ? mod_name : "(host)",
+            module ? module->name : "(host)",
             static_cast<unsigned long long>(mod_off));
         if (n > 0) {
             SdWriter writer;
@@ -60,13 +60,15 @@ void __libnx_exception_handler(ThreadExceptionDump* ctx) {
                 R_SUCCEEDED(writer.write(log, len)))
                 writer.finish();
         }
-        if (matched && mod_name[0]) {
+        if (module) {
             char flag_path[128] = {};
-            std::snprintf(flag_path, sizeof(flag_path), "/kaihen/plugins/%s.nro.crash", mod_name);
+            std::snprintf(flag_path, sizeof(flag_path), "/kaihen/plugins/%s.nro.crash", module->name);
             SdWriter q;
-            const char msg[] = "quarantined by plugin-host crash_guard\n";
-            if (R_SUCCEEDED(q.begin(fs_root, flag_path, sizeof(msg) - 1)) &&
-                R_SUCCEEDED(q.write(msg, sizeof(msg) - 1)))
+            char marker[96] = {};
+            const int size = std::snprintf(marker, sizeof(marker), "%s %s\n",
+                                           plugin_host::CrashMarkerTag, module->sha256);
+            if (size > 0 && R_SUCCEEDED(q.begin(fs_root, flag_path, static_cast<u64>(size))) &&
+                R_SUCCEEDED(q.write(marker, static_cast<size_t>(size))))
                 q.finish();
         }
     }

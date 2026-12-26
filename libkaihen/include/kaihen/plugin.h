@@ -177,6 +177,23 @@ Result pluginServiceAcceptExit(PluginService* service, Handle* out_event);
  */
 Result pluginServiceStop(PluginService* service);
 
+/// Default worker stack size used by pluginRunWithStack when stack_size is 0.
+#define KAIHEN_PLUGIN_DEFAULT_STACK_SIZE 0x10000
+
+/**
+ * @brief Runs `entry(context)` on a stack of at least `stack_size` bytes
+ *        (or KAIHEN_PLUGIN_DEFAULT_STACK_SIZE when `stack_size` is zero).
+ * @details Multi-core plugins ("multicore": true in toolbox.json) start on
+ *        the bsdsocket program's 8 KiB main thread stack. Calling this from
+ *        main() runs `entry` directly when the current stack is already large
+ *        enough, and otherwise runs it on a dedicated thread with the
+ *        requested stack size and the current thread's priority.
+ * @return The return value of `entry`, or a nonzero Result if thread creation
+ *         fails.
+ */
+int pluginRunWithStack(int (*entry)(void* context), void* context,
+                       size_t stack_size);
+
 /// Closes the services and the handles from the bootstrap.
 void pluginRuntimeExit(void);
 

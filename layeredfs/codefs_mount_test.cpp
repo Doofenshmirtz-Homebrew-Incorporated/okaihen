@@ -31,6 +31,11 @@ struct FakeDirectory {
 const CodeFsFileSpec native_files[] = {
     {"main", 100}, {"main.npdm", sizeof(policy)}, {"sdk", 300},
 };
+/// A creport donor's package, as HEN writes it.
+const CodeFsFileSpec donor_files[] = {
+    {"main", 100}, {"main.npdm", sizeof(policy)}, {DonorMarkerName, 4},
+};
+bool donor_package = false;
 const CodeFsFileSpec default_loose_files[] = {
     {"main", 200}, {"main.npdm", 99}, {"extra", 400},
 };
@@ -58,6 +63,10 @@ constexpr int64_t ModuleSize = 0x1000;
 bool libinject_exists = true;
 int libinject_file = 5;
 constexpr int64_t LibInjectSize = 0x2000;
+/// kaiHEN's creport on SD, when present.
+bool creport_exists = true;
+int creport_file = 6;
+constexpr int64_t CreportSize = 0x8000;
 /// Drop-in /kaihen/modules directory on SD, when present.
 bool dropin_folder_exists = false;
 const CodeFsFileSpec dropin_entries[] = {
@@ -91,6 +100,11 @@ uint32_t openFile(void* fs, CodeFsFileOutput* out, const char* path,
     if (fs == &sd_fs && std::strcmp(path, LibInjectModulePath) == 0) {
         if (!libinject_exists) return 0x202;
         *out->value = &libinject_file;
+        return 0;
+    }
+    if (fs == &sd_fs && std::strcmp(path, CreportPath) == 0) {
+        if (!creport_exists) return 0x202;
+        *out->value = &creport_file;
         return 0;
     }
     assert(fs == &sd_fs);
@@ -140,6 +154,10 @@ uint32_t sizeFile(void* file, int64_t* out) {
         *out = LibInjectSize;
         return 0;
     }
+    if (file == &creport_file) {
+        *out = CreportSize;
+        return 0;
+    }
     size_t length = 0;
     fileBytes(file, &length);
     *out = length;
@@ -147,7 +165,8 @@ uint32_t sizeFile(void* file, int64_t* out) {
 }
 
 void releaseFile(void* file) {
-    if (file == &loader_file || file == &module_file || file == &libinject_file) return;
+    if (file == &loader_file || file == &module_file ||
+        file == &libinject_file || file == &creport_file) return;
     size_t length = 0;
     fileBytes(file, &length);
 }
@@ -185,7 +204,7 @@ uint32_t openDirectory(void* fs, CodeFsDirectoryOutput* out,
     if (fs == &native_fs) {
         assert(std::strcmp(path, "/") == 0);
         directory = &native_directory;
-        *directory = {native_files, 3, 0, true, false};
+        *directory = {donor_package ? donor_files : native_files, 3, 0, true, false};
     } else {
         assert(fs == &sd_fs);
         // Patches and mods are read only from kaiHEN's own SD folders.
@@ -362,6 +381,54 @@ void testAttachModule(const CodeFsFileMethods& file_methods,
     assert(findCodeFsViewEntry(workspace.view, workspace.view_count, "/subsdk0")->source ==
            CodeFsSource::Module);
     patch_folder_exists = false;
+}
+
+/// kaiHEN's creport: creport's view gets it as its rtld even without mods. A
+/// mod's own rtld takes its place, and a donor under creport's ID stays as it
+/// is.
+void testCreport(const CodeFsFileMethods& file_methods,
+                 const CodeFsDirectoryMethods& directory_methods) {
+    static CodeFsMountWorkspace workspace;
+    const auto prepare = [&](uint64_t program_id, uint32_t flags) {
+        std::memcpy(policy + 0x90, &program_id, sizeof(program_id));
+        return prepareCodeFsMount(&native_fs, &sd_fs, program_id, file_methods,
+                                  directory_methods, &workspace, flags).status;
+    };
+    loose_folder_exists = false;
+    patch_folder_exists = false;
+    package.clear();
+    policy[0xc] = 1;
+
+    assert(prepare(CreportProgramId, CodeFsModule_Creport) == CodeFsMountStatus::Ready);
+    assert(workspace.view_count == 4 && workspace.module_count == 1);
+    const auto* rtld = findCodeFsViewEntry(workspace.view, workspace.view_count, "/rtld");
+    assert(rtld && rtld->source == CodeFsSource::Module &&
+           rtld->source_index == 0 && rtld->size == CreportSize);
+    assert(std::strcmp(workspace.module_paths[0], CreportPath) == 0);
+
+    donor_package = true;
+    assert(prepare(CreportProgramId, CodeFsModule_Creport) == CodeFsMountStatus::NativeOnly);
+    assert(workspace.module_count == 0);
+    donor_package = false;
+
+    const CodeFsFileSpec mod_rtld[] = {{"rtld", 0x3000}};
+    loose_folder_exists = true;
+    loose_files = mod_rtld;
+    loose_file_count = 1;
+    assert(prepare(CreportProgramId, CodeFsModule_Creport) == CodeFsMountStatus::Ready);
+    assert(std::strcmp(observed_loose_path, "/kaihen/contents/0400000000000036/exefs") == 0);
+    rtld = findCodeFsViewEntry(workspace.view, workspace.view_count, "/rtld");
+    assert(rtld && rtld->source == CodeFsSource::Loose && workspace.module_count == 0);
+    loose_folder_exists = false;
+
+    // Without the setting or the file, creport keeps its native CodeFS, as
+    // every other program does.
+    assert(prepare(CreportProgramId, 0) == CodeFsMountStatus::NativeOnly);
+    assert(prepare(0x010000000000100dull, CodeFsModule_Creport) ==
+           CodeFsMountStatus::NativeOnly);
+    creport_exists = false;
+    assert(prepare(CreportProgramId, CodeFsModule_Creport) == CodeFsMountStatus::NativeOnly);
+    creport_exists = true;
 }
 
 } // namespace
@@ -592,4 +659,5 @@ int main() {
            CodeFsIdentityStatus::RequestedProgramMismatch);
 
     testAttachModule(file_methods, directory_methods, program_id);
+    testCreport(file_methods, directory_methods);
 }

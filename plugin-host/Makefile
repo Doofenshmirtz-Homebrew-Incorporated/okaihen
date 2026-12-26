@@ -8,7 +8,8 @@ PREFIX := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-
 OUT := build
 SOURCES := source/main.cpp source/host_api.cpp source/ipc_mux.cpp \
            source/nro_loader.cpp source/crash_guard.cpp
-OBJECTS := $(patsubst source/%.cpp,$(OUT)/%.o,$(SOURCES)) $(OUT)/sd_writer.o
+OBJECTS := $(patsubst source/%.cpp,$(OUT)/%.o,$(SOURCES)) $(OUT)/sd_writer.o \
+           $(OUT)/config.o $(OUT)/config_file.o
 
 ARCH := $(SWITCH2_CPU) -mtp=soft -fPIE
 CXXFLAGS := $(ARCH) -std=gnu++20 -O2 -Wall -Wextra -Werror \
@@ -31,6 +32,10 @@ $(OUT)/%.o: source/%.cpp | $(OUT)
 	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
 
 $(OUT)/sd_writer.o: ../common/sd_writer.cpp | $(OUT)
+	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
+
+# HEN's reader of /kaihen/config/kaihen.ini, for [log].
+$(OUT)/config.o $(OUT)/config_file.o: $(OUT)/%.o: ../hen/source/%.cpp | $(OUT)
 	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
 
 $(OUT)/plugin-host.elf: $(OBJECTS) $(OUT)/switch.specs ../libkaihen/build/libkaihen_plugin.a $(LIBOUNCE)/lib/libounce_core.a

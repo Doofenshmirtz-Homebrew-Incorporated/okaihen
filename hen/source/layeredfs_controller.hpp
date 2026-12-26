@@ -57,6 +57,9 @@ class LayeredFsController {
     void setCarry(const HenLayeredFsCarry& carry) { carry_ = carry; }
     /// True once LayeredFS is installed, switched off, or has failed.
     bool settled() const;
+    /// True when LayeredFS is Ready and its FS handoff broker hook is live
+    /// for multi-core plugins.
+    bool handoffReady() const;
     /// True when a HEN reload may take LayeredFS out of FS.
     bool canRemove() const { return canPause() && settled(); }
     /// Withdraws the last game's view, for a HEN reload. An application that

@@ -1,6 +1,6 @@
 # Guide: Migrating kaiHEN `.nso` Plugins to `.nro` (`plugin-host.nso`)
 
-> Give this guide directly to Claude (or any coding agent) when converting an existing kaiHEN `.nso` plugin (e.g. `ftpd`, `nupvfs`, `libinject-plugin`, `padbridge`) into a dynamically loaded `.nro` plugin hosted by `plugin-host.nso`.
+> Give this guide directly to Claude (or any coding agent) when converting an existing kaiHEN `.nso` plugin (e.g. `ftpd`, `nupvfs`, `libinject-plugin`) into a dynamically loaded `.nro` plugin hosted by `plugin-host.nso`.
 
 ---
 
@@ -48,7 +48,7 @@ Legacy kaiHEN plugins run as separate HOS `mig` processes (`/kaihen/plugins/<nam
 | **Threads** | **Helper provided** (`KaihenNroWorker` in `plugin_nro_support.h`) | Replace `threadCreate`/`threadStart`/`threadWaitForExit`/`threadClose` with **`KaihenNroWorker`** (or **`host->thread_create` / `host->thread_join`** directly). Every thread must exit cleanly when `shutdown()` signals stop. |
 | **SD Card Files (`fopen` / `FsFileSystem` / `fsdev`)** | **Helper provided** (`kaihenNroOpenSdCard` or `host->fs_*`) | Either call **`kaihenNroOpenSdCard(&sd)`** (opens a plugin-owned `FsFileSystem` from the host's FS root so `libounce`'s `fsFs*`/`fsFile*`/`fsDir*` work — close with `fsFsClose()` in `shutdown()`, never call `fsInitialize()`/`fsExit()`), or use **`host->fs_*`** directly with SD-root relative paths (`"/kaihen/..."`, NO `"sdmc:"` prefix). Note: `close(fd)` in `libkaihen_nro.a` is BSD socket `close`, NOT file `close`! |
 | **Settings Persistence** | **Helper provided** | Use `host->settings_read("name", buf, cap, &out_sz)` / `host->settings_write("name", buf, sz)` (reads/writes `/kaihen/config/<name>.cfg`). |
-| **Logging** | **Helper provided** | Use `host->log("name", "message")` (appends to `/kaihen/logs/plugin-host.log`) or `host->fs_*` for a dedicated `/kaihen/logs/<name>.log`. |
+| **Logging** | **Helper provided** | Use `host->log("name", "message")` (appends to `/kaihen/logs/plugin-host.log` while `[log] sd = 1` is set in `/kaihen/config/kaihen.ini`) or `host->fs_*` for a dedicated `/kaihen/logs/<name>.log`. |
 
 ---
 
@@ -205,11 +205,7 @@ $(OUT)/myplugin.nro: $(OUT)/myplugin.elf
    - Use `kaihenNroOpenSdCard(&sd)` so existing `fsFs*`/`fsFile*`/`fsDir*` directory listing and file I/O work without `fsInitialize()`.
    - Ensure `poll()` uses a short timeout and closes the listening socket + client sockets cleanly in `shutdown()`.
    - Expect slightly lower peak throughput than standalone `ftpd.nso` because buffers and network sessions are shared with other `.nro` plugins.
-3. **`padbridge` (Medium — USB:HS + `hid:sys`):**
-   - `usb:hs` and `hid:sys` open via shimmed `smGetService` (HEN's wildcard SM proxy); `plugin_nro_support` prevents `hid.o` from pulling `applet.o`/`env.o`.
-   - Use `KaihenNroWorker` (`host->thread_create`/`thread_join`) for the worker thread.
-   - Replace `/kaihen/padbridge.off` and `/kaihen/config/padbridge.cfg` checks with `host->fs_get_entry_type` / `host->settings_read`.
-4. **`nupvfs` (Careful — high-throughput VFS + large buffers):**
+3. **`nupvfs` (Careful — high-throughput VFS + large buffers):**
    - Call `host->heap_ensure_free(...)` before allocating large lookup caches and free everything in `shutdown()`.
    - Uses `PluginServiceHandlerEx` (`PluginServiceBuffers` with HIPC MapAlias send/recv buffers) — supported by `plugin-host`'s `IpcMux`.
    - **Incoming handles (`NupVfsCmd_GiveFsProcess`):** `IpcMux` closes incoming request handles (`PluginServiceBuffers` v1 does not pass request handles to plugins), so Load-inator cannot hand over the FS process handle via IPC. Ask HEN for the FS process handle directly instead (verify on-console when testing `nupvfs.nro`).
@@ -235,7 +231,7 @@ $(OUT)/myplugin.nro: $(OUT)/myplugin.elf
    ```
 3. **Console validation (only after user pushes):**
    - Place `<name>.nro` in `/kaihen/plugins/<name>.nro` (and `plugin-host.nso` in `/kaihen/plugins/plugin-host/plugin-host.nso`).
-   - Check `/kaihen/logs/plugin-host.log` shows `[<name>] boot load rc=0x0`.
+   - With `[log] sd = 1` in `/kaihen/config/kaihen.ini`, check that `/kaihen/logs/plugin-host.log` shows `[<name>] boot load rc=0x0`.
    - Confirm plugin appears in `ounce-hbmenu` → Settings → Plugins and responds to IPC.
    - Overwrite `/kaihen/plugins/<name>.nro` over FTP while running, trigger Restart via `henRunPluginAction`, confirm clean `shutdown` → `initialized` in `/kaihen/logs/plugin-host.log` with zero crash and zero reboot.
-   - If a crash occurs, inspect `/kaihen/logs/plugin-host-crash.log` (shows exact `module=<name> offset=0x...`) and remove `/kaihen/plugins/<name>.nro.crash` after fixing.
+   - If a crash occurs, inspect `/kaihen/logs/plugin-host-crash.log` (shows exact `module=<name> offset=0x...`) and copy the fixed `.nro` over the old one: `/kaihen/plugins/<name>.nro.crash` only blocks the build that crashed.

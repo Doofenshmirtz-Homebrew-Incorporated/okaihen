@@ -186,13 +186,26 @@ Such a game then has a view even without mods. HEN writes the setting and
 the games that override it into the resident's binding table before it
 turns forwarding on.
 
+With `[modules] creport` on, LayeredFS serves kaiHEN's creport
+(`sdmc:/kaihen/bin/creport/rtld`, `../creport/`) as `creport`'s `rtld`. An
+`rtld` from `creport`'s own `exefs/` or `exefs.nsp` takes precedence. A
+program that HEN starts under `creport`'s ID (`LaunchDonorProgram`) keeps its
+own code: HEN puts a `kaihen.donor` file in its package, and the view then
+leaves `rtld` out.
+
+A plugin with `"multicore": true` in its `toolbox.json` runs as a program that
+cannot register `mig:usr`, so it takes its handles from a one-slot broker
+inside FS (`handoff_broker.cpp`), a hook on `IFileSystemProxy::ProcessMessage`.
+HEN installs that hook only if such a plugin exists when HEN starts. The slot
+answers only HEN's process ID and the plugin's.
+
 The view is bound to that CodeFS object (`codefs_bindings`) until its final
 release. A package member is a window into `exefs.nsp`
 (`codefs_package_runtime.cpp`). An NSO with a matching IPS patch becomes a
 virtual uncompressed NSO, decompressed and patched as it is read
 (`codefs_ips_runtime.cpp`). LZ4 segments stream through a 64 KiB window.
 ZBIC segments, Zstandard with Nintendo's magic and entropy-table coding,
-stream through the ZBIC-enabled Zstandard that nup-loader ships, built
+stream through the ZBIC-enabled Zstandard in `zbic/` (nup-loader's copy), built
 decode-only (`codefs_zbic.c`). Its decoder needs about 2.5 MiB from FS's
 block allocator while the NSO is open (`NsoZbicDecoder`); when that fails,
 or a frame's window exceeds 2 MiB, the game gets its native NSO. HEN is not involved, so a change on SD applies

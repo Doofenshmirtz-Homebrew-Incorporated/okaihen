@@ -21,7 +21,8 @@ void testDefaults() {
     assert(config.modules_attach);
     assert(config.hbloader_override_button == KaihenButton_R);
     assert(!config.hbloader_override_inverted);
-    assert(!config.log_sd);
+    assert(config.modules_creport);
+    assert(!config.log_sd && !config.log_debug);
     assert(!problems.malformed_lines && !problems.invalid_values);
 }
 
@@ -86,6 +87,7 @@ void testModulesAndGames() {
     KaihenConfig config = parse(
         "[modules]\n"
         "attach = 1\n"
+        "creport = 0\n"
         "[game.0400486024dec000]\n"
         "attach = 0\n"
         "[game.0400F2C0115B6001]\n"
@@ -94,7 +96,7 @@ void testModulesAndGames() {
         "attach = 0\n",
         &problems);
     assert(config.modules_attach && config.game_count == 2);
-    assert(!config.modules_libinject && !config.modules_dropin);
+    assert(!config.modules_libinject && !config.modules_dropin && !config.modules_creport);
     assert(config.games[0].program_id == 0x0400486024dec000ull &&
            config.games[0].has_attach && !config.games[0].attach);
     assert(config.games[1].program_id == 0x0400f2c0115b6001ull &&
@@ -151,7 +153,11 @@ void testLogSection() {
         "[log]\n"
         "sd = 1\n",
         &problems);
-    assert(config.log_sd);
+    assert(config.log_sd && !config.log_debug);
+    assert(!problems.malformed_lines && !problems.invalid_values);
+
+    const KaihenConfig debug = parse("[log]\ndebug = 1\n", &problems);
+    assert(!debug.log_sd && debug.log_debug);
     assert(!problems.malformed_lines && !problems.invalid_values);
 }
 

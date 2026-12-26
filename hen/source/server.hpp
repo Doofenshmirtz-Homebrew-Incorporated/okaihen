@@ -148,12 +148,13 @@ class HenServer {
     void removeExitedPlugins();
 
     // Plugin actions
-    const PluginRecord* findPluginHost() const;
-    u32 pluginHostModuleCount() const;
-    bool pluginHostModuleName(u32 index, HenPluginName* out) const;
-    bool pluginHostModuleRunning(const HenPluginName& name, u64* out_pid) const;
+    PluginRecord* findPluginHost();
+    u32 pluginHostModuleCount();
+    bool pluginHostModuleName(u32 index, HenPluginName* out);
+    bool pluginHostModuleRunning(const HenPluginName& name, u64* out_pid);
     bool pluginHostHasNroFile(const char* name) const;
-    Result pluginHostRunAction(const HenPluginActionRequest& request);
+    Result beginHostedAction(const HenPluginActionRequest& request);
+    void finishHostedAction(const PluginLauncher::HostedAction& action);
     void findStartupPlugins();
     Result readPluginStatus(char* text, u64* out_size);
     void addPluginProcess(const HenPluginName& name, u64 process_id);
@@ -244,6 +245,10 @@ class HenServer {
     HenPluginActionRequest action_ = {};
     HenPluginActionStatus action_status_ = {};
     u64 action_deadline_ = 0;
+    /// plugin-host's plugins when the hosted action began, for the list
+    /// commands until it ends.
+    HenPluginName hosted_modules_[PLUGIN_HOST_MAX_MODULES] = {};
+    u32 hosted_module_count_ = 0;
     HenDonorLaunchRequest donor_request_ = {};
     HenDonorLaunchStatus donor_status_ = {};
     bool donor_waiting_ = false;
@@ -255,6 +260,8 @@ class HenServer {
     u32 last_erpt_game_exits_ = 0;
     u32 last_erpt_overlay_exits_ = 0;
     bool auto_erpt_boot_triggered_ = false;
+    /// When to look for the report of a plugin that has exited, or zero.
+    u64 erpt_check_at_ = 0;
     RoReloader::Outcome ro_outcome_ = {};
     HenReloadStatus reload_status_ = {};
     u64 reload_next_check_ = 0;
@@ -278,8 +285,12 @@ class HenServer {
     u64 takeover_deadline_ = 0;
     /// The old HEN left nothing in FS that its RO still has to undo.
     bool takeover_clean_ = false;
-    /// The plugins to start after a reload, or null.
-    HenPluginName* reload_plugins_ = nullptr;
+    struct QueuedPlugin {
+        HenPluginName name = {};
+        bool multicore = false;
+    };
+    /// The plugins to start after a reload or at boot, or null.
+    QueuedPlugin* reload_plugins_ = nullptr;
     /// Why /kaihen/plugins could not be read, or zero.
     Result reload_list_result_ = 0;
     u32 reload_plugin_count_ = 0;
@@ -290,6 +301,8 @@ class HenServer {
     /// is over, and reload_plugins_ then holds them (boot_plugins_listed_).
     bool boot_plugins_taken_ = false;
     bool boot_plugins_listed_ = false;
+    /// How long boot waits for LayeredFS before starting a multi-core plugin.
+    u64 boot_layeredfs_deadline_ = 0;
     /// plugin-status.txt's text, built as the plugins are started.
     char* boot_status_ = nullptr;
     size_t boot_status_size_ = 0;

@@ -155,9 +155,10 @@ extern "C" void layeredfsObserveCodeFsMount(
     const bool homebrew = is_app &&
         __atomic_load_n(&layeredfsCodeFsBindings->homebrew_program_id,
                         __ATOMIC_ACQUIRE) == requested_program_id;
-    const uint32_t module_flags = is_app
-        ? codeFsModuleFlags(layeredfsCodeFsBindings, requested_program_id)
-        : 0u;
+    // A system program gets no game module, only creport kaiHEN's creport.
+    uint32_t module_flags = codeFsModuleFlags(layeredfsCodeFsBindings,
+                                              requested_program_id);
+    if (!is_app) module_flags &= CodeFsModule_Creport;
     const CodeFsMountResult prepared = homebrew
         ? prepareCodeFsHomebrewMount(filesystem, layeredfsSdFilesystem,
                                      requested_program_id, fileMethods(),

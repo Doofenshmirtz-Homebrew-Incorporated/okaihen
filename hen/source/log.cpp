@@ -13,8 +13,8 @@ namespace {
 
 constexpr size_t PendingSize = 0x4000;
 constexpr size_t ThreadStackSize = 0x8000;
-/// A log larger than this when HEN first writes to it is started afresh, so
-/// that it cannot grow without bound over many boots.
+/// A log larger than this is started afresh, so that it cannot grow without
+/// bound, within one boot or over many.
 constexpr u64 MaxLogSize = 0x100000;
 constexpr char LogPath[] = "/kaihen/hen-log.txt";
 
@@ -22,7 +22,7 @@ char g_pending[PendingSize] = {};
 size_t g_pending_length = 0;
 Mutex g_mutex;
 Handle g_filesystem_root = INVALID_HANDLE;
-bool g_sd = false;
+hen::LogLevel g_level = hen::LogLevel::Off;
 bool g_sd_thread_started = false;
 bool g_ready = false;
 bool g_time_ready = false;
@@ -49,10 +49,9 @@ void appendLocked(const char* text, size_t length) {
 /// thread takes a snapshot, writes it, flushes, commits and closes the file.
 /// It never touches the network, so a dead link cannot block HEN.
 void sdThread(void*) {
-    bool first_write = true;
     for (;;) {
         svcSleepThread(2000000000ull);
-        if (!g_sd || g_filesystem_root == INVALID_HANDLE)
+        if (g_level == hen::LogLevel::Off || g_filesystem_root == INVALID_HANDLE)
             continue;
 
         char chunk[PendingSize];
@@ -69,10 +68,8 @@ void sdThread(void*) {
 
         SdAppendFile file;
         Result rc = file.open(g_filesystem_root, LogPath, false);
-        if (R_SUCCEEDED(rc) && first_write && file.size() > MaxLogSize)
+        if (R_SUCCEEDED(rc) && file.size() > MaxLogSize)
             rc = file.open(g_filesystem_root, LogPath, true);
-        if (R_SUCCEEDED(rc))
-            first_write = false;
         if (R_SUCCEEDED(rc))
             rc = file.write(chunk, length);
         if (R_SUCCEEDED(rc))
@@ -92,46 +89,13 @@ void sdThread(void*) {
     }
 }
 
-} // namespace
-
-namespace hen {
-
-void logConfigure(Handle filesystem_root, bool sd) {
-    g_sd = sd;
-    if (g_filesystem_root == INVALID_HANDLE && filesystem_root != INVALID_HANDLE) {
-        g_filesystem_root = filesystem_root;
-        mutexInit(&g_mutex);
-        g_ready = true;
-        // time:u only for the log's timestamps, so only while it is on
-        g_time_ready = sd && R_SUCCEEDED(timeInitialize());
-        if (sd && !g_time_ready)
-            hen::logWrite("time:u unavailable; timestamps use the boot tick");
-    }
-
-    if (g_sd && !g_sd_thread_started) {
-        g_sd_thread_started = true;
-        const Result create = threadCreate(&g_sd_thread, sdThread, nullptr,
-            g_sd_thread_stack, sizeof(g_sd_thread_stack), 0x2C, -2);
-        const Result start = R_SUCCEEDED(create) ? threadStart(&g_sd_thread) : create;
-        if (R_FAILED(create) || R_FAILED(start)) {
-            g_sd_thread_started = false;
-            hen::logWrite("log-sd thread create=0x%08x start=0x%08x",
-                          static_cast<unsigned>(create), static_cast<unsigned>(start));
-        }
-    }
-}
-
-void logWrite(const char* format, ...) {
-    // Nothing is kept while the log is off ([log] sd = 0, the default).
-    if (!g_ready || !g_sd)
-        return;
+void writeLine(const char* format, va_list args) {
     char line[256] = {};
-    va_list args;
-    va_start(args, format);
-    const int length = std::vsnprintf(line, sizeof(line), format, args);
-    va_end(args);
+    int length = std::vsnprintf(line, sizeof(line), format, args);
     if (length <= 0)
         return;
+    if (length >= static_cast<int>(sizeof(line)))
+        length = sizeof(line) - 1;
 
     mutexLock(&g_mutex);
     char entry[300] = {};
@@ -162,6 +126,55 @@ void logWrite(const char* format, ...) {
     appendLocked(line, static_cast<size_t>(length));
     appendLocked("\n", 1);
     mutexUnlock(&g_mutex);
+}
+
+} // namespace
+
+namespace hen {
+
+void logConfigure(Handle filesystem_root, LogLevel level) {
+    const bool sd = level != LogLevel::Off;
+    g_level = level;
+    if (g_filesystem_root == INVALID_HANDLE && filesystem_root != INVALID_HANDLE) {
+        g_filesystem_root = filesystem_root;
+        mutexInit(&g_mutex);
+        g_ready = true;
+        // time:u only for the log's timestamps, so only while it is on
+        g_time_ready = sd && R_SUCCEEDED(timeInitialize());
+        if (sd && !g_time_ready)
+            hen::logWrite("time:u unavailable; timestamps use the boot tick");
+    }
+
+    if (sd && !g_sd_thread_started) {
+        g_sd_thread_started = true;
+        const Result create = threadCreate(&g_sd_thread, sdThread, nullptr,
+            g_sd_thread_stack, sizeof(g_sd_thread_stack), 0x2C, -2);
+        const Result start = R_SUCCEEDED(create) ? threadStart(&g_sd_thread) : create;
+        if (R_FAILED(create) || R_FAILED(start)) {
+            g_sd_thread_started = false;
+            hen::logWrite("log-sd thread create=0x%08x start=0x%08x",
+                          static_cast<unsigned>(create), static_cast<unsigned>(start));
+        }
+    }
+}
+
+void logWrite(const char* format, ...) {
+    // Nothing is kept while the log is off, the default.
+    if (!g_ready || g_level == LogLevel::Off)
+        return;
+    va_list args;
+    va_start(args, format);
+    writeLine(format, args);
+    va_end(args);
+}
+
+void logDebug(const char* format, ...) {
+    if (!g_ready || g_level != LogLevel::Debug)
+        return;
+    va_list args;
+    va_start(args, format);
+    writeLine(format, args);
+    va_end(args);
 }
 
 } // namespace hen

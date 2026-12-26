@@ -72,6 +72,9 @@ struct KaihenConfig {
     /// [modules] dropin: whether LayeredFS auto-injects /kaihen/modules/*.nso
     /// into 64-bit games. Can be overridden per [game.<program ID>].
     bool modules_dropin = false;
+    /// [modules] creport: whether LayeredFS serves kaiHEN's creport as the
+    /// system creport's rtld.
+    bool modules_creport = true;
     KaihenGameSettings games[KaihenMaxGameSections] = {};
     size_t game_count = 0;
     /// [hbloader] override_key: the button that, held at a game's launch,
@@ -79,8 +82,11 @@ struct KaihenConfig {
     u64 hbloader_override_button = KaihenButton_R;
     /// True when override_key had a leading '!' (open hbmenu unless button is held).
     bool hbloader_override_inverted = false;
-    /// [log] sd: append HEN's log to /kaihen/hen-log.txt every two seconds.
+    /// [log] sd: append HEN's events to /kaihen/hen-log.txt every two seconds,
+    /// and plugin-host's and its plugins' to /kaihen/logs/plugin-host.log.
     bool log_sd = false;
+    /// [log] debug: like sd, and also log every control request.
+    bool log_debug = false;
 };
 
 /// What parseKaihenConfig found that it did not use.

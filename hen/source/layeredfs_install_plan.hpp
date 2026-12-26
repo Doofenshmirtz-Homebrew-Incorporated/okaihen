@@ -106,6 +106,9 @@ class LayeredFsInstallation {
         if (files) *files = last_busy_files_;
     }
     bool forwardingActive() const;
+    bool handoffReady() const;
+    /// Has activateForwarding() also install the handoff broker's hook.
+    void requestHandoff() { wants_handoff_ = true; }
     bool memoryChannelSafe() const;
     /// True once a failed publication or retirement stopped new views.
     bool publicationDisabled() const { return publication_disabled_; }
@@ -170,12 +173,15 @@ class LayeredFsInstallation {
     LayeredFs::MappedHooks mapped_hooks_ = {};
     LayeredFs::OpenHooks open_hooks_ = {};
     LayeredFs::CodeFsHooks codefs_hooks_ = {};
+    LayeredFs::HandoffHook handoff_hook_ = {};
     FsFileSystem sd_ = {};
     /// The tables of the embedded tail and built-in resident images.
     LayeredFs::ResidentImage tail_image_;
     LayeredFs::ResidentImage builtin_image_;
     Service* ro_ = nullptr;
     Handle fs_process_ = INVALID_HANDLE;
+    Handle fs_root_ = INVALID_HANDLE;
+    u64 hen_process_id_ = 0;
     u64 domain_table_ = 0;
     /// The heap region that an earlier HEN left in FS, if any.
     HenLayeredFsCarry carry_ = {};
@@ -196,6 +202,8 @@ class LayeredFsInstallation {
     bool mapped_ = false;
     bool mapped_verified_ = false;
     bool forwarding_active_ = false;
+    bool wants_handoff_ = false;
+    bool handoff_active_ = false;
     bool memory_channel_safe_ = true;
     u32 last_busy_slots_ = 0;
     u32 last_busy_dirs_ = 0;

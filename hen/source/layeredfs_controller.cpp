@@ -9,6 +9,7 @@
 #include "layeredfs_snapshot.hpp"
 #include "layeredfs_view_prep.hpp"
 #include "layeredfs_program_context.hpp"
+#include "../../common/plugin_folder.hpp"
 #include "../../common/result.hpp"
 #include "../../common/ro_dmnt.h"
 #include "../../layeredfs/program_id.hpp"
@@ -85,6 +86,7 @@ void LayeredFsController::setConfig(const KaihenConfig& config) {
     if (config.modules_attach)    global_flags |= LayeredFs::CodeFsModule_Attach;
     if (config.modules_libinject) global_flags |= LayeredFs::CodeFsModule_LibInject;
     if (config.modules_dropin)    global_flags |= LayeredFs::CodeFsModule_DropIn;
+    if (config.modules_creport)   global_flags |= LayeredFs::CodeFsModule_Creport;
     module_settings_.attach = global_flags;
     static_assert(KaihenMaxGameSections <= LayeredFs::CodeFsModuleOverrideCapacity);
     for (size_t index = 0; index < config.game_count; index++) {
@@ -193,6 +195,11 @@ bool LayeredFsController::settled() const {
         status_.phase == HenLayeredFsPhase_Unsafe ||
         status_.phase == HenLayeredFsPhase_Disabled ||
         R_FAILED(status_.result);
+}
+
+bool LayeredFsController::handoffReady() const {
+    return status_.phase == HenLayeredFsPhase_Ready && installation_ &&
+        installation_->handoffReady();
 }
 
 void LayeredFsController::retireViews() {
@@ -600,6 +607,9 @@ Result LayeredFsController::prepareInstallation() {
     installation_ = new (std::nothrow) LayeredFsInstallation;
     if (!installation_)
         return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+
+    // FS gets the broker's hook only when a plugin needs it.
+    if (ounce::hasMulticorePlugin(fs_root_)) installation_->requestHandoff();
 
     Handle ro_handle = INVALID_HANDLE;
     R_TRY(sm_proxy_.openService("ro:dmnt", &ro_handle));

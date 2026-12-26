@@ -107,18 +107,24 @@ PluginFolder inspectFolder(FsFileSystem* sd, const char* name) {
         folder.state = PluginFolderState_BadExecutable;
         return folder;
     }
-    const PluginToolbox toolbox = readToolbox(sd, name);
+    const PluginToolbox toolbox = readPluginToolbox(sd, name);
     folder.load_priority = toolbox.load_priority;
     if (samePluginName(name, "plugin-host") &&
         folder.load_priority == PluginToolbox{}.load_priority) {
         folder.load_priority = -1000;
     }
+    folder.multicore = toolbox.multicore;
     folder.state = hasManualFlag(sd, name) ? PluginFolderState_Manual
                                            : PluginFolderState_Start;
     return folder;
 }
 
 } // namespace
+
+/// Reads /kaihen/plugins/<name>/toolbox.json, or returns the defaults.
+PluginToolbox readPluginToolbox(FsFileSystem* sd, const char* name) {
+    return readToolbox(sd, name);
+}
 
 Result openPluginSdCard(Handle fs_root, FsFileSystem* out) {
     Service root = {};
@@ -224,6 +230,25 @@ Result listPluginFolders(FsFileSystem* sd, PluginFolder* list, u32 capacity, u32
     }
     fsDirClose(&directory);
     return rc;
+}
+
+bool hasMulticorePlugin(Handle fs_root) {
+    FsFileSystem sd = {};
+    if (R_FAILED(openPluginSdCard(fs_root, &sd)))
+        return false;
+    bool found = false;
+    FsDir directory = {};
+    if (R_SUCCEEDED(fsFsOpenDirectory(&sd, PluginRoot, FsDirOpenMode_ReadDirs, &directory))) {
+        FsDirectoryEntry entry = {};
+        s64 read = 0;
+        while (!found && R_SUCCEEDED(fsDirRead(&directory, &read, 1, &entry)) && read == 1) {
+            found = entry.type == FsDirEntryType_Dir && !isHiddenPluginEntry(entry.name) &&
+                readPluginToolbox(&sd, entry.name).multicore;
+        }
+        fsDirClose(&directory);
+    }
+    fsFsClose(&sd);
+    return found;
 }
 
 } // namespace ounce

@@ -214,13 +214,11 @@ bool isDropInModuleName(const char* name) {
            (c3 == 'o' || c3 == 'O');
 }
 
-/// Appends one module path into workspace->module_paths and registers it in
-/// the next free subsdk slot of the ExeFS view.
-bool appendExtraModule(CodeFsMountWorkspace* workspace, size_t* view_count,
-                       const char* dir_prefix, const char* name_or_full,
-                       uint64_t size) {
-    if (workspace->module_count >= CodeFsMaxExtraModules || size == 0)
-        return false;
+/// Writes the SD path of the next shipped module into workspace->module_paths.
+/// The caller counts it in module_count once the view has its entry.
+bool setNextModulePath(CodeFsMountWorkspace* workspace, const char* dir_prefix,
+                       const char* name_or_full) {
+    if (workspace->module_count >= CodeFsMaxExtraModules) return false;
     char* dst = workspace->module_paths[workspace->module_count];
     size_t pos = 0;
     if (dir_prefix) {
@@ -235,13 +233,48 @@ bool appendExtraModule(CodeFsMountWorkspace* workspace, size_t* view_count,
         dst[pos++] = name_or_full[i];
     }
     dst[pos] = '\0';
+    return true;
+}
+
+/// Appends one module path into workspace->module_paths and registers it in
+/// the next free subsdk slot of the ExeFS view.
+bool appendExtraModule(CodeFsMountWorkspace* workspace, size_t* view_count,
+                       const char* dir_prefix, const char* name_or_full,
+                       uint64_t size) {
+    if (size == 0 || !setNextModulePath(workspace, dir_prefix, name_or_full))
+        return false;
     if (!addCodeFsModule(workspace->view, CodeFsMaxFiles, view_count, size,
                          static_cast<uint32_t>(workspace->module_count))) {
-        dst[0] = '\0';
+        workspace->module_paths[workspace->module_count][0] = '\0';
         return false;
     }
     workspace->module_count++;
     return true;
+}
+
+/// Serves kaiHEN's creport as the view's rtld, unless the view has one.
+void appendCreport(CodeFsMountWorkspace* workspace, size_t* view_count,
+                   uint64_t size) {
+    if (*view_count >= CodeFsMaxFiles ||
+        findCodeFsViewEntry(workspace->view, *view_count, "/rtld") ||
+        !setNextModulePath(workspace, nullptr, CreportPath))
+        return;
+    CodeFsViewEntry& entry = workspace->view[(*view_count)++];
+    constexpr char Name[] = "rtld";
+    for (size_t i = 0; i < sizeof(Name); i++) entry.name[i] = Name[i];
+    entry.size = size;
+    entry.source = CodeFsSource::Module;
+    entry.source_index = static_cast<uint32_t>(workspace->module_count++);
+}
+
+/// Whether the mounted code is a donor package that HEN wrote.
+bool hasDonorMarker(const CodeFsScannedFile* files, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        size_t p = 0;
+        while (files[i].name[p] && files[i].name[p] == DonorMarkerName[p]) p++;
+        if (!files[i].name[p] && !DonorMarkerName[p]) return true;
+    }
+    return false;
 }
 
 /// True when the title's loose exefs already carries a subsdk9 of identical
@@ -426,7 +459,14 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
         }
     }
 
-    if (!has_mods && !want_attach && !want_libinject && !want_dropin) {
+    uint64_t creport_size = 0;
+    bool want_creport =
+        (module_flags & CodeFsModule_Creport) != 0 &&
+        requested_program_id == CreportProgramId &&
+        sdFileSize(sd_filesystem, file_methods, CreportPath, &creport_size);
+
+    if (!has_mods && !want_attach && !want_libinject && !want_dropin &&
+        !want_creport) {
         return {CodeFsMountStatus::NativeOnly,
                 CodeFsIdentityStatus::NotChecked, loose_scan,
                 CodeFsViewResult::InvalidInput};
@@ -454,6 +494,9 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
         return {CodeFsMountStatus::NativeOnly, identity.status, native_scan,
                 CodeFsViewResult::InvalidInput};
     }
+
+    if (hasDonorMarker(workspace->native_files, native_count))
+        want_creport = false;
 
     workspace->loose_count = loose_count;
     workspace->package_count = workspace->has_package ? package_count : 0;
@@ -499,6 +542,7 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
                                   f.name, f.size);
             }
         }
+        if (want_creport) appendCreport(workspace, &view_count, creport_size);
     }
 
     if (workspace->module_count == 0 && !has_mods) {

@@ -15,8 +15,8 @@ namespace {
 
 /// The service space that HEN registers mig:usr in.
 constexpr u32 MigrationServiceSpace = 1;
-/// How long the loop sleeps when no request is waiting.
-constexpr u64 IdleSleepNs = 1000000;
+/// How often the loop does its own work. It waits for requests in between.
+constexpr u64 StepPeriodNs = 1000000;
 /// How long a plugin action waits for a game launch or the installation of
 /// LayeredFS to finish.
 constexpr u64 ActionWaitNs = 10000000000;
@@ -43,6 +43,13 @@ constexpr char ReloadFilePath[] = "/kaihen/hen-reload.txt";
 constexpr char PluginStatusPath[] = "/kaihen/plugin-status.txt";
 /// How long HEN must stay healthy before clearing the plugin boot guard.
 constexpr u64 BootGuardGraceNs = 10000000000ULL;
+/// How long after a plugin's exit its crash report is looked for.
+constexpr u64 CrashReportNs = 5000000000ULL;
+
+hen::LogLevel logLevel(const KaihenConfig& config) {
+    if (config.log_debug) return hen::LogLevel::Debug;
+    return config.log_sd ? hen::LogLevel::Events : hen::LogLevel::Off;
+}
 
 /// Hidden names are rejected: they are never plugin folders.
 bool validPluginName(const HenPluginName& name) {
@@ -125,17 +132,27 @@ Result HenServer::initialize() {
 //-----------------------------------------------------------------------------
 
 Result HenServer::run() {
+    u64 next_step = 0;
     for (;;) {
+        // Checked before each request too, so that a program that sends one
+        // after the other does not hold up HEN's own work.
+        u64 now = armGetSystemTick();
+        if (now >= next_step) {
+            stepBetweenRequests();
+            now = armGetSystemTick();
+            next_step = now + armNsToTicks(StepPeriodNs);
+        }
+
         WaitList waits;
         collectWaits(waits);
 
         std::memset(armGetTls(), 0, ounce::MessageSize);
         s32 index = -1;
         const Result rc = svcReplyAndReceive(&index, waits.handles, waits.count,
-                                             INVALID_HANDLE, 0);
+                                             INVALID_HANDLE, armTicksToNs(next_step - now));
         if (index < 0 || index >= waits.count) {
             if (rc == KERNELRESULT(TimedOut)) {
-                stepBetweenRequests();
+                // Only once no request is left waiting.
                 if (exit_requested_) {
                     return 0;
                 }
@@ -205,12 +222,10 @@ void HenServer::stepBetweenRequests() {
     stepReload();
     if (ro_reloader_.busy() || roLost()) {
         stepRoReload();
-        svcSleepThread(IdleSleepNs);
         return;
     }
     if (old_hen_process_ || reloader_.busy() || exit_requested_) {
         stepTakeover();
-        svcSleepThread(IdleSleepNs);
         return;
     }
     if (!startup_plugins_found_ && game_.started() && !game_.holdsLoader() &&
@@ -253,9 +268,12 @@ void HenServer::stepBetweenRequests() {
         last_erpt_overlay_exits_ = overlay_exits;
         auto_erpt_.triggerCheck();
     }
+    if (erpt_check_at_ && armGetSystemTick() >= erpt_check_at_) {
+        erpt_check_at_ = 0;
+        auto_erpt_.triggerCheck();
+    }
     auto_erpt_.step();
     stepLaunchNotifications();
-    svcSleepThread(IdleSleepNs);
 }
 
 void HenServer::acceptSession(Handle port) {
@@ -397,14 +415,14 @@ HenServer::CommandReply HenServer::serveRequest(const ReceivedRequest& request,
             reply.result = 0;
             reply.setData(status_);
         }
-        hen::logWrite("control status request");
+        hen::logDebug("control status request");
         return reply;
     case HenControlCommand_GetGameStatus:
         if (!request.num_copy_handles) {
             reply.result = 0;
             reply.setData(game_.status());
         }
-        hen::logWrite("control game-status request");
+        hen::logDebug("control game-status request");
         return reply;
     case HenControlCommand_GetApplicationLaunchStatus:
         if (!request.num_copy_handles) {
@@ -429,7 +447,7 @@ void HenServer::serveControlCommand(const ReceivedRequest& request, CommandReply
     const u32 copies = request.num_copy_handles;
     const Handle* handles = request.copy_handles;
 
-    hen::logWrite("control cmd=%u copies=%u data=%u",
+    hen::logDebug("control cmd=%u copies=%u data=%u",
                   static_cast<unsigned>(request.command_id),
                   static_cast<unsigned>(copies),
                   static_cast<unsigned>(request.data_size));
@@ -557,7 +575,7 @@ void HenServer::serveControlCommand(const ReceivedRequest& request, CommandReply
         reply.result = KAIHEN_RESULT_UNKNOWN_COMMAND;
         break;
     }
-    hen::logWrite("control cmd=%u result=0x%08x",
+    hen::logDebug("control cmd=%u result=0x%08x",
                   static_cast<unsigned>(request.command_id),
                   static_cast<unsigned>(reply.result));
 }
@@ -904,7 +922,7 @@ Result HenServer::adoptFilesystemRoot(Handle copied_root) {
     KaihenConfigProblems problems;
     if (R_FAILED(loadKaihenConfig(fs_root_, &config_, &problems)))
         config_ = KaihenConfig{};
-    hen::logConfigure(copied_root, config_.log_sd);
+    hen::logConfigure(copied_root, logLevel(config_));
     hen::logWrite("hen fs-root 0x%x", static_cast<unsigned>(copied_root));
     layeredfs_.setConfig(config_);
     game_.setOverrideButton(config_.hbloader_override_button,
@@ -926,7 +944,7 @@ Result HenServer::reloadConfig(HenConfigReloadResult* out) {
         return rc;
     }
     config_ = fresh;
-    hen::logConfigure(fs_root_, config_.log_sd);
+    hen::logConfigure(fs_root_, logLevel(config_));
     game_.setOverrideButton(config_.hbloader_override_button,
                             config_.hbloader_override_inverted);
     rc = layeredfs_.reloadConfig(config_);
@@ -1066,6 +1084,10 @@ Result HenServer::openPlugin(const HenPluginName& name, Handle* out_session) {
         if (!ounce::samePluginName(plugins_[index].name.name, name.name)) {
             continue;
         }
+        // plugin-host's, which a hosted action is using.
+        if (plugins_[index].control_session == INVALID_HANDLE) {
+            return KAIHEN_RESULT_PLUGIN_BUSY;
+        }
         Service control = {};
         serviceCreate(&control, plugins_[index].control_session);
         control.own_handle = false;
@@ -1097,6 +1119,14 @@ Result HenServer::openPlugin(const HenPluginName& name, Handle* out_session) {
         }
         return rc;
     }
+    if (const PluginLauncher::HostedAction* action = launcher_.hostedAction()) {
+        // plugin-host answers once the action ends. Waiting for that here
+        // would hang both when the action's plugin is waiting for HEN.
+        return pluginHostModuleRunning(name, nullptr) ||
+                       !std::strcmp(name.name, action->request.name.name)
+                   ? KAIHEN_RESULT_PLUGIN_BUSY
+                   : MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    }
     // Check dynamically hosted .nro modules via plugin-host.nso.
     if (const PluginRecord* host = findPluginHost()) {
         Service control = {};
@@ -1109,7 +1139,8 @@ Result HenServer::openPlugin(const HenPluginName& name, Handle* out_session) {
     return MAKERESULT(Module_Libnx, LibnxError_NotFound);
 }
 
-const HenServer::PluginRecord* HenServer::findPluginHost() const {
+/// Null as well while a reload or a hosted action uses its control session.
+HenServer::PluginRecord* HenServer::findPluginHost() {
     if (reloader_.busy()) return nullptr;
     for (u32 i = 0; i < plugin_count_; i++) {
         if (ounce::samePluginName(plugins_[i].name.name, HEN_PLUGIN_HOST_NAME) &&
@@ -1120,7 +1151,8 @@ const HenServer::PluginRecord* HenServer::findPluginHost() const {
     return nullptr;
 }
 
-u32 HenServer::pluginHostModuleCount() const {
+u32 HenServer::pluginHostModuleCount() {
+    if (launcher_.hostedAction()) return hosted_module_count_;
     const PluginRecord* host = findPluginHost();
     if (!host) return 0;
     Service control = {};
@@ -1132,7 +1164,12 @@ u32 HenServer::pluginHostModuleCount() const {
     return count > PLUGIN_HOST_MAX_MODULES ? PLUGIN_HOST_MAX_MODULES : count;
 }
 
-bool HenServer::pluginHostModuleName(u32 index, HenPluginName* out) const {
+bool HenServer::pluginHostModuleName(u32 index, HenPluginName* out) {
+    if (launcher_.hostedAction()) {
+        if (!out || index >= hosted_module_count_) return false;
+        *out = hosted_modules_[index];
+        return true;
+    }
     const PluginRecord* host = findPluginHost();
     if (!host || !out) return false;
     Service control = {};
@@ -1142,7 +1179,18 @@ bool HenServer::pluginHostModuleName(u32 index, HenPluginName* out) const {
     return R_SUCCEEDED(serviceDispatchInOut(&control, PluginHostCmd_GetModuleName, index, *out));
 }
 
-bool HenServer::pluginHostModuleRunning(const HenPluginName& name, u64* out_pid) const {
+bool HenServer::pluginHostModuleRunning(const HenPluginName& name, u64* out_pid) {
+    if (const PluginLauncher::HostedAction* action = launcher_.hostedAction()) {
+        // The action's own plugin is neither up nor gone until it ends.
+        if (!std::strcmp(name.name, action->request.name.name)) return false;
+        for (u32 index = 0; index < hosted_module_count_; index++) {
+            if (!std::strcmp(name.name, hosted_modules_[index].name)) {
+                if (out_pid) *out_pid = action->host_process;
+                return true;
+            }
+        }
+        return false;
+    }
     const PluginRecord* host = findPluginHost();
     if (!host) return false;
     Service control = {};
@@ -1173,33 +1221,46 @@ bool HenServer::pluginHostHasNroFile(const char* name) const {
     return found;
 }
 
-Result HenServer::pluginHostRunAction(const HenPluginActionRequest& request) {
-    const PluginRecord* host = findPluginHost();
+/// Lends plugin-host's control session to the launcher until the action ends.
+Result HenServer::beginHostedAction(const HenPluginActionRequest& request) {
+    PluginRecord* host = findPluginHost();
     if (!host) return MAKERESULT(Module_Libnx, LibnxError_NotFound);
-    Service control = {};
-    serviceCreate(&control, host->control_session);
-    control.own_handle = false;
+    // What the list commands answer meanwhile.
+    HenPluginName modules[PLUGIN_HOST_MAX_MODULES] = {};
+    u32 count = 0;
+    const u32 running = pluginHostModuleCount();
+    while (count < running && pluginHostModuleName(count, &modules[count])) count++;
 
-    u32 cmd = PluginHostCmd_ReloadModule;
-    HenPluginOutcome ok_outcome = HenPluginOutcome_Published;
-    if (request.action == HenPluginAction_Start) {
-        cmd = PluginHostCmd_LoadModule;
-    } else if (request.action == HenPluginAction_Stop ||
-               request.action == HenPluginAction_ForceStop) {
-        cmd = PluginHostCmd_UnloadModule;
-        ok_outcome = HenPluginOutcome_Stopped;
-    }
-
-    const Result rc = serviceDispatchIn(&control, cmd, request.name);
+    R_TRY(launcher_.beginHosted(request, host->process_id, host->control_session));
+    host->control_session = INVALID_HANDLE;
+    std::memcpy(hosted_modules_, modules, sizeof(modules));
+    hosted_module_count_ = count;
     action_status_ = {};
-    action_status_.phase = HenPluginActionPhase_Finished;
-    action_status_.stage = HenPluginStage_Done;
-    action_status_.result = rc;
-    action_status_.outcome = R_SUCCEEDED(rc) ? ok_outcome : HenPluginOutcome_None;
-    action_status_.process_id = R_SUCCEEDED(rc) && ok_outcome != HenPluginOutcome_Stopped
-                                    ? host->process_id
-                                    : 0;
+    action_status_.phase = HenPluginActionPhase_Running;
     return 0;
+}
+
+void HenServer::finishHostedAction(const PluginLauncher::HostedAction& action) {
+    Handle control = action.host_control;
+    for (u32 index = 0; index < plugin_count_; index++) {
+        if (plugins_[index].process_id == action.host_process &&
+            plugins_[index].control_session == INVALID_HANDLE) {
+            plugins_[index].control_session = control;
+            control = INVALID_HANDLE;
+            break;
+        }
+    }
+    // plugin-host exited meanwhile and is no longer listed.
+    ounce::closeHandle(&control);
+
+    const bool starts = PluginLauncher::startsPlugin(action.request.action);
+    action_status_.phase = HenPluginActionPhase_Finished;
+    action_status_.stage = launcher_.stage();
+    action_status_.result = action.result;
+    if (R_SUCCEEDED(action.result)) {
+        action_status_.outcome = starts ? HenPluginOutcome_Published : HenPluginOutcome_Stopped;
+        action_status_.process_id = starts ? action.host_process : 0;
+    }
 }
 
 void HenServer::postOverlayToast(const char* title, const char* body,
@@ -1296,6 +1357,9 @@ void HenServer::removeExitedPlugins() {
         const PluginProcess process = processes_[index - 1];
         if (process.process_id && !game_.processExists(process.process_id)) {
             removePluginProcess(process.name);
+            // It may have crashed. creport ends a plugin before it files
+            // the report.
+            erpt_check_at_ = armGetSystemTick() + armNsToTicks(CrashReportNs);
         }
     }
 }
@@ -1432,10 +1496,11 @@ Result HenServer::requestPluginAction(const HenPluginActionRequest& request) {
     removeExitedPlugins();
     // Instant .nro lifecycle via plugin-host.nso (zero Loader gate / .nsp cost).
     if (!ounce::samePluginName(request.name.name, HEN_PLUGIN_HOST_NAME) &&
-        findPluginHost() &&
+        // While its .nso runs, the action is for that one.
+        !findPluginProcess(request.name) && findPluginHost() &&
         (pluginHostModuleRunning(request.name, nullptr) ||
          pluginHostHasNroFile(request.name.name))) {
-        return pluginHostRunAction(request);
+        return beginHostedAction(request);
     }
     const PluginProcess* process = findPluginProcess(request.name);
     if (process && !process->process_id) {
@@ -1476,6 +1541,11 @@ void HenServer::stepPluginAction() {
         finishPluginAction(outcome);
         return;
     }
+    PluginLauncher::HostedAction hosted;
+    if (launcher_.takeHostedAction(&hosted)) {
+        finishHostedAction(hosted);
+        return;
+    }
     if (action_status_.phase != HenPluginActionPhase_Waiting) {
         return;
     }
@@ -1496,6 +1566,7 @@ void HenServer::beginPluginAction() {
     request.name = action_.name;
     request.action = static_cast<HenPluginAction>(action_.action);
     request.old_control = INVALID_HANDLE;
+    request.handoff_ready = layeredfs_.handoffReady();
     if (PluginProcess* process = findPluginProcess(action_.name)) {
         request.old_process = process->process_id;
         request.old_closing = process->closing;
@@ -1650,12 +1721,13 @@ Result HenServer::requestReload() {
 Result HenServer::requestReloadFromApplication(u32 index, Handle* out_client) {
     u64 process = 0;
     Result rc = svcGetProcessId(&process, homebrew_processes_[index]);
-    // The reload would end a plugin, which has HEN's program ID.
+    // The reload would end a plugin, which runs under HEN's or the multi-core
+    // plugin program ID.
     u64 program = 0;
     u64 own_program = 0;
     if (R_SUCCEEDED(svcGetInfo(&program, InfoType_ProgramId, homebrew_processes_[index], 0)) &&
         R_SUCCEEDED(svcGetInfo(&own_program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) &&
-        program == own_program) {
+        (program == own_program || program == PluginLauncher::MulticoreProgramId)) {
         rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
     }
     if (R_SUCCEEDED(rc)) {
@@ -1981,7 +2053,7 @@ void HenServer::stepTakeover() {
 
 /// Finds the plugins to start. What could be read is started in any case.
 void HenServer::findReloadPlugins() {
-    reload_plugins_ = new (std::nothrow) HenPluginName[MaxPluginProcesses];
+    reload_plugins_ = new (std::nothrow) QueuedPlugin[MaxPluginProcesses];
     if (!reload_plugins_) {
         reload_status_.phase = HenReloadPhase_Finished;
         reload_status_.result = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
@@ -2021,9 +2093,10 @@ Result HenServer::listReloadPlugins() {
     // Plugins to start are sorted first.
     for (u32 index = 0; index < count && folders[index].state == ounce::PluginFolderState_Start;
          index++) {
-        HenPluginName& name = reload_plugins_[reload_plugin_count_++];
-        name = {};
-        std::memcpy(name.name, folders[index].name, sizeof(name.name));
+        QueuedPlugin& entry = reload_plugins_[reload_plugin_count_++];
+        entry = {};
+        std::memcpy(entry.name.name, folders[index].name, sizeof(entry.name.name));
+        entry.multicore = folders[index].multicore;
     }
     return rc == PathNotFound ? 0 : rc;
 }
@@ -2050,7 +2123,7 @@ void HenServer::stepReloadPlugins() {
             return;
         }
         if (boot) {
-            recordBootPluginOutcome(reload_plugins_[reload_plugin_next_]);
+            recordBootPluginOutcome(reload_plugins_[reload_plugin_next_].name);
         } else if (R_FAILED(action_status_.result)) {
             reload_status_.plugins_failed++;
         } else {
@@ -2069,9 +2142,14 @@ void HenServer::stepReloadPlugins() {
     if (!boot && !layeredfs_.settled() && armGetSystemTick() < takeover_deadline_) {
         return;
     }
+    if (boot && reload_plugin_next_ < reload_plugin_count_ &&
+        reload_plugins_[reload_plugin_next_].multicore && !layeredfs_.settled() &&
+        armGetSystemTick() < boot_layeredfs_deadline_) {
+        return;
+    }
     if (game_failed) {
         while (reload_plugin_next_ < reload_plugin_count_) {
-            recordBootPlugin(reload_plugins_[reload_plugin_next_++].name,
+            recordBootPlugin(reload_plugins_[reload_plugin_next_++].name.name,
                              "not started: kaiHEN's game arming failed", game.phase, game.result);
         }
         hen::logWrite("hen boot plugins: game arming failed (0x%x); not started",
@@ -2079,7 +2157,7 @@ void HenServer::stepReloadPlugins() {
     }
     if (reload_plugin_next_ < reload_plugin_count_) {
         HenPluginActionRequest request = {};
-        request.name = reload_plugins_[reload_plugin_next_];
+        request.name = reload_plugins_[reload_plugin_next_].name;
         request.action = HenPluginAction_Start;
         ounce::writePluginBootGuard(fs_root_, request.name.name);
         boot_guard_armed_ = true;
@@ -2124,9 +2202,10 @@ void HenServer::stepReloadPlugins() {
 /// bootstrap ends), with no game launch needed.
 void HenServer::findBootPlugins() {
     boot_plugins_listed_ = true;
+    boot_layeredfs_deadline_ = armGetSystemTick() + armNsToTicks(TakeoverNs);
     boot_status_ = new (std::nothrow) char[PluginStatusCapacity];
     boot_status_size_ = 0;
-    reload_plugins_ = new (std::nothrow) HenPluginName[MaxPluginProcesses];
+    reload_plugins_ = new (std::nothrow) QueuedPlugin[MaxPluginProcesses];
     reload_plugin_count_ = 0;
     reload_plugin_next_ = 0;
     reload_plugin_attempts_ = 0;
@@ -2174,10 +2253,11 @@ void HenServer::findBootPlugins() {
         const ounce::PluginFolder& folder = folders[index];
         switch (folder.state) {
         case ounce::PluginFolderState_Start: {
-            HenPluginName& name = reload_plugins_[reload_plugin_count_++];
-            name = {};
-            std::memcpy(name.name, folder.name, sizeof(name.name));
-            name.name[sizeof(name.name) - 1] = '\0';
+            QueuedPlugin& entry = reload_plugins_[reload_plugin_count_++];
+            entry = {};
+            std::memcpy(entry.name.name, folder.name, sizeof(entry.name.name));
+            entry.name.name[sizeof(entry.name.name) - 1] = '\0';
+            entry.multicore = folder.multicore;
             break;
         }
         case ounce::PluginFolderState_Manual:

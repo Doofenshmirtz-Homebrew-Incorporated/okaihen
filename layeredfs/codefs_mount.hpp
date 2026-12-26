@@ -21,6 +21,7 @@ enum CodeFsModuleFlags : uint32_t {
     CodeFsModule_LibInject        = 1u << 1, ///< /kaihen/mangohud/subsdk9 (64-bit 01/04 titles)
     CodeFsModule_DropIn           = 1u << 2, ///< /kaihen/modules/*.nso (64-bit 01/04 titles)
     CodeFsModule_DisableLayeredFs = 1u << 3, ///< [game.<id>] layeredfs = 0: skip exefs/exefs.nsp/IPS mods
+    CodeFsModule_Creport          = 1u << 4, ///< /kaihen/bin/creport/rtld (the system's creport only)
 };
 
 struct CodeFsPatchFile {
@@ -88,12 +89,22 @@ static_assert(sizeof(LibInjectLegacyPath) <= CodeFsModPathCapacity);
 inline constexpr char DropInModulesDir[] = "/kaihen/modules";
 static_assert(sizeof(DropInModulesDir) <= CodeFsModPathCapacity);
 
+/// creport's program ID. The system starts creport when a program crashes.
+inline constexpr uint64_t CreportProgramId = 0x0400000000000036;
+/// kaiHEN's creport on the SD card, as the release installs it.
+inline constexpr char CreportPath[] = "/kaihen/bin/creport/rtld";
+static_assert(sizeof(CreportPath) <= CodeFsModPathCapacity);
+/// A file that HEN adds to a creport donor's package. The donor runs under
+/// creport's program ID, but with its own code: it never gets CreportPath.
+inline constexpr char DonorMarkerName[] = "kaihen.donor";
+
 /// Prepare an ExeFS view for one *already qualified native* CodeFS object.
 /// This function does not install a hook or publish the workspace to readers.
 /// The caller owns its FS-heap allocation and must retain it for the object's
 /// full lifetime. It must call the unhooked FS methods to avoid recursion.
 /// @p module_flags is a bitmask of CodeFsModuleFlags (passing bool true sets
-/// CodeFsModule_Attach for compatibility).
+/// CodeFsModule_Attach for compatibility). With CodeFsModule_Creport, creport's
+/// view gets kaiHEN's creport as its rtld, unless a mod brings its own.
 CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
                                      void* sd_filesystem,
                                      uint64_t requested_program_id,

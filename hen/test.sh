@@ -26,3 +26,5 @@ build/tests/plugin_boot_guard
 ${CC:-gcc} -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -c ../common/erpt_decode.c -o build/tests/erpt_decode.o
 $cxx $flags build/tests/erpt_decode.o tests/erpt_decode_test.cpp -o build/tests/erpt_decode
 build/tests/erpt_decode
+$cxx $flags -I"$nx/include" tests/exefs_package_test.cpp -o build/tests/exefs_package
+build/tests/exefs_package

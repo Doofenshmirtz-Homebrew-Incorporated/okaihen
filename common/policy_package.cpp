@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <cstring>
 
+#include "exefs_package_layout.hpp"
 #include "policy_package.hpp"
 #include "sd_writer.hpp"
 
@@ -8,6 +9,8 @@ namespace {
 
 constexpr Result InvalidPackage = MAKERESULT(Module_Libnx, LibnxError_BadInput);
 constexpr size_t CopyChunk = 0x1000;
+/// The contents of a package's marker file. Only its name has a meaning.
+constexpr u8 PackageMarker[4] = {'k', 'H', 'E', 'N'};
 
 Result readPolicyFile(FsFileSystem* filesystem, SignedPolicy* out) {
     FsFile file = {};
@@ -27,10 +30,6 @@ Result readPolicyFile(FsFileSystem* filesystem, SignedPolicy* out) {
     }
     fsFileClose(&file);
     return rc;
-}
-
-u64 align32(u64 value) {
-    return (value + 0x1f) & ~u64(0x1f);
 }
 
 constexpr u32 MinNativeSysResSize = 0x6000000u;  // 96 MiB (retail-proven Sw2 XCX cap)
@@ -123,34 +122,21 @@ Result saveSignedPolicy(Handle fs_root, const char* path, const SignedPolicy& po
 
 Result writeExeFsPackage(Handle fs_root, const char* executable_path,
                          const char* package_path, const SignedPolicy& policy,
-                         bool boost_meta) {
+                         bool boost_meta, const char* marker_name) {
     if (!policy.size || policy.size > SignedPolicy::Capacity) return InvalidPackage;
     SdReader reader;
     u64 main_size = 0;
     Result rc = reader.begin(fs_root, executable_path, &main_size);
     if (R_FAILED(rc)) return rc;
 
-    constexpr u64 HeaderSize = 16 + 2 * 24 + sizeof("main") + sizeof("main.npdm");
-    const u64 policy_offset = align32(main_size);
-    const u64 package_size = HeaderSize + policy_offset + policy.size;
+    ounce::ExeFsPackageLayout layout;
+    if (!ounce::layoutExeFsPackage(main_size, policy.size, marker_name,
+                                   sizeof(PackageMarker), &layout))
+        return InvalidPackage;
     SdWriter writer;
-    rc = writer.begin(fs_root, package_path, package_size);
+    rc = writer.begin(fs_root, package_path, layout.size);
     if (R_FAILED(rc)) return rc;
-
-    u8 header[HeaderSize] = {};
-    std::memcpy(header, "PFS0", 4);
-    const u32 count = 2;
-    const u32 names_size = sizeof("main") + sizeof("main.npdm");
-    const u32 policy_name_offset = sizeof("main");
-    std::memcpy(header + 4, &count, sizeof(count));
-    std::memcpy(header + 8, &names_size, sizeof(names_size));
-    std::memcpy(header + 16 + 8, &main_size, sizeof(main_size));
-    std::memcpy(header + 40, &policy_offset, sizeof(policy_offset));
-    const u64 policy_size = policy.size;
-    std::memcpy(header + 48, &policy_size, sizeof(policy_size));
-    std::memcpy(header + 56, &policy_name_offset, sizeof(policy_name_offset));
-    std::memcpy(header + 64, "main\0main.npdm\0", names_size);
-    rc = writer.write(header, sizeof(header));
+    rc = writer.write(layout.header, layout.header_size);
 
     u8 buffer[CopyChunk];
     u64 remaining = main_size;
@@ -164,9 +150,9 @@ Result writeExeFsPackage(Handle fs_root, const char* executable_path,
     }
     reader.close();
 
-    if (R_SUCCEEDED(rc) && policy_offset > main_size) {
+    if (R_SUCCEEDED(rc) && layout.policy_offset > main_size) {
         const u8 padding[0x20] = {};
-        rc = writer.write(padding, policy_offset - main_size);
+        rc = writer.write(padding, layout.policy_offset - main_size);
     }
     if (R_SUCCEEDED(rc)) {
         if (boost_meta && policy.size >= 0x80) {
@@ -182,6 +168,8 @@ Result writeExeFsPackage(Handle fs_root, const char* executable_path,
             rc = writer.write(policy.bytes, policy.size);
         }
     }
+    if (R_SUCCEEDED(rc) && marker_name)
+        rc = writer.write(PackageMarker, sizeof(PackageMarker));
     if (R_SUCCEEDED(rc)) rc = writer.finish();
     return rc;
 }

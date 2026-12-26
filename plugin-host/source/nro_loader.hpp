@@ -11,6 +11,9 @@ constexpr size_t MaxLoadedNros = 16;
 
 struct LoadedNroModule {
     bool active;
+    /// It was shut down, but RO could not unmap it. Its shutdown must not run
+    /// again; unloading or loading it retries only the unmapping.
+    bool stopped;
     char name[KAIHEN_NRO_NAME_SIZE];
     u64 mapped_base;
     size_t mapped_size;
@@ -36,7 +39,8 @@ class NroLoader {
     /// non-quarantined, non-manual module.
     void scanAndLoadAll();
 
-    Result loadModule(const char* name);
+    /// At boot, a plugin that crashed is refused until its file changes.
+    Result loadModule(const char* name, bool boot = false);
     Result unloadModule(const char* name);
     Result reloadModule(const char* name);
 
@@ -47,7 +51,8 @@ class NroLoader {
   private:
     int findModule(const char* name) const;
     bool resolveNroPath(const char* name, char out_path[FS_MAX_PATH]) const;
-    bool isQuarantinedOrManual(const char* name) const;
+    bool isManual(const char* name) const;
+    bool isQuarantined(const char* name, const char* file_sha256) const;
     bool hasConflictingNso(const char* name) const;
 
     IpcMux& mux_;

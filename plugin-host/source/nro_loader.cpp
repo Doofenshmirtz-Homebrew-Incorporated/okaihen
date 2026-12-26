@@ -85,12 +85,30 @@ bool NroLoader::resolveNroPath(const char* name, char out_path[FS_MAX_PATH]) con
     return isFileOnSd(sd, out_path);
 }
 
-bool NroLoader::isQuarantinedOrManual(const char* name) const {
+/// Also removes the marker of a crash that a different build of the plugin had.
+bool NroLoader::isQuarantined(const char* name, const char* file_sha256) const {
     FsFileSystem* sd = hostApiSdCard();
     if (!sd) return false;
     char path[FS_MAX_PATH] = {};
     std::snprintf(path, sizeof(path), "/kaihen/plugins/%s.nro.crash", name);
-    if (isFileOnSd(sd, path)) return true;
+    if (!isFileOnSd(sd, path)) return false;
+    FsFile file = {};
+    if (R_FAILED(fsFsOpenFile(sd, path, FsOpenMode_Read, &file))) return true;
+    char text[128] = {};
+    u64 size = 0;
+    const Result rc = fsFileRead(&file, 0, text, sizeof(text), FsReadOption_None, &size);
+    fsFileClose(&file);
+    if (R_FAILED(rc) || crashMarkerApplies(text, static_cast<size_t>(size), file_sha256))
+        return true;
+    if (R_SUCCEEDED(fsFsDeleteFile(sd, path))) fsFsCommit(sd);
+    hostApiLog(name, "file changed since its crash: quarantine lifted");
+    return false;
+}
+
+bool NroLoader::isManual(const char* name) const {
+    FsFileSystem* sd = hostApiSdCard();
+    if (!sd) return false;
+    char path[FS_MAX_PATH] = {};
     std::snprintf(path, sizeof(path), "/kaihen/plugins/%s/flags/manual.flag", name);
     return isFileOnSd(sd, path);
 }
@@ -158,30 +176,34 @@ void NroLoader::scanAndLoadAll() {
     fsDirClose(&dir);
 
     for (size_t i = 0; i < count; i++) {
-        if (isQuarantinedOrManual(candidates[i])) {
-            hostApiLog(candidates[i], "skipped (quarantined or manual.flag)");
+        if (isManual(candidates[i])) {
+            hostApiLog(candidates[i], "skipped (manual.flag)");
             continue;
         }
-        if (hasConflictingNso(candidates[i])) {
-            hostApiLog(candidates[i], "skipped: conflicting .nso present");
-            continue;
-        }
-        const Result rc = loadModule(candidates[i]);
+        const Result rc = loadModule(candidates[i], true);
         char msg[96] = {};
         std::snprintf(msg, sizeof(msg), "boot load rc=0x%x", static_cast<unsigned>(rc));
-        hostApiLog(candidates[i], msg);
+        if (R_FAILED(rc)) hostApiLogProblem(candidates[i], msg);
+        else hostApiLog(candidates[i], msg);
     }
 }
 
-Result NroLoader::loadModule(const char* name) {
+Result NroLoader::loadModule(const char* name, bool boot) {
     if (!name || !name[0] || std::strlen(name) >= KAIHEN_NRO_NAME_SIZE)
         return BadInput;
     if (!ro_initialized_) {
         const Result rc = initialize();
         if (R_FAILED(rc)) return rc;
     }
-    if (findModule(name) >= 0)
-        return AlreadyInit;
+    if (const int loaded = findModule(name); loaded >= 0) {
+        if (!modules_[loaded].stopped) return AlreadyInit;
+        const Result rc = unloadModule(name);
+        if (R_FAILED(rc)) return rc;
+    }
+    if (hasConflictingNso(name)) {
+        hostApiLogProblem(name, "not loaded: conflicting .nso present");
+        return BadInput;
+    }
 
     int free_slot = -1;
     for (size_t i = 0; i < MaxLoadedNros; i++) {
@@ -227,6 +249,16 @@ Result NroLoader::loadModule(const char* name) {
         return R_FAILED(rc) ? rc : MAKERESULT(Module_Libnx, LibnxError_IoError);
     }
 
+    u8 digest[SHA256_HASH_SIZE];
+    sha256CalculateHash(digest, image_buf, static_cast<size_t>(file_size));
+    char sha256[ounce::PluginGuardHashHexLen + 1] = {};
+    ounce::formatSha256Hex(digest, sha256);
+    if (isQuarantined(name, sha256) && boot) {
+        std::free(image_buf);
+        hostApiLogProblem(name, "not loaded: it crashed (.nro.crash)");
+        return BadInput;
+    }
+
     NroHeaderInfo hdr = {};
     if (!parseNroHeader(static_cast<const uint8_t*>(image_buf),
                         static_cast<size_t>(file_size), &hdr)) {
@@ -253,7 +285,8 @@ Result NroLoader::loadModule(const char* name) {
         return rc;
     }
 
-    crashModuleMap().registerModule(name, mapped_base, hdr.image_size + bss_alloc_size);
+    crashModuleMap().registerModule(name, mapped_base, hdr.image_size + bss_alloc_size,
+                                    sha256);
 
     KaihenPluginDesc desc = {};
     auto entry = reinterpret_cast<KaihenNroEntryFn>(static_cast<uintptr_t>(mapped_base));
@@ -306,16 +339,20 @@ Result NroLoader::unloadModule(const char* name) {
     if (idx < 0) return NotFound;
 
     LoadedNroModule& mod = modules_[idx];
-    mux_.unregisterService(mod.name);
-    if (mod.desc.shutdown) {
-        mod.desc.shutdown(mod.desc.context);
+    if (!mod.stopped) {
+        mux_.unregisterService(mod.name);
+        if (mod.desc.shutdown) {
+            mod.desc.shutdown(mod.desc.context);
+        }
+        hostApiJoinPluginThreads(mod.name);
+        crashModuleMap().unregisterModule(mod.name);
+        mod.stopped = true;
     }
-    hostApiJoinPluginThreads(mod.name);
-    crashModuleMap().unregisterModule(mod.name);
 
     const Result rc = ldrRoUnloadNro(mod.mapped_base);
     if (R_FAILED(rc)) {
         // Keep buffers alive while RO owns them (matches plugin_payload.c invariant).
+        hostApiLogProblem(mod.name, "stopped, but RO did not unmap it");
         return rc;
     }
     std::free(mod.bss_buf);
@@ -354,7 +391,8 @@ bool NroLoader::moduleNameAt(u32 index, char out[KAIHEN_NRO_NAME_SIZE]) const {
 }
 
 bool NroLoader::isLoaded(const char* name) const {
-    return findModule(name) >= 0;
+    const int index = findModule(name);
+    return index >= 0 && !modules_[index].stopped;
 }
 
 } // namespace plugin_host

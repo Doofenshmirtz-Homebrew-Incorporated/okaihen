@@ -18,6 +18,14 @@ constexpr size_t ErptMaxReports = 50;
 constexpr size_t ErptRecordSize = 0x70;
 constexpr size_t ErptMaxReportBytes = 256 * 1024;
 constexpr size_t ErptOutputCapacity = 16 * 1024;
+constexpr size_t ErptMaxAttachments = 10;
+constexpr size_t ErptAttachmentRecordSize = 60;
+/// Commands of erpt:r's root: a reader of one report, or of one attachment.
+constexpr u32 OpenReportCommand = 0;
+constexpr u32 OpenAttachmentCommand = 2;
+/// The attachment in which kaiHEN's creport files its record (../creport).
+constexpr char CrashReportName[] = "crash-report.txt";
+constexpr char CrashReportHeading[] = "\n--- crash-report.txt ---\n";
 constexpr char LastCrashPath[] = "/kaihen/logs/last_crash.txt";
 
 struct ErptId {
@@ -70,11 +78,13 @@ Result listReports(Service* erpt_root, ErptReportList* out_list) {
     return rc;
 }
 
+/// Reads a report, or an attachment: both readers have the same commands.
 Result readReport(Service* erpt_root, const ErptId& id,
-                  u8* out_buf, size_t max_size, size_t* out_size) {
+                  u8* out_buf, size_t max_size, size_t* out_size,
+                  u32 open_command = OpenReportCommand) {
     *out_size = 0;
     Service rdr = {};
-    Result rc = serviceDispatch(erpt_root, 0,
+    Result rc = serviceDispatch(erpt_root, open_command,
         .out_num_objects = 1,
         .out_objects = &rdr);
     if (R_FAILED(rc)) return rc;
@@ -105,6 +115,55 @@ Result readReport(Service* erpt_root, const ErptId& id,
     serviceDispatch(&rdr, 4); // Close (strictly read-only, never deletes).
     serviceClose(&rdr);
     return rc;
+}
+
+/// Finds the record that kaiHEN's creport attached to a report. It replaces
+/// the registers and backtrace that the system's creport puts in the report.
+bool findCrashReport(Service* erpt_root, const ErptId& report, ErptId* out) {
+    Service mgr = {};
+    if (R_FAILED(serviceDispatch(erpt_root, 1,
+            .out_num_objects = 1,
+            .out_objects = &mgr)))
+        return false;
+    // A record starts with the attachment's ID; its name is further on.
+    u8 records[ErptMaxAttachments][ErptAttachmentRecordSize] = {};
+    u32 count = 0;
+    const Result rc = serviceDispatchInOut(&mgr, 6, report, count,
+        .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
+        .buffers = {{records, sizeof(records)}});
+    serviceClose(&mgr);
+    if (R_FAILED(rc)) return false;
+    for (u32 i = 0; i < count && i < ErptMaxAttachments; i++) {
+        for (size_t at = ErptIdSize;
+             at + sizeof(CrashReportName) <= ErptAttachmentRecordSize; at++) {
+            if (std::memcmp(records[i] + at, CrashReportName,
+                            sizeof(CrashReportName) - 1) == 0) {
+                std::memcpy(out->bytes, records[i], ErptIdSize);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Writes last_crash.txt: the decoded report, then creport's record, which is
+/// read into @p buffer (ErptMaxReportBytes).
+bool writeLastCrash(Handle fs_root, Service* erpt_root, const ErptId& report,
+                    const char* text, size_t length, u8* buffer) {
+    size_t record_size = 0;
+    ErptId attachment = {};
+    if (!findCrashReport(erpt_root, report, &attachment) ||
+        R_FAILED(readReport(erpt_root, attachment, buffer, ErptMaxReportBytes,
+                            &record_size, OpenAttachmentCommand)))
+        record_size = 0;
+    const size_t heading = record_size ? sizeof(CrashReportHeading) - 1 : 0;
+    SdWriter writer;
+    Result rc = writer.begin(fs_root, LastCrashPath, length + heading + record_size);
+    if (R_SUCCEEDED(rc)) rc = writer.write(text, length);
+    if (R_SUCCEEDED(rc) && record_size) rc = writer.write(CrashReportHeading, heading);
+    if (R_SUCCEEDED(rc) && record_size) rc = writer.write(buffer, record_size);
+    if (R_SUCCEEDED(rc)) rc = writer.finish();
+    return R_SUCCEEDED(rc);
 }
 
 } // namespace
@@ -221,12 +280,8 @@ void AutoErpt::runOnce() {
                     if (text) {
                         const size_t len = kaihenErptFormatSummary(
                             &best_summary, id_str, text, ErptOutputCapacity);
-                        if (len > 0) {
-                            SdWriter writer;
-                            if (R_SUCCEEDED(writer.begin(fs_root_, LastCrashPath, len)) &&
-                                R_SUCCEEDED(writer.write(text, len)))
-                                writer.finish();
-                        }
+                        if (len > 0)
+                            writeLastCrash(fs_root_, &erpt_root, newest_id, text, len, report_buf);
                         delete[] text;
                     }
                 }
@@ -258,10 +313,7 @@ void AutoErpt::runOnce() {
                             len += fields_len;
                         }
                     }
-                    SdWriter writer;
-                    if (R_SUCCEEDED(writer.begin(fs_root_, LastCrashPath, len)) &&
-                        R_SUCCEEDED(writer.write(text, len))) {
-                        writer.finish();
+                    if (writeLastCrash(fs_root_, &erpt_root, newest_id, text, len, report_buf)) {
                         hen::logWrite("auto-erpt: decoded %s (%s) -> %s",
                                       best_summary.error_code[0] ? best_summary.error_code : "?",
                                       best_summary.program_id[0] ? best_summary.program_id : "?",

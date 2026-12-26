@@ -102,7 +102,8 @@ typedef struct KaihenHostApi {
     void  (*free)(void* ptr);
     Result (*heap_ensure_free)(size_t min_free_bytes);
 
-    /* Host log output (/kaihen/logs/plugin-host.log). */
+    /* Host log output (/kaihen/logs/plugin-host.log). Dropped unless [log] sd or
+       debug is on in /kaihen/config/kaihen.ini. */
     void (*log)(const char* plugin_name, const char* message);
 
     /* Borrowed system handles and SM lookup (do not close borrowed handles). */

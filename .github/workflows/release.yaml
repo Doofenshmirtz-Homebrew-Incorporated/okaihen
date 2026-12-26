@@ -46,6 +46,9 @@ jobs:
           docker run --rm ounce-devkit dkp-pacman -Q libounce ouncevk libkaihen > devkit-packages.txt
           cat devkit-packages.txt
 
+      - name: Run the host tests
+        run: docker build --target test --build-arg DEVKIT_IMAGE=ounce-devkit .
+
       # A test build by hand is versioned with the date.
       - name: Build kaiHEN.zip
         run: |

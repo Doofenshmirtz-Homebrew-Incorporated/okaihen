@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "host_api.hpp"
+#include "../../hen/source/config.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +28,8 @@ constexpr size_t HeapStepSize    = 0x200000;   // 2 MiB lazy growth step
 constexpr size_t MaxHeapSize     = 0x1000000;  // 16 MiB cap
 constexpr size_t MaxTrackedThreads = 32;
 constexpr char HostLogPath[] = "/kaihen/logs/plugin-host.log";
+/// A log larger than this is started afresh.
+constexpr s64 MaxHostLogSize = 0x100000;
 
 struct TrackedThread {
     bool active;
@@ -40,6 +43,8 @@ struct HostState {
     IpcMux* mux = nullptr;
     FsFileSystem sd = {};
     bool sd_open = false;
+    /// [log] sd or debug, read once at start.
+    bool log_events = false;
     bool bsd_ready = false;
     size_t current_heap_size = InitialHeapSize;
     Mutex heap_lock = {};
@@ -76,7 +81,7 @@ void ensureParentDirLocked(const char* path) {
     }
 }
 
-void apiLog(const char* plugin_name, const char* message) {
+void writeLogLine(const char* plugin_name, const char* message) {
     if (!g_state.sd_open || !message) return;
     mutexLock(&g_state.sd_lock);
     ensureParentDirLocked(HostLogPath);
@@ -99,12 +104,17 @@ void apiLog(const char* plugin_name, const char* message) {
         if (serviceIsActive(&f.s)) {
             s64 sz = 0;
             if (R_SUCCEEDED(fsFileGetSize(&f, &sz)) && sz >= 0) {
+                if (sz > MaxHostLogSize && R_SUCCEEDED(fsFileSetSize(&f, 0))) sz = 0;
                 (void)fsFileWrite(&f, sz, line, bytes, FsWriteOption_Flush);
             }
             fsFileClose(&f);
         }
     }
     mutexUnlock(&g_state.sd_lock);
+}
+
+void apiLog(const char* plugin_name, const char* message) {
+    if (g_state.log_events) writeLogLine(plugin_name, message);
 }
 
 Handle apiBorrowSm() { return pluginRuntimeBorrowSmSession(); }
@@ -416,6 +426,11 @@ Result hostApiInitialize(IpcMux* mux) {
         return rc;
     g_state.sd_open = true;
 
+    static KaihenConfig config;
+    KaihenConfigProblems problems;
+    if (R_SUCCEEDED(loadKaihenConfig(fs_root_h, &config, &problems)))
+        g_state.log_events = config.log_sd || config.log_debug;
+
     KaihenHostApi& a = g_state.api;
     a.abi_version               = KAIHEN_NRO_ABI_VERSION;
     a.struct_size               = sizeof(KaihenHostApi);
@@ -501,6 +516,10 @@ void hostApiJoinPluginThreads(const char* plugin_name) {
 
 void hostApiLog(const char* tag, const char* message) {
     apiLog(tag, message);
+}
+
+void hostApiLogProblem(const char* tag, const char* message) {
+    writeLogLine(tag, message);
 }
 
 Result hostApiEnsureHeapFree(size_t min_free_bytes) {

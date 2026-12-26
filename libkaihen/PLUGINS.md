@@ -73,7 +73,8 @@ starts the plugin. `toolbox.json` is optional:
 {
     "auto_start": true,
     "requires_reboot": false,
-    "load_priority": 50
+    "load_priority": 50,
+    "multicore": false
 }
 ```
 
@@ -83,6 +84,20 @@ starts the plugin. `toolbox.json` is optional:
   start in name order, ignoring case.
 - `requires_reboot`: marks a static module for tools that manage
   sysmodules. kaiHEN does not use it.
+- `multicore`: when `true`, HEN launches the plugin as the System Pool
+  `bsdsocket` program (`0400000000000012`) instead of HEN's single-core
+  program, giving it access to all 8 CPU cores (`0..7`), `svcCreateSharedMemory`
+  (`0x50`), and `svcMapTransferMemory` (`0x51`) while keeping the same SM proxy,
+  FS root, `PluginService`, and exit lifecycle. Because `0400000000000012`
+  cannot register `mig:usr`, HEN delivers the handoff session through a
+  one-slot broker hooked into FS by LayeredFS.
+  HEN installs that hook only when a plugin's `toolbox.json` asks for it as
+  HEN starts, so reload HEN after adding the first such plugin. Without the
+  hook (LayeredFS off, or HEN not reloaded), and for a plugin built with a
+  libkaihen that does not know the broker, the plugin runs on one core.
+  Multi-core plugins start on an 8 KiB main thread stack, so plugins with
+  larger stack usage should call `pluginRunWithStack()` from `main()` (which is
+  a direct call when the stack is already large enough).
 
 Missing keys, and keys with the wrong type, keep the defaults shown above. A
 file that is not a single JSON object, or is larger than 1 KiB, uses all

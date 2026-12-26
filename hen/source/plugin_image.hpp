@@ -99,6 +99,9 @@ struct PluginToolbox {
     bool requires_reboot = false;
     /// Lower values start first. Ties are ordered by name.
     s32 load_priority = 50;
+    /// Runs the plugin as the multi-core system program (0400000000000012,
+    /// cores 0..7, SVC 0x50/0x51) instead of HEN's single-core program.
+    bool multicore = false;
 };
 
 constexpr size_t MaxToolboxSize = 1024;
@@ -243,6 +246,8 @@ inline bool parsePluginToolbox(const char* text, size_t size, PluginToolbox* out
                     readBool(word, length, &read.requires_reboot);
                 else if (sameText(key, key_length, "load_priority"))
                     readInteger(word, length, &read.load_priority);
+                else if (sameText(key, key_length, "multicore"))
+                    readBool(word, length, &read.multicore);
             }
             if (take(cursor, '}')) break;
             if (!take(cursor, ',')) return false;
@@ -268,6 +273,7 @@ struct PluginFolder {
     char name[PluginNameSize];
     s32 load_priority;
     PluginFolderState state;
+    bool multicore;
 };
 
 /// Start order: plugins to start first, then by load_priority, then by name.

@@ -24,6 +24,9 @@ missing key or a value that does not parse, HEN uses the default
 | --- | --- | --- | --- |
 | `layeredfs` | `enabled` | `1` | `1`/`true`: HEN installs LayeredFS and games get their mods. `0`/`false`: no mods. |
 | `modules` | `attach` | `1` | `1`: LayeredFS adds kaiHEN's attach module to every 64-bit game (`01` Switch 1 or `04` Switch 2), so that RO holds the game's process handle while it runs and plugins can reach the game (`../attach/README.md`). Turn it on for a plugin that needs it, such as a cheat engine. `0`: games run unchanged. Needs LayeredFS. 32-bit Switch 1 games are not supported by this path. |
+| `modules` | `creport` | `1` | `1`: LayeredFS serves kaiHEN's creport as the `rtld` of the system's `creport`, so that a crashing program leaves a full report, which HEN copies to `sdmc:/kaihen/logs/last_crash.txt` (`../creport/README.md`). `0`: `creport` runs unchanged unless a mod gives it an `rtld` of its own. Needs LayeredFS. |
+| `log` | `sd` | `0` | `1`: HEN appends its events (startup, plugins, failures) to `sdmc:/kaihen/hen-log.txt`, and plugin-host its own and its plugins' messages to `sdmc:/kaihen/logs/plugin-host.log`. `0`: HEN writes no log, and plugin-host logs only failures. A log over 1 MiB is started afresh. |
+| `log` | `debug` | `0` | `1`: like `sd`, and HEN also logs every control request. For work on kaiHEN: it writes a lot. |
 | `hbloader` | `override_key` | `R` | The button that, held when a game starts, opens hbmenu: `A`, `B`, `X`, `Y`, `LS`, `RS`, `L`, `R`, `ZL`, `ZR`, `PLUS`, `MINUS`, `DLEFT`, `DUP`, `DRIGHT` or `DDOWN`, as in Atmosphère's `override_config.ini`. Atmosphère's `!` (hbmenu unless the button is held) is not supported. |
 
 A game's own section, `[game.<program ID>]` with the program ID in 16 hex

@@ -2,6 +2,7 @@
 // Copyright 2026 OunceHEN contributors
 #pragma once
 
+#include "handoff_broker.hpp"
 #include "overlay_map.hpp"
 #include "resident_entry.hpp"
 
@@ -121,6 +122,8 @@ struct ResidentRoot {
     const ResidentContext* fallback;
     // Serializes mailbox completion across FS workers.
     std::uint64_t processing;
+    // One-slot session-handle broker for multi-core plugins (handoff_broker.hpp).
+    HandoffBrokerState handoff;
 };
 
 // Diagnostic forwarding does not publish a new context, so it can reserve
