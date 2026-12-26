@@ -72,6 +72,7 @@ void testDecodeCrashReport() {
     assert(strcmp(sum.program_id, "0400486024dec000") == 0);
     assert(sum.has_mapped_base && sum.mapped_base == 0x100000000ull);
     assert(sum.crash_flag);
+    assert(kaihenErptIsCrash(&sum));
     assert(sum.reg_count == 38);
     assert(sum.regs[32] == 0x100005678ull);
     assert(sum.backtrace_count == 2);
@@ -86,6 +87,15 @@ void testDecodeCrashReport() {
     assert(strstr(formatted, "ESR = 0x0000000096000004") != nullptr);
 }
 
+// A failed play log upload, as the system files it: no program ended.
+void testErrorIsNotCrash() {
+    const uint8_t report[] = {0x82, 10, 0xa9, '2', '1', '5', '5', '-', '8', '0', '0', '7', 116, 0xc2};
+    KaihenErptSummary sum = {};
+    assert(kaihenErptDecode(report, sizeof(report), nullptr, 0, nullptr, &sum));
+    assert(strcmp(sum.error_code, "2155-8007") == 0);
+    assert(!kaihenErptIsCrash(&sum));
+}
+
 void testTruncatedInputSafe() {
     const uint8_t bad[] = {0x82, 10, 0xa9, '2', '1'};
     KaihenErptSummary sum = {};
@@ -97,6 +107,7 @@ void testTruncatedInputSafe() {
 
 int main() {
     testDecodeCrashReport();
+    testErrorIsNotCrash();
     testTruncatedInputSafe();
     return 0;
 }

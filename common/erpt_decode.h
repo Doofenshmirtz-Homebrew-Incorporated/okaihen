@@ -42,6 +42,14 @@ bool kaihenErptDecode(const uint8_t* data, size_t size,
                       KaihenErptSummary* summary);
 
 /**
+ * @brief Whether the report is of a crash. The system also files reports of
+ *        errors that end no program, such as a failed play log upload.
+ */
+static inline bool kaihenErptIsCrash(const KaihenErptSummary* sum) {
+    return sum->crash_flag || sum->abort_flag || sum->reg_count > 0;
+}
+
+/**
  * @brief Formats a concise header + AArch64 register/backtrace summary into
  *        @p out_buf. Returns bytes written (excluding NUL).
  */

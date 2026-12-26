@@ -232,8 +232,10 @@ void AutoErpt::runOnce() {
         return;
     }
 
-    if (R_SUCCEEDED(listReports(&erpt_root, list)) && list->count > 0) {
-        // Find the newest report by timestamp (falling back to highest index).
+    if (R_SUCCEEDED(listReports(&erpt_root, list))) {
+        const bool baseline = !baseline_captured_;
+        baseline_captured_ = true;
+        // Find the newest crash by timestamp (falling back to highest index).
         size_t best_idx = 0;
         u64 best_ts = 0;
         KaihenErptSummary best_summary = {};
@@ -248,7 +250,8 @@ void AutoErpt::runOnce() {
                 sz == 0)
                 continue;
             KaihenErptSummary sum = {};
-            if (!kaihenErptDecode(report_buf, sz, nullptr, 0, nullptr, &sum))
+            if (!kaihenErptDecode(report_buf, sz, nullptr, 0, nullptr, &sum) ||
+                !kaihenErptIsCrash(&sum))
                 continue;
             const u64 ts = sum.timestamp_net ? sum.timestamp_net : sum.timestamp_user;
             if (!found_any || ts > best_ts || (ts == best_ts && i > best_idx)) {
@@ -266,24 +269,20 @@ void AutoErpt::runOnce() {
                 std::memcmp(last_id_, newest_id.bytes, ErptIdSize) != 0 ||
                 best_ts > last_timestamp_;
 
-            if (!baseline_captured_) {
-                // Record baseline on first boot scan; only write if it's a crash report.
-                baseline_captured_ = true;
+            if (baseline) {
+                // The last crash from before HEN started.
                 std::memcpy(last_id_, newest_id.bytes, ErptIdSize);
                 has_last_id_ = true;
                 last_timestamp_ = best_ts;
-                if (best_summary.crash_flag || best_summary.abort_flag ||
-                    best_summary.reg_count > 0) {
-                    char id_str[48] = {};
-                    formatReportId(newest_id, id_str);
-                    auto* text = new (std::nothrow) char[ErptOutputCapacity];
-                    if (text) {
-                        const size_t len = kaihenErptFormatSummary(
-                            &best_summary, id_str, text, ErptOutputCapacity);
-                        if (len > 0)
-                            writeLastCrash(fs_root_, &erpt_root, newest_id, text, len, report_buf);
-                        delete[] text;
-                    }
+                char id_str[48] = {};
+                formatReportId(newest_id, id_str);
+                auto* text = new (std::nothrow) char[ErptOutputCapacity];
+                if (text) {
+                    const size_t len = kaihenErptFormatSummary(
+                        &best_summary, id_str, text, ErptOutputCapacity);
+                    if (len > 0)
+                        writeLastCrash(fs_root_, &erpt_root, newest_id, text, len, report_buf);
+                    delete[] text;
                 }
             } else if (changed) {
                 std::memcpy(last_id_, newest_id.bytes, ErptIdSize);
