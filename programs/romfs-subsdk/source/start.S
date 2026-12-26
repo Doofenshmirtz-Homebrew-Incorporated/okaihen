@@ -101,9 +101,90 @@ subsdk_svc_stack_locks:
 .align 2
 .global nup_subsdk_svc_entry
 .extern subsdkSvcDispatch
+.extern g_subsdk_fast_ok
+.extern g_subsdk_hash_cnt
 
 // Entered from patched sdk SVC thunks: w16 = svc_num, x0..x7 = args
 nup_subsdk_svc_entry:
+    // Fast-path untracked SendSyncRequest (0x21 / 0x22) and CloseHandle (0x16) once
+    // sm: and fsp-srv registration is complete: skips the 336-byte GPR+NEON save,
+    // 64 KiB stack pool CAS, 256-byte TLS snapshot, and g_lock linear scan.
+    stp     x9,  x10, [sp, #-32]!
+    stp     x11, x12, [sp, #16]
+    mrs     x9,  nzcv
+
+    adrp    x11, g_subsdk_fast_ok
+    add     x11, x11, :lo12:g_subsdk_fast_ok
+    ldar    w12, [x11]
+    cbz     w12, .Lsubsdk_slow
+
+    cmp     w16, #0x21
+    b.eq    .Lsubsdk_fast_21
+    cmp     w16, #0x22
+    b.eq    .Lsubsdk_fast_22
+    cmp     w16, #0x16
+    b.eq    .Lsubsdk_fast_16
+    b       .Lsubsdk_slow
+
+.Lsubsdk_fast_21:
+    lsr     w10, w0, #16
+    mov     w11, #0x4E55
+    cmp     w10, w11
+    b.eq    .Lsubsdk_slow
+    eor     w10, w0, w0, lsr #15
+    and     w10, w10, #0xFF
+    adrp    x11, g_subsdk_hash_cnt
+    add     x11, x11, :lo12:g_subsdk_hash_cnt
+    add     x11, x11, x10, lsl #1
+    ldarh   w12, [x11]
+    cbnz    w12, .Lsubsdk_slow
+    msr     nzcv, x9
+    ldp     x11, x12, [sp, #16]
+    ldp     x9,  x10, [sp], #32
+    svc     #0x21
+    ret
+
+.Lsubsdk_fast_22:
+    lsr     w10, w2, #16
+    mov     w11, #0x4E55
+    cmp     w10, w11
+    b.eq    .Lsubsdk_slow
+    eor     w10, w2, w2, lsr #15
+    and     w10, w10, #0xFF
+    adrp    x11, g_subsdk_hash_cnt
+    add     x11, x11, :lo12:g_subsdk_hash_cnt
+    add     x11, x11, x10, lsl #1
+    ldarh   w12, [x11]
+    cbnz    w12, .Lsubsdk_slow
+    msr     nzcv, x9
+    ldp     x11, x12, [sp, #16]
+    ldp     x9,  x10, [sp], #32
+    svc     #0x22
+    ret
+
+.Lsubsdk_fast_16:
+    lsr     w10, w0, #16
+    mov     w11, #0x4E55
+    cmp     w10, w11
+    b.eq    .Lsubsdk_slow
+    eor     w10, w0, w0, lsr #15
+    and     w10, w10, #0xFF
+    adrp    x11, g_subsdk_hash_cnt
+    add     x11, x11, :lo12:g_subsdk_hash_cnt
+    add     x11, x11, x10, lsl #1
+    ldarh   w12, [x11]
+    cbnz    w12, .Lsubsdk_slow
+    msr     nzcv, x9
+    ldp     x11, x12, [sp, #16]
+    ldp     x9,  x10, [sp], #32
+    svc     #0x16
+    ret
+
+.Lsubsdk_slow:
+    msr     nzcv, x9
+    ldp     x11, x12, [sp, #16]
+    ldp     x9,  x10, [sp], #32
+
     // Fixed 336-byte frame; regs[0..7] = x0..x7 in ascending order at [sp, #0..#63]
     sub     sp, sp, #336
     stp     x0,  x1,  [sp, #0]

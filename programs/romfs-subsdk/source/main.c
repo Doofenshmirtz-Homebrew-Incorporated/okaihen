@@ -54,6 +54,7 @@ typedef struct {
 // Must match source/nupvfs_proto.h
 #define NUPVFS_MAGIC            0x56465331u
 #define NUPVFS_FLAG_MODS        (1u << 0)
+#define NUPVFS_FLAG_TELEMETRY   (1u << 8)
 #define NUPVFS_CMD_GET_INFO     1u
 #define NUPVFS_CMD_MOUNT_ROMFS  2u
 #define NUPVFS_CMD_READ_ROMFS   3u
@@ -378,14 +379,23 @@ static void tipc_close_session(Handle h) {
 // --- Resident kaiHEN + nupvfs + SD state ---
 
 #define SUBSDK_FS_MAX_PATH 0x301u
+#define SUBSDK_VFS_POOL    4u
+#define SUBSDK_META_SLOTS  8u
+#define SUBSDK_META_BLK    0x4000u
+#define SUBSDK_RA_SLOTS    4u
+#define SUBSDK_RA_BLK      0x8000u
 
 static Handle g_hen_sm = INVALID_HANDLE;
 static Handle g_vfs = INVALID_HANDLE;
+static Handle g_vfs_pool[SUBSDK_VFS_POOL] = {};
+static u32    g_vfs_pool_count = 0;
+static volatile u32 g_vfs_busy_mask = 0;
 static Handle g_sd = INVALID_HANDLE;
 static Handle g_log_file = INVALID_HANDLE;
 static s64    g_log_off = 0;
 static volatile u32 g_sd_lock = 0;
 static volatile u32 g_bounce_lock = 0;
+static volatile u32 g_cache_lock = 0;
 static volatile u32 g_log_vfs_reads = 0;
 static volatile u32 g_log_svc_cnt = 0;
 static volatile u32 g_log_fsp_cnt = 0;   // reads on virtual storages
@@ -393,6 +403,9 @@ static volatile u32 g_log_fsp_other = 0; // every other fsp-srv request
 // Set once the game gets fsp-srv from sm: from then on no session is guessed to be fsp-srv by
 // its command ids, which other services' domains share (am: 21 GetDesiredLanguage, 200, 210).
 static volatile u32 g_fsp_via_sm = 0;
+static volatile u32 g_sm_tracked = 0;
+volatile u32 g_subsdk_fast_ok = 0;
+volatile u16 g_subsdk_hash_cnt[256] = {};
 static u8     g_vfs_bounce[0x4000] __attribute__((aligned(0x1000)));
 static u64    g_title_id = 0;
 static u32    g_prog_idx = 0;
@@ -401,8 +414,172 @@ static char   g_game_root[0x300] = {};
 
 static u32    g_romfs_slot[8] = {};
 static u64    g_romfs_size[8] = {};
+static u64    g_romfs_meta_end[17] = {};
 static u32    g_active_slot = 0;
 static u64    g_active_size = 0;
+
+typedef struct {
+    u32 slot;
+    u32 len;
+    u64 off;
+    u32 lru;
+    u8  valid;
+    u8  busy;
+} SubsdkCacheTag;
+
+static u32            g_cache_clock = 0;
+static SubsdkCacheTag g_meta_tags[SUBSDK_META_SLOTS] = {};
+static u8             g_meta_bufs[SUBSDK_META_SLOTS][SUBSDK_META_BLK] __attribute__((aligned(0x1000)));
+static SubsdkCacheTag g_ra_tags[SUBSDK_RA_SLOTS] = {};
+static u8             g_ra_bufs[SUBSDK_RA_SLOTS][SUBSDK_RA_BLK] __attribute__((aligned(0x1000)));
+
+static Handle vfs_pool_acquire(u32* out_idx) {
+    const u32 n = g_vfs_pool_count;
+    if (n <= 1u) {
+        *out_idx = 0xFFFFFFFFu;
+        spin_lock(&g_vfs_lock);
+        return g_vfs;
+    }
+    const u32 full = (1u << n) - 1u;
+    for (u32 spin = 0;; spin++) {
+        u32 mask = __atomic_load_n(&g_vfs_busy_mask, __ATOMIC_RELAXED);
+        const u32 free_bits = (~mask) & full;
+        if (free_bits != 0u) {
+            const u32 idx = (u32)__builtin_ctz(free_bits);
+            const u32 bit = 1u << idx;
+            if (__atomic_compare_exchange_n(&g_vfs_busy_mask, &mask, mask | bit, false,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                *out_idx = idx;
+                return g_vfs_pool[idx];
+            }
+            continue;
+        }
+        if (spin < 64u)
+            __asm__ volatile("yield");
+        else
+            rawSvcSleepThread(50000);
+    }
+}
+
+static void vfs_pool_release(u32 idx) {
+    if (idx == 0xFFFFFFFFu) {
+        spin_unlock(&g_vfs_lock);
+        return;
+    }
+    __atomic_fetch_and(&g_vfs_busy_mask, ~(1u << idx), __ATOMIC_RELEASE);
+}
+
+static Result vfs_read_chunk(u32 slot, u64 off, u8* dst, u64 chunk, u64* out_got) {
+    const NupVfsReadReq rreq = { slot, 0u, off, chunk };
+    u64 got = 0;
+    u32 pidx = 0xFFFFFFFFu;
+    const Handle vh = vfs_pool_acquire(&pidx);
+    Result rc = cmif_call(vh, NUPVFS_CMD_READ_ROMFS, &rreq, sizeof(rreq), &got, sizeof(got),
+                          false, INVALID_HANDLE, NULL, 0, dst, (size_t)chunk, NULL, NULL);
+    vfs_pool_release(pidx);
+    if (R_SUCCEEDED(rc)) {
+        *out_got = got;
+        return 0;
+    }
+    // Fallback through static .bss bounce buffer if kernel refuses to map
+    // the game's VAM/alias buffer into nupvfs (0xd401 InvalidMemoryState).
+    u64 bdone = 0;
+    Result brc = 0;
+    spin_lock(&g_bounce_lock);
+    while (bdone < chunk) {
+        const u64 bchunk = (chunk - bdone) > sizeof(g_vfs_bounce) ? sizeof(g_vfs_bounce) : (chunk - bdone);
+        const NupVfsReadReq breq = { slot, 0u, off + bdone, bchunk };
+        u64 bgot = 0;
+        u32 bpidx = 0xFFFFFFFFu;
+        const Handle bvh = vfs_pool_acquire(&bpidx);
+        brc = cmif_call(bvh, NUPVFS_CMD_READ_ROMFS, &breq, sizeof(breq), &bgot, sizeof(bgot),
+                        false, INVALID_HANDLE, NULL, 0, g_vfs_bounce, (size_t)bchunk, NULL, NULL);
+        vfs_pool_release(bpidx);
+        if (R_FAILED(brc)) break;
+        if (bgot) s_memcpy(dst + bdone, g_vfs_bounce, (size_t)(bgot < bchunk ? bgot : bchunk));
+        bdone += bgot;
+        if (bgot < bchunk) break;
+    }
+    spin_unlock(&g_bounce_lock);
+    if (R_FAILED(brc)) return brc;
+    *out_got = bdone;
+    return 0;
+}
+
+static bool vfs_try_cached_read(u32 slot, u64 total_size, u64 off, u64 want, u8* dst) {
+    if (!want || !slot || slot > 16u || off >= total_size)
+        return false;
+    const u64 meta_end = g_romfs_meta_end[slot];
+    const bool is_meta = (meta_end != 0 && off < meta_end && want <= (meta_end - off));
+    SubsdkCacheTag* tags = is_meta ? g_meta_tags : g_ra_tags;
+    const u32 nslots = is_meta ? SUBSDK_META_SLOTS : SUBSDK_RA_SLOTS;
+    const u32 blk_sz = is_meta ? SUBSDK_META_BLK : SUBSDK_RA_BLK;
+    const u32 max_want = is_meta ? (SUBSDK_META_BLK / 2u) : (SUBSDK_RA_BLK / 2u);
+    if (want > max_want)
+        return false;
+
+    const u64 blk_base = off & ~((u64)blk_sz - 1ull);
+    if ((off - blk_base) + want > blk_sz)
+        return false; // Straddles two cache blocks: let direct streaming serve it
+
+    spin_lock(&g_cache_lock);
+    u32 victim = nslots;
+    u32 best_lru = 0xFFFFFFFFu;
+    for (u32 i = 0; i < nslots; i++) {
+        SubsdkCacheTag* t = &tags[i];
+        if (t->valid && !t->busy && t->slot == slot &&
+            off >= t->off && want <= (u64)t->len && (off - t->off) <= (u64)t->len - want) {
+            t->lru = ++g_cache_clock;
+            u8* cbuf = is_meta ? g_meta_bufs[i] : g_ra_bufs[i];
+            s_memcpy(dst, cbuf + (size_t)(off - t->off), (size_t)want);
+            spin_unlock(&g_cache_lock);
+            return true;
+        }
+        if (!t->busy) {
+            if (!t->valid) {
+                victim = i;
+                best_lru = 0;
+            } else if (t->lru < best_lru) {
+                best_lru = t->lru;
+                victim = i;
+            }
+        }
+    }
+    if (victim >= nslots) {
+        spin_unlock(&g_cache_lock);
+        return false;
+    }
+    tags[victim].busy = 1u;
+    tags[victim].valid = 0u;
+    spin_unlock(&g_cache_lock);
+
+    u64 fill = blk_sz;
+    if (total_size - blk_base < fill)
+        fill = total_size - blk_base;
+    u8* vbuf = is_meta ? g_meta_bufs[victim] : g_ra_bufs[victim];
+    const NupVfsReadReq rreq = { slot, 0u, blk_base, fill };
+    u64 got = 0;
+    u32 pidx = 0xFFFFFFFFu;
+    const Handle vh = vfs_pool_acquire(&pidx);
+    const Result rc = cmif_call(vh, NUPVFS_CMD_READ_ROMFS, &rreq, sizeof(rreq), &got, sizeof(got),
+                                false, INVALID_HANDLE, NULL, 0, vbuf, (size_t)fill, NULL, NULL);
+    vfs_pool_release(pidx);
+
+    bool ok = false;
+    spin_lock(&g_cache_lock);
+    if (R_SUCCEEDED(rc) && got > 0 && (off - blk_base) + want <= got) {
+        s_memcpy(dst, vbuf + (size_t)(off - blk_base), (size_t)want);
+        tags[victim].slot = slot;
+        tags[victim].off = blk_base;
+        tags[victim].len = (u32)got;
+        tags[victim].lru = ++g_cache_clock;
+        tags[victim].valid = 1u;
+        ok = true;
+    }
+    tags[victim].busy = 0u;
+    spin_unlock(&g_cache_lock);
+    return ok;
+}
 
 #define SUBSDK_MAX_DLCS 32
 typedef struct {
@@ -816,12 +993,21 @@ static VirtObj     g_vhandles[VHANDLE_MAX] = {};
 static bool is_vobj(u32 id) { return id >= VOBJ_BASE && id < VOBJ_BASE + VOBJ_MAX; }
 static bool is_vhandle(Handle h) { return (h & VHANDLE_MASK) == VHANDLE_BASE && (h - VHANDLE_BASE) < VHANDLE_MAX; }
 
+static inline u32 subsdk_sess_hash(Handle h) {
+    return ((u32)h ^ ((u32)h >> 15)) & 0xFFu;
+}
+
 static void sess_add_ex(Handle h, SessKind k, bool is_dom, u32 dom_root) {
     spin_lock(&g_lock);
     int emp = -1;
     for (int i = 0; i < MAX_SESS; i++) {
         if (g_sess[i].kind != SESS_NONE && g_sess[i].h == h) {
             g_sess[i].kind = k; g_sess[i].is_domain = is_dom; g_sess[i].domain_root = dom_root;
+            if (k == SESS_SM)
+                __atomic_store_n(&g_sm_tracked, 1u, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&g_sm_tracked, __ATOMIC_RELAXED) &&
+                __atomic_load_n(&g_fsp_via_sm, __ATOMIC_RELAXED))
+                __atomic_store_n(&g_subsdk_fast_ok, 1u, __ATOMIC_RELEASE);
             spin_unlock(&g_lock); return;
         }
         if (emp < 0 && g_sess[i].kind == SESS_NONE) emp = i;
@@ -829,6 +1015,13 @@ static void sess_add_ex(Handle h, SessKind k, bool is_dom, u32 dom_root) {
     if (emp >= 0) {
         g_sess[emp].h = h; g_sess[emp].kind = k;
         g_sess[emp].is_domain = is_dom; g_sess[emp].domain_root = dom_root;
+        const u32 hb = subsdk_sess_hash(h);
+        __atomic_store_n(&g_subsdk_hash_cnt[hb], (u16)(g_subsdk_hash_cnt[hb] + 1u), __ATOMIC_RELEASE);
+        if (k == SESS_SM)
+            __atomic_store_n(&g_sm_tracked, 1u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&g_sm_tracked, __ATOMIC_RELAXED) &&
+            __atomic_load_n(&g_fsp_via_sm, __ATOMIC_RELAXED))
+            __atomic_store_n(&g_subsdk_fast_ok, 1u, __ATOMIC_RELEASE);
     }
     spin_unlock(&g_lock);
 }
@@ -838,11 +1031,16 @@ static void sess_add(Handle h, SessKind k) {
 }
 
 static void sess_del(Handle h) {
+    const u32 hb = subsdk_sess_hash(h);
+    if (__atomic_load_n(&g_subsdk_hash_cnt[hb], __ATOMIC_ACQUIRE) == 0u)
+        return;
     spin_lock(&g_lock);
     for (int i = 0; i < MAX_SESS; i++) {
-        if (g_sess[i].h == h) {
+        if (g_sess[i].kind != SESS_NONE && g_sess[i].h == h) {
             g_sess[i].h = 0; g_sess[i].kind = SESS_NONE;
             g_sess[i].is_domain = false; g_sess[i].domain_root = 0;
+            if (g_subsdk_hash_cnt[hb] > 0u)
+                __atomic_store_n(&g_subsdk_hash_cnt[hb], (u16)(g_subsdk_hash_cnt[hb] - 1u), __ATOMIC_RELEASE);
             break;
         }
     }
@@ -1082,44 +1280,24 @@ static bool handle_vobj(VirtObj* vo, u8* m, const ParsedReq* req) {
             u8* dst = (u8*)(uintptr_t)req->b0.addr;
             u64 done = 0;
             Result rc = 0;
+            if (want > 0 && off < vo->total_size && want <= vo->total_size - off &&
+                vfs_try_cached_read(vo->vfs_slot, vo->total_size, off, want, dst)) {
+                done = want;
+            }
             while (done < want) {
                 const u64 chunk = (want - done) > 0x400000ull ? 0x400000ull : (want - done);
-                const NupVfsReadReq rreq = { vo->vfs_slot, 0u, off + done, chunk };
                 u64 got = 0;
-                spin_lock(&g_vfs_lock);
-                rc = cmif_call(g_vfs, NUPVFS_CMD_READ_ROMFS, &rreq, sizeof(rreq), &got, sizeof(got),
-                               false, INVALID_HANDLE, NULL, 0, dst + done, (size_t)chunk, NULL, NULL);
-                spin_unlock(&g_vfs_lock);
-                if (R_FAILED(rc)) {
-                    // Fallback through static .bss bounce buffer if kernel refuses to map
-                    // the game's VAM/alias buffer into nupvfs (0xd401 InvalidMemoryState).
-                    u64 bdone = 0;
-                    Result brc = 0;
-                    spin_lock(&g_bounce_lock);
-                    while (bdone < chunk) {
-                        const u64 bchunk = (chunk - bdone) > sizeof(g_vfs_bounce) ? sizeof(g_vfs_bounce) : (chunk - bdone);
-                        const NupVfsReadReq breq = { vo->vfs_slot, 0u, off + done + bdone, bchunk };
-                        u64 bgot = 0;
-                        spin_lock(&g_vfs_lock);
-                        brc = cmif_call(g_vfs, NUPVFS_CMD_READ_ROMFS, &breq, sizeof(breq), &bgot, sizeof(bgot),
-                                        false, INVALID_HANDLE, NULL, 0, g_vfs_bounce, (size_t)bchunk, NULL, NULL);
-                        spin_unlock(&g_vfs_lock);
-                        if (R_FAILED(brc)) break;
-                        if (bgot) s_memcpy(dst + done + bdone, g_vfs_bounce, (size_t)(bgot < bchunk ? bgot : bchunk));
-                        bdone += bgot;
-                        if (bgot < bchunk) break;
-                    }
-                    spin_unlock(&g_bounce_lock);
-                    if (R_FAILED(brc)) { rc = brc; break; }
-                    rc = 0;
-                    got = bdone;
-                }
+                rc = vfs_read_chunk(vo->vfs_slot, off + done, dst + done, chunk, &got);
+                if (R_FAILED(rc))
+                    break;
                 done += got;
                 if (got < chunk) break;
             }
-            // Failures, the first 4, then a heartbeat every 256 reads (shows whether loading goes on)
+            // Failures and the first 4 reads always log; periodic read heartbeats only run when
+            // telemetry is explicitly enabled so SD flushes never stall gameplay streaming.
             const u32 nread = __atomic_fetch_add(&g_log_vfs_reads, 1u, __ATOMIC_RELAXED);
-            if (R_FAILED(rc) || nread < 4u || (nread & 255u) == 0u) {
+            if (R_FAILED(rc) || nread < 4u ||
+                ((g_vfs_flags & NUPVFS_FLAG_TELEMETRY) && (nread & 1023u) == 0u)) {
                 char lb[160]; size_t lp = 0;
                 lp = s_append(lb, sizeof(lb), lp, "[vfs] read n=");
                 lp = s_append_u32(lb, sizeof(lb), lp, nread);
@@ -1684,8 +1862,8 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
                 }
                 if (R_SUCCEEDED(ipc_rc) && out_h != INVALID_HANDLE) {
                     if (s_strcmp(name, "fsp-srv") == 0) {
-                        sess_add(out_h, SESS_FSP_SRV);
                         __atomic_store_n(&g_fsp_via_sm, 1u, __ATOMIC_RELEASE);
+                        sess_add(out_h, SESS_FSP_SRV);
                     }
                     else if (s_strcmp(name, "aoc:u") == 0) sess_add(out_h, SESS_AOC);
                     else if (g_quirk_force_offline &&
@@ -2248,11 +2426,24 @@ static void mount_slot_via_vfs(const char* rom_dir, u32 prog_idx, u32* out_slot,
 
     const NupVfsMountReq req = { g_title_id, prog_idx, count };
     NupVfsMountReply rep = {};
-    if (R_SUCCEEDED(cmif_call(g_vfs, NUPVFS_CMD_MOUNT_ROMFS, &req, sizeof(req), &rep, sizeof(rep),
-                              false, INVALID_HANDLE, layers, pos, NULL, 0, NULL, NULL)) &&
-        rep.slot_id != 0) {
+    u32 mpidx = 0xFFFFFFFFu;
+    const Handle mvh = vfs_pool_acquire(&mpidx);
+    const Result mrc = cmif_call(mvh, NUPVFS_CMD_MOUNT_ROMFS, &req, sizeof(req), &rep, sizeof(rep),
+                                 false, INVALID_HANDLE, layers, pos, NULL, 0, NULL, NULL);
+    vfs_pool_release(mpidx);
+    if (R_SUCCEEDED(mrc) && rep.slot_id != 0) {
         *out_slot = rep.slot_id;
         *out_size = rep.total_size;
+        if (rep.slot_id <= 16u && rep.total_size >= 80u) {
+            u8 hdr80[80] = {};
+            u64 hgot = 0;
+            if (R_SUCCEEDED(vfs_read_chunk(rep.slot_id, 0ull, hdr80, 80ull, &hgot)) &&
+                hgot == 80u && rd64(hdr80 + 0) == 0x50ull) {
+                const u64 fdo = rd64(hdr80 + 0x48u);
+                if (fdo >= 80u && fdo <= rep.total_size)
+                    g_romfs_meta_end[rep.slot_id] = fdo;
+            }
+        }
     }
 }
 
@@ -2565,7 +2756,15 @@ void _init(void) {
     cmif_call(hen, 19u, NULL, 0, NULL, 0, false, INVALID_HANDLE, NULL, 0, NULL, 0, &g_hen_sm, NULL);
     char pname[64] = {};
     s_memcpy(pname, "nupvfs", 6);
-    cmif_call(hen, 22u, pname, sizeof(pname), NULL, 0, false, INVALID_HANDLE, NULL, 0, NULL, 0, &g_vfs, NULL);
+    for (u32 i = 0; i < SUBSDK_VFS_POOL; i++) {
+        Handle vh = INVALID_HANDLE;
+        if (R_FAILED(cmif_call(hen, 22u, pname, sizeof(pname), NULL, 0, false, INVALID_HANDLE,
+                               NULL, 0, NULL, 0, &vh, NULL)) || vh == INVALID_HANDLE)
+            break;
+        g_vfs_pool[g_vfs_pool_count++] = vh;
+    }
+    if (g_vfs_pool_count > 0)
+        g_vfs = g_vfs_pool[0];
     sd_close_session(hen);
 
     if (g_vfs != INVALID_HANDLE) {
