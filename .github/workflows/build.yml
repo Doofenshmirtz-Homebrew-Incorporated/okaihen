@@ -42,11 +42,13 @@ jobs:
         run: |
           docker build --build-arg DEVKIT_IMAGE=ounce-devkit \
               --output type=local,dest=out .
-          zip="okaihen.zip"
-          (cd out && zip -q -r -X "$zip" ro hen attach bootstrap.bin libkaihen)
-          (cd out && sha256sum "$zip" ro/main hen/main attach/subsdk attach/subsdk_cpu attach/subsdk_fps bootstrap.bin libkaihen/* > SHA256SUMS.txt)
-          cat out/SHA256SUMS.txt
+          mkdir -p dist
+          (cd out && zip -q -r -X ../dist/okaihen.zip .)
+          (cd dist && sha256sum okaihen.zip > SHA256SUMS.txt)
+          (cd out && find . -type f -printf '%P\0' | sort -z | xargs -0 sha256sum) >> dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
 
+      # GitHub zips the artifact itself, so it gets the files and not okaihen.zip.
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -59,9 +61,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="build-${GITHUB_SHA}"
-          zip="out/okaihen.zip"
+          zip="dist/okaihen.zip"
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" --clobber "$zip" out/SHA256SUMS.txt
+            gh release upload "$tag" --clobber "$zip" dist/SHA256SUMS.txt
             gh release edit "$tag" \
               --prerelease=false \
               --title "okaihen ${GITHUB_SHA::7}" \
@@ -71,5 +73,5 @@ jobs:
               --target "$GITHUB_SHA" \
               --title "okaihen ${GITHUB_SHA::7}" \
               --notes "Build from commit ${GITHUB_SHA}." \
-              "$zip" out/SHA256SUMS.txt
+              "$zip" dist/SHA256SUMS.txt
           fi
