@@ -502,6 +502,8 @@ Result PluginLauncher::startNewProcessOn(bool multicore, bool* out_retry) {
         return rc;
     }
     outcome_.new_process = process;
+    hen::logWrite("hen plugin %s: started on %s", outcome_.request.name.name,
+                  multicore ? "all cores" : "one core");
     return 0;
 }
 
