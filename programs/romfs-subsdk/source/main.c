@@ -16,6 +16,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "save_map.h"
+
 typedef uint8_t  u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
@@ -559,6 +561,20 @@ static void sd_mkdir_recursive(const char* path) {
     sd_mkdir(tmp);
 }
 
+static Result sd_rename_dir(const char* from, const char* to) {
+    if (g_sd == INVALID_HANDLE) return FS_RC_INVALID_ARG;
+    char a[SUBSDK_FS_MAX_PATH], b[SUBSDK_FS_MAX_PATH];
+    s_memset(a, 0, sizeof(a));
+    s_memset(b, 0, sizeof(b));
+    s_append(a, sizeof(a), 0, from);
+    s_append(b, sizeof(b), 0, to);
+    spin_lock(&g_sd_lock);
+    const Result rc = cmif_call_fs(g_sd, 6u /* RenameDirectory */, NULL, 0, NULL, 0, a, sizeof(a), b, sizeof(b),
+                                   NULL, 0, NULL, 0, NULL);
+    spin_unlock(&g_sd_lock);
+    return rc;
+}
+
 static bool sd_dir_exists(const char* path) {
     if (g_sd == INVALID_HANDLE) return false;
     char pbuf[SUBSDK_FS_MAX_PATH];
@@ -648,21 +664,52 @@ static void subsdk_log_line(const char* s) {
     s_memcpy(tls, saved_tls, sizeof(saved_tls));
 }
 
-static void format_save_dir(u64 app_id, u8 save_type, u16 save_idx, u64 sys_id,
-                            char* out, size_t out_sz) {
+static char g_save_map[4096]; // SAVE_MAP_PATH's text, read once from init
+
+// A user's save, in the folder Load-inator uses for it too (save_map.h). legacy is where native
+// boot kept one save for all users: it becomes the save of the first user who opens the game's
+// for writing (move) and has none yet.
+static void account_save_dir(const char* htid, const u64 uid[2], const char* legacy, bool move,
+                             char* out, size_t out_sz) {
+    if (uid[0] || uid[1]) {
+        char huid[SAVE_MAP_UID + 1u], dir[64];
+        hex64(uid[1], huid);
+        hex64(uid[0], huid + 16);
+        if (!save_map_find(g_save_map, huid, dir, sizeof(dir)))
+            s_append(dir, sizeof(dir), s_append(dir, sizeof(dir), 0, "user_"), huid);
+        size_t p = s_append(out, out_sz, 0, "/kaihen/saves/");
+        p = s_append(out, out_sz, p, dir);
+        if (move) sd_mkdir_recursive(out);
+        p = s_append(out, out_sz, p, "/");
+        s_append(out, out_sz, p, htid);
+        if (sd_dir_exists(out) || !sd_dir_exists(legacy)) return;
+        // Another thread may have moved it. If nobody has, it is used where it is: an empty new
+        // folder would hide the progress for good.
+        if (move && (R_SUCCEEDED(sd_rename_dir(legacy, out)) || sd_dir_exists(out))) return;
+    }
+    s_append(out, out_sz, 0, legacy);
+}
+
+static void format_save_dir(u64 app_id, u8 save_type, const u64 uid[2], u16 save_idx, u64 sys_id,
+                            bool move, char* out, size_t out_sz) {
     const u64 tid = app_id ? app_id : g_title_id;
     char htid[17], hsys[17];
     hex64(tid, htid);
-    size_t p = 0;
-    p = s_append(out, out_sz, p, "/kaihen/saves/");
+    // What the title's users share, as in Load-inator, which moved it from the old place if it could.
+    char old[64];
+    size_t p = s_append(out, out_sz, 0, "/kaihen/saves/system/");
     p = s_append(out, out_sz, p, htid);
+    s_append(old, sizeof(old), s_append(old, sizeof(old), 0, "/kaihen/saves/"), htid);
+    if (!sd_dir_exists(out) && sd_dir_exists(old)) p = s_append(out, out_sz, 0, old);
     p = s_append(out, out_sz, p, "/");
     if (save_type == 0u) {
         hex64(sys_id, hsys);
         p = s_append(out, out_sz, p, "sys_");
         p = s_append(out, out_sz, p, hsys);
     } else if (save_type == 1u) {
-        p = s_append(out, out_sz, p, "user");
+        char legacy[80];
+        s_append(legacy, sizeof(legacy), s_append(legacy, sizeof(legacy), 0, out), "user");
+        account_save_dir(htid, uid, legacy, move, out, out_sz);
     } else if (save_type == 2u) {
         p = s_append(out, out_sz, p, "bcat");
     } else if (save_type == 3u) {
@@ -1889,11 +1936,12 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
                 return 1;
             }
             if ((req.cmd == 51u || req.cmd == 52u || req.cmd == 53u) && g_sd != INVALID_HANDLE) {
-                u64 app_id = 0, sys_id = 0;
+                u64 app_id = 0, sys_id = 0, uid[2] = {};
                 u8 save_type = 1u;
                 u16 save_idx = 0u;
                 if (req.raw_in_bytes >= 8u + 0x24u) {
                     app_id = rd64(req.raw_in + 8u + 0x00u);
+                    s_memcpy(uid, req.raw_in + 8u + 0x08u, sizeof(uid));
                     sys_id = rd64(req.raw_in + 8u + 0x18u);
                     save_type = req.raw_in[8u + 0x20u];
                     s_memcpy(&save_idx, req.raw_in + 8u + 0x22u, 2u);
@@ -1904,7 +1952,23 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
                 VirtObj vo = {};
                 vo.kind = VOBJ_FS;
                 vo.read_only = is_ro;
-                format_save_dir(app_id, save_type, save_idx, sys_id, vo.sd_root, sizeof(vo.sd_root));
+                format_save_dir(app_id, save_type, uid, save_idx, sys_id, !is_ro && !is_other,
+                                vo.sd_root, sizeof(vo.sd_root));
+                {
+                    char lb[400]; size_t lp = 0;
+                    lp = s_append(lb, sizeof(lb), lp, "[save] type=");
+                    lp = s_append_u32(lb, sizeof(lb), lp, save_type);
+                    lp = s_append(lb, sizeof(lb), lp, " uid=");
+                    lp = s_append_hex(lb, sizeof(lb), lp, uid[1]);
+                    lp = s_append(lb, sizeof(lb), lp, ":");
+                    lp = s_append_hex(lb, sizeof(lb), lp, uid[0]);
+                    lp = s_append(lb, sizeof(lb), lp, " map=");
+                    lp = s_append_u32(lb, sizeof(lb), lp, g_save_map[0] ? 1u : 0u);
+                    lp = s_append(lb, sizeof(lb), lp, " ");
+                    lp = s_append(lb, sizeof(lb), lp, vo.sd_root);
+                    s_append(lb, sizeof(lb), lp, "\n");
+                    subsdk_log_line(lb);
+                }
                 if (is_other) {
                     if (!is_ro || !sd_dir_exists(vo.sd_root)) {
                         write_reply(m, req.is_domain, MAKERESULT(2u, 1002u), NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
@@ -2271,6 +2335,31 @@ static void scan_dlcs_on_sd(void) {
     sd_close_session(dir_h);
 }
 
+// Reads a text file of up to cap - 1 bytes; out is "" if there is none.
+static size_t sd_read_text(const char* path, char* out, size_t cap) {
+    out[0] = '\0';
+    if (g_sd == INVALID_HANDLE) return 0;
+    char pbuf[SUBSDK_FS_MAX_PATH];
+    s_memset(pbuf, 0, sizeof(pbuf));
+    s_append(pbuf, sizeof(pbuf), 0, path);
+    Handle fh = INVALID_HANDLE;
+    const u32 mode = 1u; // Read
+    spin_lock(&g_sd_lock);
+    const Result orc = cmif_call_fs(g_sd, 8u /* OpenFile */, &mode, sizeof(mode), NULL, 0,
+                                    pbuf, sizeof(pbuf), NULL, 0, NULL, 0, NULL, 0, &fh);
+    spin_unlock(&g_sd_lock);
+    if (R_FAILED(orc) || fh == INVALID_HANDLE) return 0;
+    const struct { u32 opt; u32 pad; s64 off; u64 sz; } rd = { 0u, 0u, 0ll, cap - 1 };
+    u64 got = 0;
+    const Result rrc = cmif_call_fs_ex(fh, 0u /* Read */, &rd, sizeof(rd), &got, sizeof(got),
+                                       NULL, 0, NULL, 0, NULL, 0, out, cap - 1, 1u /* NonSecure */, NULL);
+    sd_close_session(fh);
+    if (R_FAILED(rrc)) got = 0;
+    if (got > cap - 1) got = cap - 1;
+    out[got] = '\0';
+    return (size_t)got;
+}
+
 static void load_quirks(void) {
     // Built-in default matching nupQuirksDefaultForceOffline()
     g_quirk_force_offline = (g_title_id == 0x0100a7c01b792000ull);
@@ -2284,25 +2373,11 @@ static void load_quirks(void) {
     qp = s_append(qpath, sizeof(qpath), qp, tid_hex);
     s_append(qpath, sizeof(qpath), qp, ".ini");
 
-    Handle fh = INVALID_HANDLE;
-    const u32 mode = 1u; // Read
-    spin_lock(&g_sd_lock);
-    const Result orc = cmif_call_fs(g_sd, 8u /* OpenFile */, &mode, sizeof(mode), NULL, 0,
-                                    qpath, sizeof(qpath), NULL, 0, NULL, 0, NULL, 0, &fh);
-    spin_unlock(&g_sd_lock);
-    if (R_FAILED(orc) || fh == INVALID_HANDLE) return;
-
     // nup-loader writes the quirk ini from a 4 KiB buffer and extra_sac= is its last line, so a
     // shorter read can cut it off. Static: read once, from init.
     static char buf[4096];
-    s_memset(buf, 0, sizeof(buf));
-    const struct { u32 opt; u32 pad; s64 off; u64 sz; } rd = { 0u, 0u, 0ll, sizeof(buf) - 1 };
-    u64 got = 0;
-    const Result rrc = cmif_call_fs_ex(fh, 0u /* Read */, &rd, sizeof(rd), &got, sizeof(got),
-                                       NULL, 0, NULL, 0, NULL, 0, buf, sizeof(buf) - 1, 1u /* NonSecure */, NULL);
-    sd_close_session(fh);
-    if (R_FAILED(rrc) || got == 0) return;
-    buf[got < sizeof(buf) ? got : sizeof(buf) - 1] = '\0';
+    const size_t got = sd_read_text(qpath, buf, sizeof(buf));
+    if (!got) return;
 
     const char* p = buf;
     if (got >= 3 && (u8)p[0] == 0xEF && (u8)p[1] == 0xBB && (u8)p[2] == 0xBF)
@@ -2527,6 +2602,7 @@ void _init(void) {
         }
     }
     load_quirks();
+    sd_read_text(SAVE_MAP_PATH, g_save_map, sizeof(g_save_map));
     apply_handheld_boost_quirk();
     scan_dlcs_on_sd();
 
