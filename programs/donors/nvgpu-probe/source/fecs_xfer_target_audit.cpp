@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FECS external memory interface probe (mode 9): tests whether a host-driven
+// FECS external memory interface probe (mode 9, and mode 28 for the DMA ports
+// that mode 9 did not try): tests whether a host-driven
 // DMATRF data load can read external memory after selecting the FECS MEMIF
 // target (MEM_TARGET +0x409a20, mirroring FECS helper 0x509) and the DMATRF
 // SEC field. Only reads external memory; observation is via method 0x8b ->
@@ -19,6 +20,9 @@ constexpr u32 kLeaveTarget = 0xffffffffu;
 constexpr u32 kMemTargetVram = 0x80000002u;
 constexpr u32 kMemTargetSysNonCoh = 0x80000003u;
 constexpr u32 kMemTargetSysCoh = 0x80000004u;
+// Target 1 (virtual) as the helper's target_sel=1 path writes it. Never tried
+// on the host path; method 0x67 reads with it were dead (D12 v8).
+constexpr u32 kMemTargetVirtual = 0x80000000u;
 
 struct XferCase {
     const char* name;
@@ -43,11 +47,50 @@ constexpr XferCase kCases[] = {
     { "sec3-port3-vram",     3u, 3u, kMemTargetVram },
 };
 
+// Mode 28: DMA ports 5-7 x SEC 3..0 x every target. Targets that did not stall
+// in mode 9 come first; VRAM and the untested virtual target come last, so a
+// stall there (which aborts the rest) cannot hide the safer cases. Every case
+// runs, so all matches are logged.
+constexpr XferCase kAllPortCases[] = {
+#define KFX_PORT(p)                                                              \
+    { "sec3-port" #p "-init", p, 3u, kLeaveTarget },                             \
+    { "sec2-port" #p "-init", p, 2u, kLeaveTarget },                             \
+    { "sec1-port" #p "-init", p, 1u, kLeaveTarget },                             \
+    { "sec0-port" #p "-init", p, 0u, kLeaveTarget },                             \
+    { "sec3-port" #p "-sysncoh", p, 3u, kMemTargetSysNonCoh },                   \
+    { "sec2-port" #p "-sysncoh", p, 2u, kMemTargetSysNonCoh },                   \
+    { "sec1-port" #p "-sysncoh", p, 1u, kMemTargetSysNonCoh },                   \
+    { "sec0-port" #p "-sysncoh", p, 0u, kMemTargetSysNonCoh },                   \
+    { "sec3-port" #p "-syscoh", p, 3u, kMemTargetSysCoh },                       \
+    { "sec2-port" #p "-syscoh", p, 2u, kMemTargetSysCoh },                       \
+    { "sec1-port" #p "-syscoh", p, 1u, kMemTargetSysCoh },                       \
+    { "sec0-port" #p "-syscoh", p, 0u, kMemTargetSysCoh },
+    KFX_PORT(5u) KFX_PORT(6u) KFX_PORT(7u)
+#undef KFX_PORT
+#define KFX_LATE(p, t, tn)                                                       \
+    { "sec3-port" #p "-" tn, p, 3u, t }, { "sec2-port" #p "-" tn, p, 2u, t },    \
+    { "sec1-port" #p "-" tn, p, 1u, t }, { "sec0-port" #p "-" tn, p, 0u, t },
+    KFX_LATE(5u, kMemTargetVram, "vram") KFX_LATE(6u, kMemTargetVram, "vram")
+    KFX_LATE(7u, kMemTargetVram, "vram")
+    KFX_LATE(5u, kMemTargetVirtual, "virt") KFX_LATE(6u, kMemTargetVirtual, "virt")
+    KFX_LATE(7u, kMemTargetVirtual, "virt")
+#undef KFX_LATE
+};
+
+void quietAppend(const char*) {}
+
 } // namespace
 
-void probeFecsExternalTarget(u64 va_bar0, AppendFn append) {
+void probeFecsExternalTarget(u64 va_bar0, u32 mode, AppendFn append) {
     char line[1024];
-    append("\n[FECS External Target/SEC Data-Load Test (mode 9, MEM_TARGET + DMATRF, BAR0 0x409000)]\n");
+    const bool all_ports = (mode == 28);
+    const XferCase* cases = all_ports ? kAllPortCases : kCases;
+    const size_t case_count = all_ports ? sizeof(kAllPortCases) / sizeof(kAllPortCases[0])
+                                        : sizeof(kCases) / sizeof(kCases[0]);
+    u32 match_count = 0;
+    append(all_ports
+        ? "\n[FECS DMA Port Sweep (mode 28, ports 5-7 x SEC 0-3 x all targets, BAR0 0x409000)]\n"
+        : "\n[FECS External Target/SEC Data-Load Test (mode 9, MEM_TARGET + DMATRF, BAR0 0x409000)]\n");
     if (va_bar0 == 0) {
         append("  skipped: BAR0 unmapped\n  FECS RESULT: NOT OK (BAR0 unmapped)\n");
         return;
@@ -59,8 +102,8 @@ void probeFecsExternalTarget(u64 va_bar0, AppendFn append) {
     const bool readable = R_SUCCEEDED(qrc) && ((mi.perm & Perm_R) != 0);
     const bool writable = readable && ((mi.perm & Perm_Rw) == Perm_Rw);
     std::snprintf(line, sizeof(line),
-                  "  mode=9 va=0x%016llx query_rc=0x%08x type=%u perm=0x%x readable=%u writable=%u\n",
-                  static_cast<unsigned long long>(va_bar0), qrc,
+                  "  mode=%u va=0x%016llx query_rc=0x%08x type=%u perm=0x%x readable=%u writable=%u\n",
+                  mode, static_cast<unsigned long long>(va_bar0), qrc,
                   mi.type & 0xffu, mi.perm, readable ? 1u : 0u, writable ? 1u : 0u);
     append(line);
     if (!readable) {
@@ -181,14 +224,18 @@ void probeFecsExternalTarget(u64 va_bar0, AppendFn append) {
                 const u32 ext_base = kExternalTestAddr >> 8;
                 const u32 ext_off = kExternalTestAddr & 0xffu;
 
-                for (size_t i = 0; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
-                    if (external_load_ok || stuck_abort)
+                // Mode 28 runs 60 cases: per-register lines would overflow the
+                // 64 KiB report, so only each case's summary line is logged.
+                const AppendFn case_append = all_ports ? quietAppend : append;
+                port.setVerbose(!all_ports);
+                for (size_t i = 0; i < case_count; i++) {
+                    if ((external_load_ok && !all_ports) || stuck_abort)
                         break;
-                    const XferCase& tc = kCases[i];
+                    const XferCase& tc = cases[i];
 
                     if (i > 0 || observed_change) {
                         d84_restore_ok =
-                            writeD84Flag(port, append, orig_d84, "reset D[0xd84]") && d84_restore_ok;
+                            writeD84Flag(port, case_append, orig_d84, "reset D[0xd84]") && d84_restore_ok;
                     }
 
                     if (tc.mem_target != kLeaveTarget) {
@@ -231,7 +278,7 @@ void probeFecsExternalTarget(u64 va_bar0, AppendFn append) {
                     const bool stalled = !cmd_idle || pending_loads != 0u || pending_stores != 0u;
 
                     u32 val = 0, tries = 0;
-                    const bool read_ok = readD84(port, append, tc.name, &val, &tries);
+                    const bool read_ok = readD84(port, case_append, tc.name, &val, &tries);
                     const bool match = read_ok && (val == kExternalTestExpected);
                     const bool changed = read_ok && (val != orig_d84);
                     std::snprintf(line, sizeof(line),
@@ -244,8 +291,10 @@ void probeFecsExternalTarget(u64 va_bar0, AppendFn append) {
                     append(line);
 
                     if (match) {
+                        match_count++;
+                        if (!external_load_ok)
+                            matched_case = i;
                         external_load_ok = true;
-                        matched_case = i;
                         matched_value = val;
                     } else if (changed && !observed_change) {
                         observed_change = true;
@@ -266,7 +315,7 @@ void probeFecsExternalTarget(u64 va_bar0, AppendFn append) {
                     }
 
                     d84_restore_ok =
-                        writeD84Flag(port, append, orig_d84, "restore after test") && d84_restore_ok;
+                        writeD84Flag(port, case_append, orig_d84, "restore after test") && d84_restore_ok;
 
                     if (stalled) {
                         stuck_abort = true;
@@ -277,12 +326,13 @@ void probeFecsExternalTarget(u64 va_bar0, AppendFn append) {
                         append(line);
                     }
                 }
+                port.setVerbose(true);
 
                 if (external_load_ok) {
                     std::snprintf(line, sizeof(line),
-                                  "  external load result: MATCH case[%u] got=0x%08x (set D[0xd84] from PA 0x%08x)\n",
+                                  "  external load result: MATCH case[%u] got=0x%08x (set D[0xd84] from PA 0x%08x); %u of %u cases matched\n",
                                   static_cast<unsigned>(matched_case), matched_value,
-                                  kExternalTestAddr);
+                                  kExternalTestAddr, match_count, static_cast<unsigned>(case_count));
                     append(line);
                 } else if (observed_change) {
                     std::snprintf(line, sizeof(line),
@@ -340,9 +390,9 @@ void probeFecsExternalTarget(u64 va_bar0, AppendFn append) {
             }
         }
     } else if (!preflight_ok) {
-        append("  mode 9 skipped: prerequisite failed\n");
+        append("  skipped: prerequisite failed\n");
     } else {
-        append("  mode 9 skipped: HOST_INT_STATUS initially nonzero\n");
+        append("  skipped: HOST_INT_STATUS initially nonzero\n");
     }
 
     if (enable_written && !enable_restored && (port.readRaw(kFecsHostIntStatus) & 1u) == 0u) {
@@ -376,7 +426,7 @@ void probeFecsExternalTarget(u64 va_bar0, AppendFn append) {
         external_load_ok && d84_restore_ok && mem_target_restored &&
         dmatrf_regs_restored && enable_restored && mailbox_restored && status_clean;
     std::snprintf(line, sizeof(line),
-                  "  [FECS SUMMARY mode=9]\n"
+                  "  [FECS SUMMARY mode=%u]\n"
                   "    preflight=%s\n"
                   "    host_int_mask=%s\n"
                   "    original_D84_read=%s\n"
@@ -389,7 +439,7 @@ void probeFecsExternalTarget(u64 va_bar0, AppendFn append) {
                   "    mailbox_restore=%s\n"
                   "    host_int_status_clean=%s\n"
                   "  FECS RESULT: %s\n",
-                  preflight_ok ? "OK" : "FAIL",
+                  mode, preflight_ok ? "OK" : "FAIL",
                   checkWord(enable_written, int_masked),
                   checkWord(int_masked, orig_read_ok && orig_domain_ok),
                   checkWord(orig_domain_ok, dmatrf_configured),

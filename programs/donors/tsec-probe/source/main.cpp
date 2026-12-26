@@ -157,8 +157,8 @@ int main(int argc, char** argv) {
                       static_cast<unsigned long long>(out_sz));
         appendText(line);
 
-        // Query MemoryInfo only; never dereference 0x15500000 (MMIO) or
-        // 0x80d00000 (TSEC GSC carveout: CPU read triggers fatal MC SError).
+        // Query MemoryInfo only; never dereference IO MMIO or the 0x80d00000
+        // carveout. A CPU read of it caused a fatal SError and SoC lockup.
         if (R_SUCCEEDED(qrc) && va != 0) {
             MemoryInfo mi = {};
             u32 page_info = 0;

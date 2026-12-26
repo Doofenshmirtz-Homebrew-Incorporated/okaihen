@@ -304,6 +304,7 @@ struct NvKernelArgs {
     u32 sample_ram;
     u32 dump_offset; ///< Byte offset within PA 0x082000000 reserved RAM.
     u32 dump_size;   ///< Binary dump byte count; 0 = text report only.
+    u32 pin_hold_ms; ///< >0: pin a heap page, publish PA/sentinel, hold up to this many ms.
 };
 
 void buildArgPrefix(char out[6]) {
@@ -338,13 +339,17 @@ bool findArgsInAddressSpace(NvKernelArgs* out) {
                                               ? (info.size - off - 6)
                                               : (sizeof(buf) - 1);
                     std::memcpy(buf, p + off + 6, copy_n);
-                    unsigned int tag = 0, sample = 1, dump_offset = 0, dump_size = 0;
-                    if (std::sscanf(buf, "%x %u %x %x", &tag, &sample,
-                                    &dump_offset, &dump_size) >= 1) {
+                    unsigned int tag = 0, sample = 1, dump_offset = 0, dump_size = 0, pin_ms = 0;
+                    const int fields = std::sscanf(buf, "%x %u %x %x %u", &tag, &sample,
+                                                   &dump_offset, &dump_size, &pin_ms);
+                    if (fields >= 1) {
                         out->tag = tag;
                         out->sample_ram = sample;
                         out->dump_offset = dump_offset;
                         out->dump_size = dump_size;
+                        out->pin_hold_ms = (fields >= 5) ? pin_ms : 0u;
+                        if (out->pin_hold_ms > 30000u)
+                            out->pin_hold_ms = 30000u;
                         return true;
                     }
                 }
@@ -370,6 +375,19 @@ constexpr IoRegion kNvKernelIo[] = {
     { 0x017100000ULL, 0x00001000ULL, "mmio_17100000" },
     { 0x017140000ULL, 0x00001000ULL, "mmio_17140000" },
     { 0x01717e000ULL, 0x00001000ULL, "mmio_1717e000" },
+    // WPR1 probe: the FECS-stall region. If SVC 0x55 maps it, the CPU can
+    // read the protected region directly (dump_offset/dump_size args stream it).
+    { 0x0080000000ULL, 0x02000000ULL, "wpr1_32m_test" },
+    // Unexplored KAC-table MMIO ranges (nvservices rodata table):
+    { 0x00c00000ULL, 0x01200000ULL, "kac_c00000_18m" },
+    { 0x00610000ULL, 0x000f0000ULL, "kac_610000" },
+    { 0x00b60000ULL, 0x00020000ULL, "kac_b60000" },
+    { 0x0010a000ULL, 0x00002000ULL, "kac_pmu_10a000" },
+    { 0x00820000ULL, 0x00006000ULL, "kac_820000" },
+    { 0x00840000ULL, 0x00004000ULL, "kac_840000" },
+    { 0x00f10a000ULL, 0x00001000ULL, "kac_f10a000" },
+    { 0x00f110000ULL, 0x00001000ULL, "kac_f110000" },
+    { 0x013e40000ULL, 0x0000b000ULL, "kac_13e40000" },
 };
 
 // Tests the full nvkernel physical-pinning sequence (nvkernel-backing.md):
@@ -414,8 +432,141 @@ void testPinSequence(const char* label, u64 va, u64 size) {
     g_relay.flush();
 }
 
+static inline void dcCivac(const void* addr) {
+    asm volatile("dc civac, %0" :: "r"(addr) : "memory");
+}
+
+static inline void dsbSy() {
+    asm volatile("dsb sy" ::: "memory");
+}
+
 alignas(0x1000) static char g_static_heap[0x10000];
 alignas(0x1000) static u8 g_bss_pin_page[0x2000];
+
+void runPinHoldOracle(u32 tag, u32 hold_ms) {
+    char line[320];
+    NvKernelRelayControl* c = g_relay.control();
+    if (!c) {
+        g_relay.close();
+        return;
+    }
+
+    void* heap_addr = nullptr;
+    const Result hrc = svcSetHeapSize(&heap_addr, 0x200000);
+    u64 va = reinterpret_cast<u64>(heap_addr);
+    const u32 sentinel = 0x53320000u | (tag & 0xffffu);
+    Result r80 = 0xffffffffu;
+    Result r81 = 0xffffffffu;
+    PhysExtent ex = {};
+    u32 readback = 0u;
+    u64 exact_pa = 0ULL;
+
+    if (R_SUCCEEDED(hrc) && heap_addr != nullptr) {
+        volatile u32* words = reinterpret_cast<volatile u32*>(heap_addr);
+        for (u32 i = 0; i < 16u; i++)
+            words[i] = sentinel;
+        // EL0-safe clean+invalidate to PoC (dc ivac is EL1-only on ARMv8-A),
+        // reload from DRAM to prove persistence, then clean+invalidate again
+        // before FECS reads the line.
+        dcCivac(heap_addr);
+        dsbSy();
+        readback = words[0];
+        dcCivac(heap_addr);
+        dsbSy();
+
+        r80 = svcNvSetMemoryAttr80(va, 0x1000ULL, 0x20u, 0x20u);
+        if (R_SUCCEEDED(r80))
+            r81 = svcNvQueryPhysicalExtent81(&ex, CUR_PROCESS_HANDLE, va, 0x1000ULL);
+        if (R_SUCCEEDED(r81) && va >= ex.virt_base && (va - ex.virt_base) < ex.size)
+            exact_pa = ex.phys_base + (va - ex.virt_base);
+    }
+
+    const bool pin_ok = R_SUCCEEDED(hrc) && heap_addr != nullptr && readback == sentinel &&
+                        R_SUCCEEDED(r80) && R_SUCCEEDED(r81) && exact_pa != 0ULL &&
+                        ex.size >= 0x1000ULL && (exact_pa >> 40) == 0ULL;
+    c->pin_pa_lo = static_cast<u32>(exact_pa & 0xffffffffULL);
+    c->pin_pa_hi = static_cast<u32>((exact_pa >> 32) & 0xffULL);
+    c->pin_sentinel = sentinel;
+    c->pin_readback = readback;
+    c->pin_status = pin_ok ? 0u : 0xE010u;
+    c->error = pin_ok ? 0u : 0xE010u;
+    std::snprintf(line, sizeof(line),
+                  "[nvkernel-probe] pinhold tag=%04x heap=0x%016llx pin_va=0x%016llx "
+                  "vbase=0x%016llx pa=0x%010llx len=0x%llx sentinel=0x%08x rb=0x%08x "
+                  "hrc=0x%08x r80=0x%08x r81=0x%08x %s\n",
+                  tag & 0xffffu,
+                  static_cast<unsigned long long>(reinterpret_cast<u64>(heap_addr)),
+                  static_cast<unsigned long long>(va),
+                  static_cast<unsigned long long>(ex.virt_base),
+                  static_cast<unsigned long long>(exact_pa),
+                  static_cast<unsigned long long>(ex.size),
+                  sentinel, readback, hrc, r80, r81, pin_ok ? "OK" : "FAIL");
+    appendText(line);
+    g_relay.flush();
+    __sync_synchronize();
+    c->phase = pin_ok ? NvKernelRelayPhase_PinReady : NvKernelRelayPhase_Error;
+    __sync_synchronize();
+
+    if (pin_ok) {
+        const u64 deadline = armGetSystemTick() + armNsToTicks(static_cast<u64>(hold_ms) * 1000000ULL);
+        while (c->ack == 0u && armGetSystemTick() < deadline)
+            svcSleepThread(10000000ULL);
+
+        // v9/D13 CPU-side verification read.  After the FECS run (the launcher
+        // acks only after the nvgpu-probe report was fetched), clean+invalidate
+        // the line and read the first word back from DRAM.  The nvgpu-probe
+        // store marker is deterministically derived from this sentinel
+        // (sentinel ^ 0xa5a55a5a, with the same zero/no-op fallback rule), so
+        // the donor can name the verdict itself.  Before the FECS run the line
+        // was left invalidated by the dcCivac above, so FECS DMA writes to
+        // DRAM are visible to this read.
+        dcCivac(heap_addr);
+        dsbSy();
+        volatile u32* verify_words = reinterpret_cast<volatile u32*>(heap_addr);
+        const u32 observed = verify_words[0];
+        u32 expected_marker = sentinel ^ 0xa5a55a5au;
+        if (expected_marker == 0u || expected_marker == sentinel)
+            expected_marker = 0x5a5aa5a5u;
+        const u32 verdict_state = (observed == expected_marker) ? 2u
+                                : (observed == sentinel) ? 1u : 3u;
+        __sync_synchronize();
+        c->post_fecs_page0 = observed;
+        c->post_fecs_state = verdict_state;
+        __sync_synchronize();
+        std::snprintf(line, sizeof(line),
+                      "[nvkernel-probe] post-fecs page0=0x%08x sentinel=0x%08x "
+                      "marker_expected=0x%08x state=%u %s\n",
+                      observed, sentinel, expected_marker, verdict_state,
+                      verdict_state == 2u
+                          ? "MARKER-WRITTEN (FECS DMA store hit CPU DRAM)"
+                          : (verdict_state == 1u ? "UNCHANGED (no FECS store landed)"
+                                                 : "CHANGED-OTHER (investigate)"));
+        appendText(line);
+        g_relay.flush();
+        __sync_synchronize();
+    }
+
+    Result r82 = 0xffffffffu;
+    Result r80_clr = 0xffffffffu;
+    if (R_SUCCEEDED(r80) && (R_SUCCEEDED(r81) || ex.size >= 0x1000ULL)) {
+        const u64 rel_size = (ex.size >= 0x1000ULL) ? ex.size : 0x1000ULL;
+        r82 = svcNvReleasePhysicalExtent82(CUR_PROCESS_HANDLE, va, rel_size);
+        r80_clr = svcNvSetMemoryAttr80(va, 0x1000ULL, 0x20u, 0x0u);
+    }
+    if (heap_addr != nullptr) {
+        void* dummy = nullptr;
+        svcSetHeapSize(&dummy, 0);
+    }
+    std::snprintf(line, sizeof(line),
+                  "[nvkernel-probe] pinrelease tag=%04x ack=%u r82=0x%08x r80clr=0x%08x\n",
+                  tag & 0xffffu, c->ack, r82, r80_clr);
+    appendText(line);
+    g_relay.flush();
+    __sync_synchronize();
+    c->phase = NvKernelRelayPhase_Done;
+    __sync_synchronize();
+    g_relay.close();
+}
 
 } // namespace
 
@@ -438,9 +589,15 @@ int main(int argc, char** argv) {
     if (R_FAILED(smInitialize()))
         return 1;
 
-    NvKernelArgs args = { 0x1000u, 1u, 0u, 0u };
+    NvKernelArgs args = { 0x1000u, 1u, 0u, 0u, 0u };
     const bool found_args = findArgsInAddressSpace(&args);
     g_relay.open(args.tag);
+
+    if (args.pin_hold_ms > 0u) {
+        runPinHoldOracle(args.tag, args.pin_hold_ms);
+        smExit();
+        return 0;
+    }
 
     u64 own_pid = 0;
     svcGetProcessId(&own_pid, CUR_PROCESS_HANDLE);

@@ -121,6 +121,21 @@ static Result nv_ioctl3(Service* drv, s32 fd, u32 req,
         });
 }
 
+static const char* classify_sm_rc(Result rc, char* buf, size_t buf_sz) {
+    if (R_SUCCEEDED(rc))
+        return "OK";
+    const u32 mod = R_MODULE(rc);
+    const u32 desc = R_DESCRIPTION(rc);
+    if (mod == 21 && desc == 2)
+        return "DENIED (sm:NotAllowed)";
+    if (mod == 21 && desc == 3)
+        return "MAX_SESSIONS (sm:OutOfSessions)";
+    if (mod == 21 && desc == 7)
+        return "INVALID_NAME";
+    snprintf(buf, buf_sz, "ERR (m=%u d=%u)", mod, desc);
+    return buf;
+}
+
 void probe_sm_sweep(Service* sm_proxy, FILE* log) {
     static const char* kServices[] = {
         "nvdrvdbg", "nvdrv:t", "nvdrv:s", "nvdrv:v",
@@ -128,12 +143,13 @@ void probe_sm_sweep(Service* sm_proxy, FILE* log) {
         "tsec:m", "host1x",
     };
     char line[192];
+    char status_buf[48];
     probe_log_line(log, "--- SM GPU/TSEC surface sweep ---");
     for (size_t i = 0; i < sizeof(kServices) / sizeof(kServices[0]); i++) {
         Handle h = INVALID_HANDLE;
         Result rc = probe_open_via_proxy(sm_proxy, kServices[i], &h);
         snprintf(line, sizeof(line), "  %-10s rc=0x%08x (%s)",
-                 kServices[i], rc, R_SUCCEEDED(rc) ? "OK" : "FAIL");
+                 kServices[i], rc, classify_sm_rc(rc, status_buf, sizeof(status_buf)));
         probe_log_line(log, line);
         if (R_SUCCEEDED(rc) && h != INVALID_HANDLE)
             svcCloseHandle(h);
@@ -168,6 +184,8 @@ void probe_nvdrvdbg_all(Service* sm_proxy, FILE* log) {
         probe_log_line(log, line);
 
         // Parse comma-separated node list dynamically and read every node via cmd 3.
+        // Note: in prod nvservices, read('ELPG Enable') is hardcoded to return 4
+        // (0x106160) and read('ELPG Stats') is hardcoded to return 2 (0x106170).
         if (R_SUCCEEDED(lrc) && list_buf[0]) {
             char copy[2048];
             snprintf(copy, sizeof(copy), "%s", list_buf);
@@ -191,30 +209,39 @@ void probe_nvdrvdbg_all(Service* sm_proxy, FILE* log) {
                             { p, strlen(p) + 1 },
                             { out_buf, sizeof(out_buf) - 1 },
                         });
-                    snprintf(line, sizeof(line), "[nvdrvdbg] read('%s')=0x%08x status=%u len=%zu",
-                             p, rrc, rstat, strlen(out_buf));
+                    const char* note = "";
+                    if (R_SUCCEEDED(rrc) && rstat == 4 && strcmp(p, "ELPG Enable") == 0)
+                        note = " (prod stub)";
+                    else if (R_SUCCEEDED(rrc) && rstat == 2 && strcmp(p, "ELPG Stats") == 0)
+                        note = " (prod stub)";
+                    snprintf(line, sizeof(line), "[nvdrvdbg] read('%s')=0x%08x status=%u len=%zu%s",
+                             p, rrc, rstat, strlen(out_buf), note);
                     probe_log_line(log, line);
-                    if (R_SUCCEEDED(rrc) && out_buf[0] && log) {
-                        fprintf(log, "--- %s ---\n%s\n--- end ---\n", p, out_buf);
-                        fflush(log);
+                    if (R_SUCCEEDED(rrc) && out_buf[0]) {
+                        snprintf(line, sizeof(line), "  val='%s'", out_buf);
+                        probe_log_line(log, line);
                     }
                 }
                 p = comma ? (comma + 1) : NULL;
             }
         }
-        serviceDispatchIn(&dbg, 1, token);
+        Result crc = serviceDispatchIn(&dbg, 1, token);
+        snprintf(line, sizeof(line), "[nvdrvdbg] cmd1(close)=0x%08x", crc);
+        probe_log_line(log, line);
     }
     serviceClose(&dbg);
 }
 
 void probe_nvgem_status(Service* sm_proxy, FILE* log) {
     char line[256];
+    char status_buf[48];
 
     // nvgem:c (INvGemControl): cmd 0 init -> s32 status; cmd 7 snapshot -> 16B.
     {
         Service gem = {};
         Result rc = probe_open_service(sm_proxy, "nvgem:c", &gem);
-        snprintf(line, sizeof(line), "[nvgem:c] open=0x%08x", rc);
+        snprintf(line, sizeof(line), "[nvgem:c] open=0x%08x (%s)",
+                 rc, classify_sm_rc(rc, status_buf, sizeof(status_buf)));
         probe_log_line(log, line);
         if (R_SUCCEEDED(rc)) {
             s32 st = -1;
@@ -237,11 +264,13 @@ void probe_nvgem_status(Service* sm_proxy, FILE* log) {
         }
     }
 
-    // nvgem:cd (INvGemCoreDump): cmd 0 init -> s32; cmd 1 record (16B); cmd 3 size (16B).
+    // nvgem:cd (INvGemCoreDump): cmd 0 init -> s32; cmd 1 -> {s32 status, u32 pad, u64 record_id};
+    // cmd 3 -> {s32 status, u32 pad, u64 avail_bytes} (verified from nvservices 0x6240..0x6320).
     {
         Service cd = {};
         Result rc = probe_open_service(sm_proxy, "nvgem:cd", &cd);
-        snprintf(line, sizeof(line), "[nvgem:cd] open=0x%08x", rc);
+        snprintf(line, sizeof(line), "[nvgem:cd] open=0x%08x (%s)",
+                 rc, classify_sm_rc(rc, status_buf, sizeof(status_buf)));
         probe_log_line(log, line);
         if (R_SUCCEEDED(rc)) {
             s32 st = -1;
@@ -249,13 +278,18 @@ void probe_nvgem_status(Service* sm_proxy, FILE* log) {
             snprintf(line, sizeof(line), "[nvgem:cd] cmd0(init)=0x%08x status=%d", rc, st);
             probe_log_line(log, line);
 
-            u32 r1[4] = {}, r3[4] = {};
-            Result rc1 = serviceDispatchOut(&cd, 1, r1);
-            Result rc3 = serviceDispatchOut(&cd, 3, r3);
+            struct {
+                s32 status;
+                u32 pad;
+                u64 value;
+            } rec = {}, sz = {};
+            Result rc1 = serviceDispatchOut(&cd, 1, rec);
+            Result rc3 = serviceDispatchOut(&cd, 3, sz);
             snprintf(line, sizeof(line),
-                     "[nvgem:cd] cmd1=0x%08x {%08x %08x %08x %08x}  cmd3=0x%08x {%08x %08x %08x %08x}",
-                     rc1, r1[0], r1[1], r1[2], r1[3],
-                     rc3, r3[0], r3[1], r3[2], r3[3]);
+                     "[nvgem:cd] cmd1(record)=0x%08x status=%d%s id=0x%" PRIx64
+                     "  cmd3(size)=0x%08x status=%d bytes=%" PRIu64,
+                     rc1, rec.status, (rec.status == -22) ? " (no dump)" : "", rec.value,
+                     rc3, sz.status, sz.value);
             probe_log_line(log, line);
             serviceClose(&cd);
         }
@@ -467,6 +501,42 @@ static void probe_nvdrv_service(Service* sm_proxy, const char* svc_name,
                             u32 rel[6] = { cr.id, 0, 0, 0, 0, 0 };
                             u32 rst = 0;
                             nv_ioctl1(&drv, fd, 0xc0180105u, rel, sizeof(rel), &rst);
+                        }
+                    } else if (strcmp(kDevices[i], "/dev/tegra-soc-hwpm") == 0) {
+                        // Verified from nvservices 0x10d2d0 / table 0x16bc70:
+                        // nr=0 device_info (16B), nr=2 resource_info (260B, 32x8B + u32 count).
+                        u32 dinfo[4] = {};
+                        u32 hst = 0;
+                        Result hrc = nv_ioctl1(&drv, fd, 0xc0105000u, dinfo, sizeof(dinfo), &hst);
+                        snprintf(line, sizeof(line),
+                                 "    [hwpm] device_info rc=0x%08x st=0x%x {0x%x, 0x%x, 0x%x, 0x%x}",
+                                 hrc, hst, dinfo[0], dinfo[1], dinfo[2], dinfo[3]);
+                        probe_log_line(log, line);
+
+                        struct {
+                            struct {
+                                u16 id;
+                                u16 status;
+                                u32 reserved;
+                            } q[32];
+                            u32 num_queries;
+                        } rinfo = {};
+                        rinfo.num_queries = 19;
+                        for (u16 r = 0; r < 19; r++)
+                            rinfo.q[r].id = r;
+                        hst = 0;
+                        hrc = nv_ioctl1(&drv, fd, 0xc1045002u, &rinfo, sizeof(rinfo), &hst);
+                        snprintf(line, sizeof(line),
+                                 "    [hwpm] resource_info(0..18) rc=0x%08x st=0x%x", hrc, hst);
+                        probe_log_line(log, line);
+                        if (R_SUCCEEDED(hrc) && hst == 0) {
+                            char rbuf[256] = "    [hwpm] res_status:";
+                            size_t pos = strlen(rbuf);
+                            for (u32 r = 0; r < 19 && pos + 12 < sizeof(rbuf); r++) {
+                                pos += (size_t)snprintf(rbuf + pos, sizeof(rbuf) - pos,
+                                                        " %u:%u", r, rinfo.q[r].status);
+                            }
+                            probe_log_line(log, rbuf);
                         }
                     }
                 }

@@ -9,6 +9,8 @@
 //   op=0: OpInfo (memory map + threads + regs)
 //   op=1: OpRead (raw bytes [addr, addr + size))
 //   op=2: OpProbe (SAC reachability + csrng read + attach test on target_pid)
+//   op=4: OpWatch (stay resident; watch the boot processes pid..addr for size
+//         seconds and dump the first ones that become attachable)
 // When tag_hex != 0, publishes as "khcr-<tag>.bin" with unique ErrorCode
 // "2998-<tag>" (bypassing erpt:c dedup); tag_hex == 0 preserves legacy
 // "kaihen-creport.bin" / "2999-0001" for donor-ctl compatibility.
@@ -18,9 +20,11 @@
 
 namespace {
 
-constexpr u32 OpInfo  = 0;
-constexpr u32 OpRead  = 1;
-constexpr u32 OpProbe = 2;
+constexpr u32 OpInfo     = 0;
+constexpr u32 OpRead     = 1;
+constexpr u32 OpProbe    = 2;
+constexpr u32 OpPidSweep = 3;
+constexpr u32 OpWatch    = 4;
 constexpr size_t MaxPayload = 128 * 1024;
 
 struct CreportDumpArgs {
@@ -252,6 +256,53 @@ size_t runCreportProbe(u64 target_pid, u32 tag, u8* dst, size_t max_dst) {
     return pos;
 }
 
+size_t runPidSweep(u64 start_pid, u64 end_pid, u32 tag, u8* dst, size_t max_dst) {
+    size_t pos = 0;
+    auto append = [&](const char* s) {
+        const size_t n = std::strlen(s);
+        if (pos + n < max_dst - 1) {
+            std::memcpy(dst + pos, s, n);
+            pos += n;
+            dst[pos] = '\0';
+        }
+    };
+
+    if (start_pid == 0)
+        start_pid = 1;
+    if (end_pid < start_pid || end_pid > start_pid + 256)
+        end_pid = start_pid + 80;
+
+    u64 own_pid = 0;
+    svcGetProcessId(&own_pid, CUR_PROCESS_HANDLE);
+
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "=== kaiHEN creport-dump LOW-PID KIP SWEEP ===\n"
+                  "own_pid=%llu range=[%llu..%llu] tag=%04x\n\n",
+                  static_cast<unsigned long long>(own_pid),
+                  static_cast<unsigned long long>(start_pid),
+                  static_cast<unsigned long long>(end_pid), tag);
+    append(line);
+
+    for (u64 pid = start_pid; pid <= end_pid; pid++) {
+        if (pid == own_pid)
+            continue;
+        Handle dbg = INVALID_HANDLE;
+        const Result arc = svcDebugActiveProcess(&dbg, pid);
+        std::snprintf(line, sizeof(line), "  pid=%3llu debug_rc=0x%08x\n",
+                      static_cast<unsigned long long>(pid), arc);
+        append(line);
+        if (R_SUCCEEDED(arc) && dbg != INVALID_HANDLE) {
+            Result irc = 0;
+            pos += dumpProcessInfo(dbg, dst + pos, max_dst - pos, &irc);
+            svcCloseHandle(dbg);
+        }
+    }
+
+    append("\n=== DONE ===\n");
+    return pos;
+}
+
 void publishViaErpt(const u8* payload, size_t payload_size, u32 tag) {
     Service erpt_c = {};
     if (R_FAILED(smGetService(&erpt_c, "erpt:c")))
@@ -306,6 +357,106 @@ void publishViaErpt(const u8* payload, size_t payload_size, u32 tag) {
     serviceClose(&erpt_c);
 }
 
+//-----------------------------------------------------------------------------
+// OpWatch
+//-----------------------------------------------------------------------------
+
+constexpr u32 WatchMaxPid = 16;
+constexpr u32 WatchMaxReports = 40;       // tags tag..tag+39 belong to one run
+constexpr size_t WatchChunk = 0xf000;     // erpt attachments end at 64 KiB
+constexpr Result StillRunning = 0xfa01;
+
+u32 g_watch_index;
+
+void watchPublish(u32 tag, const void* data, size_t size) {
+    if (g_watch_index < WatchMaxReports)
+        publishViaErpt(static_cast<const u8*>(data), size, tag + g_watch_index++);
+}
+
+/// Saves the process's map and threads, then its code and read-only data.
+void watchDump(Handle dbg, u64 pid, u32 tag) {
+    Result rc = 0;
+    size_t n = dumpProcessInfo(dbg, g_payload, WatchChunk, &rc);
+    watchPublish(tag, g_payload, n);
+
+    struct ChunkHeader { char magic[8]; u64 pid, addr, size; } header = {"KHCWMEM", pid, 0, 0};
+    u64 addr = 0;
+    for (u32 i = 0; i < 256; i++) {
+        MemoryInfo mi = {};
+        u32 pi = 0;
+        if (R_FAILED(svcQueryDebugProcessMemory(&mi, &pi, dbg, addr)))
+            break;
+        const u32 type = mi.type & 0xffu;
+        if (type == MemType_CodeStatic || type == MemType_CodeMutable) {
+            for (u64 off = 0; off < mi.size && g_watch_index < WatchMaxReports - 1; off += WatchChunk) {
+                const u64 want = mi.size - off < WatchChunk ? mi.size - off : WatchChunk;
+                header.addr = mi.addr + off;
+                header.size = dumpProcessMemory(dbg, header.addr, want,
+                                                g_payload + sizeof(header), want, &rc);
+                std::memcpy(g_payload, &header, sizeof(header));
+                if (header.size)
+                    watchPublish(tag, g_payload, sizeof(header) + header.size);
+            }
+        }
+        const u64 next = mi.addr + mi.size;
+        if (next <= addr)
+            break;
+        addr = next;
+    }
+}
+
+/// Report 0 is the starting state. Later reports follow only from a change,
+/// so a quiet run writes two reports in all.
+void runWatch(u64 first, u64 last, u64 seconds, u32 tag) {
+    static char text[4096];
+    size_t pos = 0;
+    const auto say = [&pos](const char* fmt, auto... args) {
+        const int n = std::snprintf(text + pos, sizeof(text) - pos, fmt, args...);
+        if (n > 0)
+            pos = pos + n < sizeof(text) ? pos + n : sizeof(text) - 1;
+    };
+    if (first == 0)
+        first = 1;
+    if (last > WatchMaxPid)
+        last = WatchMaxPid;
+
+    Result state[WatchMaxPid + 1] = {};
+    say("=== boot process watch, pids %lu..%lu, %lu s ===\n", first, last, seconds);
+    const u64 start = armGetSystemTick();
+    const u64 end = start + armNsToTicks(seconds * 1000000000ULL);
+    for (bool baseline = true; baseline || armGetSystemTick() < end; baseline = false) {
+        for (u64 pid = first; pid <= last; pid++) {
+            // Once a process was attached, its result stays 0: do not repeat.
+            if (!baseline && R_SUCCEEDED(state[pid]))
+                continue;
+            Handle dbg = INVALID_HANDLE;
+            const Result rc = svcDebugActiveProcess(&dbg, pid);
+            if (baseline)
+                say("  pid=%lu 0x%08x %s\n", pid, rc,
+                    rc == StillRunning ? "running" : rc == 0x40a01 ? "no process" : "");
+            else if (rc != state[pid])
+                say("  +%lu ms pid=%lu 0x%08x -> 0x%08x %s\n",
+                    armTicksToNs(armGetSystemTick() - start) / 1000000, pid, state[pid], rc,
+                    R_SUCCEEDED(rc) ? "ATTACHED" : rc == 0x40a01 ? "exited" : "");
+            const bool changed = !baseline && rc != state[pid];
+            state[pid] = rc;
+            if (changed)
+                watchPublish(tag, text, pos);  // before the dump, which may fail
+            if (R_SUCCEEDED(rc)) {
+                watchDump(dbg, pid, tag);
+                svcCloseHandle(dbg);
+            }
+        }
+        if (baseline)
+            watchPublish(tag, text, pos);
+        svcSleepThread(50000000ULL);
+    }
+    say("  watch ended\n");
+    if (g_watch_index >= WatchMaxReports)
+        g_watch_index = WatchMaxReports - 1;
+    watchPublish(tag, text, pos);
+}
+
 } // namespace
 
 extern "C" {
@@ -328,9 +479,17 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (args.op == OpWatch) {
+        runWatch(args.target_pid, args.addr, args.size, args.tag);
+        smExit();
+        return 0;
+    }
+
     size_t produced = 0;
     if (args.op == OpProbe) {
         produced = runCreportProbe(args.target_pid, args.tag, g_payload, sizeof(g_payload));
+    } else if (args.op == OpPidSweep) {
+        produced = runPidSweep(args.target_pid, args.addr, args.tag, g_payload, sizeof(g_payload));
     } else {
         Handle dbg = INVALID_HANDLE;
         const Result attach_rc = svcDebugActiveProcess(&dbg, args.target_pid);

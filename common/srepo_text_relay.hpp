@@ -137,6 +137,19 @@ public:
         return waitForAck(1, 0xE001u);
     }
 
+    // Asks the NRO to save the report before the donor does something that may
+    // crash the console. Sequence numbers must rise. Returns false when the
+    // report was not confirmed saved. Do not mix with signalTextReady().
+    bool checkpoint(const char* report, size_t pos, uint32_t seq) {
+        NvKernelRelayControl* c = control();
+        if (!c)
+            return false;
+        flush(report, pos);
+        c->seq = seq;
+        __sync_synchronize();
+        return waitForAck(seq, 0xE001u);
+    }
+
     void finishDone() {
         NvKernelRelayControl* c = control();
         if (c) {
@@ -169,11 +182,6 @@ public:
         active_ = false;
     }
 
-private:
-    size_t dataSlots() const {
-        return (active_ && num_slots_ > 1) ? num_slots_ - 1 : (active_ ? num_slots_ : 0);
-    }
-
     NvKernelRelayControl* control() {
         if (!active_ || num_slots_ < 2)
             return nullptr;
@@ -181,6 +189,11 @@ private:
         if (slot_sz_[last] < HeaderReserve + sizeof(NvKernelRelayControl))
             return nullptr;
         return reinterpret_cast<NvKernelRelayControl*>(base_ + slot_off_[last] + HeaderReserve);
+    }
+
+private:
+    size_t dataSlots() const {
+        return (active_ && num_slots_ > 1) ? num_slots_ - 1 : (active_ ? num_slots_ : 0);
     }
 
     void initControl() {

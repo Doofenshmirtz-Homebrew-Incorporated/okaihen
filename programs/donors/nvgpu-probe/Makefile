@@ -21,7 +21,7 @@ $(OUT):
 $(OUT)/switch.specs: $(LIBOUNCE)/switch.specs | $(OUT)
 	sed 's|%:getenv(DEVKITPRO /lib\(nx\|ounce\)/switch.ld)|$(abspath $(LIBOUNCE))/switch.ld|' $< > $@
 
-OBJS := $(OUT)/main.o $(OUT)/el1_audit.o $(OUT)/track_audit.o $(OUT)/fecs_audit.o $(OUT)/fecs_method_audit.o $(OUT)/fecs_xfer_audit.o $(OUT)/fecs_xfer_target_audit.o $(OUT)/fecs_ext_read_audit.o
+OBJS := $(OUT)/main.o $(OUT)/el1_audit.o $(OUT)/track_audit.o $(OUT)/fecs_audit.o $(OUT)/fecs_method_audit.o $(OUT)/fecs_xfer_audit.o $(OUT)/fecs_xfer_target_audit.o $(OUT)/fecs_ext_read_audit.o $(OUT)/fecs_ext_write_audit.o $(OUT)/gmmu_donor.o
 
 $(OUT)/%.o: source/%.cpp | $(OUT)
 	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@

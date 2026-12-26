@@ -10,6 +10,28 @@
 namespace nvgpu_audit {
 namespace fecs {
 
+constexpr u32 kPfbMmuInvalidPdb = 0x00100cb8u;
+constexpr u32 kPfbMmuFaultAddrLo = 0x00100e4cu;
+constexpr u32 kPfbMmuFaultAddrHi = 0x00100e54u;
+constexpr u32 kPfbMmuFaultStatus = 0x00100e60u;
+constexpr u32 kPfbWpr1fa800 = 0x001fa800u;
+constexpr u32 kPfbWpr1fa804 = 0x001fa804u;
+constexpr u32 kPfbWpr1fa814 = 0x001fa814u;
+constexpr u32 kPfbWpr1fa818 = 0x001fa818u;
+constexpr u32 kPfbWpr1fa81c = 0x001fa81cu;
+constexpr u32 kPfbWpr1fa820 = 0x001fa820u;
+constexpr u32 kPfbWpr1fa824 = 0x001fa824u;
+constexpr u32 kPfbWpr1fa828 = 0x001fa828u;
+constexpr u32 kPfbWpr1fa82c = 0x001fa82cu;
+constexpr u32 kPfbWpr1fa830 = 0x001fa830u;
+constexpr u32 kPfbWpr1fa840 = 0x001fa840u;
+constexpr u32 kPfbWpr1fa844 = 0x001fa844u;
+constexpr u32 kPfbWpr1fa848 = 0x001fa848u;
+constexpr u32 kPfbWpr1fa854 = 0x001fa854u;
+constexpr u32 kPfbWpr1fa864 = 0x001fa864u;
+constexpr u32 kPgraphStatus1 = 0x00400704u;
+constexpr u32 kPgraphFeGoIdleTimeout = 0x00404154u;
+
 constexpr u32 kFecsHwcfg2 = 0x0004090f4u;
 constexpr u32 kFecsCpuctl = 0x000409100u;
 constexpr u32 kFecsHwcfg = 0x000409108u;
@@ -40,6 +62,11 @@ constexpr u32 kFecsIntr = 0x000409008u;
 constexpr u32 kFecsIntrEn = 0x000409018u;
 constexpr u32 kFecsCtxSignal = 0x000409400u;
 constexpr u32 kFecsFs = 0x000409604u;
+constexpr u32 kFecsStatus614 = 0x000409614u;
+constexpr u32 kFecsStatus67c = 0x00040967cu;
+constexpr u32 kFecsStatus68c = 0x00040968cu;
+constexpr u32 kFecsCurrentCtx = 0x000409b00u;
+constexpr u32 kFecsNewCtx = 0x000409b04u;
 constexpr u32 kFecsMailbox0 = 0x000409800u;
 constexpr u32 kFecsMailbox1 = 0x000409804u;
 constexpr u32 kFecsMailbox2 = 0x000409808u;
@@ -68,6 +95,7 @@ constexpr u32 kMethodIdWrite = 0x2fu;
 constexpr u32 kMethodIdStoreIndex = 0x2eu;
 constexpr u32 kMethodIdFlagWrite = 0x8au; // D[0xd84] = 0 or 1
 constexpr u32 kMethodIdFlagRead = 0x8bu;  // mailbox2 = D[0xd84]
+constexpr u32 kMethodIdCtxCommit = 0x10000u; // ctxsw commit: CURRENT_CTX <- NEW_CTX (dispatch 0x328e->0x354b->0x4075)
 constexpr u32 kOracleAddr = 0xd84u;
 // (u32)(0xd84 - 0xe48) = 0xffffff3c, /4 = 0x3fffffcf; *4 + 0xe48 wraps mod 2^32 to 0xd84.
 constexpr u32 kOracleWrapIndex = (kOracleAddr - kIndexBaseAddr) / 4u;
@@ -89,8 +117,13 @@ inline void mmioBarrier() {
 struct Port {
     volatile u32* bar0;
     AppendFn append;
+    mutable bool verbose = true;
+
+    void setVerbose(bool enabled) const { verbose = enabled; }
 
     void logOp(char dir, u32 off, u32 value, const char* note) const {
+        if (!verbose)
+            return;
         char line[192];
         std::snprintf(line, sizeof(line),
                       "    reg %c +0x%06x = 0x%08x  %s\n",
@@ -179,6 +212,19 @@ inline bool pollReg(const Port& port, u32 off, u32 expected, u32* out_value, u32
     return false;
 }
 
+inline bool pollRegFast(const Port& port, u32 off, u32 expected, u32* out_value, u32* out_tries) {
+    constexpr u32 kFastSpins = 4000u;
+    for (u32 s = 1; s <= kFastSpins; s++) {
+        const u32 value = port.readRaw(off);
+        if (value == expected) {
+            *out_value = value;
+            *out_tries = 1u;
+            return true;
+        }
+    }
+    return pollReg(port, off, expected, out_value, out_tries);
+}
+
 inline bool pollRegChanged(const Port& port, u32 off, u32 sentinel, u32* out_value,
                            u32* out_tries) {
     for (u32 i = 1; i <= kPollTries; i++) {
@@ -195,8 +241,54 @@ inline bool pollRegChanged(const Port& port, u32 off, u32 sentinel, u32* out_val
     return false;
 }
 
+inline bool pollRegChangedFast(const Port& port, u32 off, u32 sentinel, u32* out_value,
+                               u32* out_tries) {
+    constexpr u32 kFastSpins = 4000u;
+    for (u32 s = 1; s <= kFastSpins; s++) {
+        const u32 value = port.readRaw(off);
+        if (value != sentinel) {
+            *out_value = value;
+            *out_tries = 1u;
+            return true;
+        }
+    }
+    return pollRegChanged(port, off, sentinel, out_value, out_tries);
+}
+
 inline bool pollMailbox(const Port& port, u32 expected, u32* out_value, u32* out_tries) {
     return pollReg(port, kFecsMailbox0, expected, out_value, out_tries);
+}
+
+// Read-only snapshot of GA10F HUBMMU fault, WPR security, PGRAPH status, and
+// FECS status registers proven referenced by stock nvservices / FECS ucode.
+inline void logGpuMmuPgraphSnapshot(const Port& port, const char* phase, AppendFn append) {
+    char hdr[128];
+    std::snprintf(hdr, sizeof(hdr), "  [GA10F HUBMMU/WPR/PGRAPH snapshot (%s)]\n", phase);
+    append(hdr);
+    port.read(kPfbMmuFaultStatus, "PFB MMU_FAULT_STATUS");
+    port.read(kPfbMmuFaultAddrLo, "PFB MMU_FAULT_100e4c");
+    port.read(kPfbMmuFaultAddrHi, "PFB MMU_FAULT_100e54");
+    port.read(kPfbWpr1fa800, "PFB WPR_1fa800");
+    port.read(kPfbWpr1fa804, "PFB WPR_1fa804");
+    port.read(kPfbWpr1fa814, "PFB WPR_ALLOW_READ (1fa814)");
+    port.read(kPfbWpr1fa818, "PFB WPR_ALLOW_WRITE (1fa818)");
+    port.read(kPfbWpr1fa81c, "PFB WPR1_ADDR_LO (1fa81c)");
+    port.read(kPfbWpr1fa820, "PFB WPR1_ADDR_HI (1fa820)");
+    port.read(kPfbWpr1fa824, "PFB WPR2_ADDR_LO (1fa824)");
+    port.read(kPfbWpr1fa828, "PFB WPR2_ADDR_HI (1fa828)");
+    port.read(kPfbWpr1fa82c, "PFB LOCK_ADDR_LO (1fa82c)");
+    port.read(kPfbWpr1fa830, "PFB LOCK_ADDR_HI (1fa830)");
+    port.read(kPfbWpr1fa840, "PFB WPR_1fa840");
+    port.read(kPfbWpr1fa844, "PFB WPR_1fa844");
+    port.read(kPfbWpr1fa848, "PFB WPR_1fa848");
+    port.read(kPfbWpr1fa854, "PFB WPR_1fa854");
+    port.read(kPfbWpr1fa864, "PFB WPR_1fa864");
+    port.read(kPgraphStatus1, "PGRAPH STATUS_400704");
+    port.read(kPgraphFeGoIdleTimeout, "PGRAPH FE_GO_IDLE_TIMEOUT");
+    port.read(kFecsStatus614, "FECS STATUS_409614");
+    port.read(kFecsStatus67c, "FECS STATUS_40967c");
+    port.read(kFecsStatus68c, "FECS STATUS_40968c");
+    port.read(kFecsMemArbAdr, "FECS MEMIF ARB_CTX_ADR");
 }
 
 // Reads D[0xd84] through method 0x8b (stores it into MAILBOX2). Used by modes
@@ -233,11 +325,12 @@ inline bool writeD84Flag(const Port& port, AppendFn append, u32 value, const cha
 // MAILBOX6=0x5f); the caller must have masked HOST_INT_ENABLE first. The probe
 // polls and clears HOST_INT_STATUS, then pushes 0x2f and waits for MAILBOX0=1.
 inline bool storeIndexWithErrorPath(const Port& port, u32 index, AppendFn append,
-                                    const char* what) {
+                                    const char* what, bool quiet = false) {
     char line[320];
     port.write(kFecsMailbox0, 0u, "MAILBOX0 clear for 0x2e index");
     if (port.readRaw(kFecsMailbox0) != 0u) {
-        append("  0x2e index skipped: MAILBOX0 did not clear\n");
+        if (!quiet)
+            append("  0x2e index skipped: MAILBOX0 did not clear\n");
         return false;
     }
     port.write(kFecsMethodData, index, "METHOD_DATA index");
@@ -252,10 +345,12 @@ inline bool storeIndexWithErrorPath(const Port& port, u32 index, AppendFn append
         }
         svcSleepThread(1000000ULL);
     }
-    std::snprintf(line, sizeof(line),
-                  "  0x2e index (%s) error poll: tries=%u/%u status=0x%08x %s\n",
-                  what, tries, kPollTries, st, seen ? "OK" : "TIMEOUT");
-    append(line);
+    if (!quiet) {
+        std::snprintf(line, sizeof(line),
+                      "  0x2e index (%s) error poll: tries=%u/%u status=0x%08x %s\n",
+                      what, tries, kPollTries, st, seen ? "OK" : "TIMEOUT");
+        append(line);
+    }
     if (!seen)
         return false;
     port.write(kFecsHostIntClear, st, "HOST_INT_CLEAR 0x2e index status");
@@ -268,35 +363,52 @@ inline bool storeIndexWithErrorPath(const Port& port, u32 index, AppendFn append
         }
         svcSleepThread(1000000ULL);
     }
-    std::snprintf(line, sizeof(line),
-                  "  0x2e index (%s) clear: status=0x%08x %s\n",
-                  what, st, cleared ? "OK" : "FAIL");
-    append(line);
+    if (!quiet) {
+        std::snprintf(line, sizeof(line),
+                      "  0x2e index (%s) clear: status=0x%08x %s\n",
+                      what, st, cleared ? "OK" : "FAIL");
+        append(line);
+    }
     if (cleared)
         svcSleepThread(1000000ULL);
     return cleared;
 }
 
 inline bool writeDmemVia2f(const Port& port, u32 address, u32 value, AppendFn append,
-                           const char* what) {
+                           const char* what, bool quiet = false) {
     char line[320];
     const u32 index = (address - kIndexBaseAddr) / 4u;
-    if (!storeIndexWithErrorPath(port, index, append, what))
+    if (!storeIndexWithErrorPath(port, index, append, what, quiet))
         return false;
     port.write(kFecsMailbox0, 0u, "MAILBOX0 clear for 0x2f write");
     if (port.readRaw(kFecsMailbox0) != 0u) {
-        append("  0x2f write skipped: MAILBOX0 did not clear\n");
+        if (!quiet)
+            append("  0x2f write skipped: MAILBOX0 did not clear\n");
         return false;
     }
     port.write(kFecsMethodData, value, "METHOD_DATA write value");
     port.write(kFecsMethodPush, kMethodIdWrite, "METHOD_PUSH method 0x2f write");
     u32 got = 0, tries = 0;
     const bool ok = pollMailbox(port, 1u, &got, &tries);
-    std::snprintf(line, sizeof(line),
-                  "  method 0x2f write (%s) D[0x%04x]=0x%08x idx=0x%08x: tries=%u/%u MAILBOX0=0x%08x %s\n",
-                  what, address, value, index, tries, kPollTries, got, ok ? "OK" : "TIMEOUT");
-    append(line);
+    if (!quiet) {
+        std::snprintf(line, sizeof(line),
+                      "  method 0x2f write (%s) D[0x%04x]=0x%08x idx=0x%08x: tries=%u/%u MAILBOX0=0x%08x %s\n",
+                      what, address, value, index, tries, kPollTries, got, ok ? "OK" : "TIMEOUT");
+        append(line);
+    }
     return ok;
+}
+
+// Fast 0x2f write assuming D[0xe4c] was already set once by storeIndexWithErrorPath.
+// Neither method 0x2f (0x33d9->0x340a) nor method 0x67 (0x36a1) modifies D[0xe4c].
+inline bool writeDmemVia2fFast(const Port& port, u32 value) {
+    port.write(kFecsMailbox0, 0u, "MAILBOX0 clear for fast 0x2f");
+    if (port.readRaw(kFecsMailbox0) != 0u)
+        return false;
+    port.write(kFecsMethodData, value, "METHOD_DATA fast 0x2f value");
+    port.write(kFecsMethodPush, kMethodIdWrite, "METHOD_PUSH fast 0x2f");
+    u32 got = 0, tries = 0;
+    return pollRegFast(port, kFecsMailbox0, 1u, &got, &tries);
 }
 
 } // namespace fecs

@@ -101,6 +101,96 @@ Result dtNextSibling(TipcService* dt, u32 node, u32* out_next) {
     return rc;
 }
 
+Result dtFindCompatible(TipcService* dt, const char* compat, u32 prev_node,
+                        u32* out_node, s32* out_cont) {
+    struct {
+        u32 node;
+        s32 cont;
+    } out = { DtInvalidNode, -1 };
+    const Result rc = tipcDispatchInOut(
+        dt, 24, prev_node, out,
+        .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_In },
+        .buffers = {{ compat, std::strlen(compat) + 1 }});
+    if (out_node)
+        *out_node = R_SUCCEEDED(rc) ? out.node : DtInvalidNode;
+    if (out_cont)
+        *out_cont = R_SUCCEEDED(rc) ? out.cont : -1;
+    return rc;
+}
+
+void formatBeU32List(TipcService* dt, u32 node, const char* prop,
+                     char* out, size_t cap) {
+    out[0] = '\0';
+    u8 raw[64] = {};
+    u32 len = 0;
+    if (R_FAILED(dtReadProp(dt, node, prop, raw, sizeof(raw), &len)) || len < 4)
+        return;
+    const u32 words = (len > sizeof(raw) ? sizeof(raw) : len) / 4u;
+    size_t pos = 0;
+    for (u32 i = 0; i < words && pos + 12 < cap; i++) {
+        const u32 v = (static_cast<u32>(raw[i * 4 + 0]) << 24) |
+                      (static_cast<u32>(raw[i * 4 + 1]) << 16) |
+                      (static_cast<u32>(raw[i * 4 + 2]) << 8) |
+                      static_cast<u32>(raw[i * 4 + 3]);
+        const int n = std::snprintf(out + pos, cap - pos, "%s0x%x", i ? "," : "", v);
+        if (n > 0)
+            pos = (pos + static_cast<size_t>(n) < cap) ? (pos + static_cast<size_t>(n)) : (cap - 1);
+    }
+}
+
+void logNodeClockResetProps(BusProbeLogFn log, TipcService* dt, u32 node, const char* tag) {
+    char clk_names[96] = {};
+    char rst_names[96] = {};
+    char clks[96] = {};
+    char rsts[96] = {};
+    char pds[64] = {};
+    char shmem[64] = {};
+    const bool has_cn = dtReadStringList(dt, node, "clock-names", clk_names, sizeof(clk_names));
+    const bool has_rn = dtReadStringList(dt, node, "reset-names", rst_names, sizeof(rst_names));
+    formatBeU32List(dt, node, "clocks", clks, sizeof(clks));
+    formatBeU32List(dt, node, "resets", rsts, sizeof(rsts));
+    formatBeU32List(dt, node, "power-domains", pds, sizeof(pds));
+    formatBeU32List(dt, node, "shmem", shmem, sizeof(shmem));
+    u32 cc = 0, rc_cells = 0, pdc = 0;
+    const bool has_cc = dtReadBeU32(dt, node, "#clock-cells", &cc);
+    const bool has_rc = dtReadBeU32(dt, node, "#reset-cells", &rc_cells);
+    const bool has_pdc = dtReadBeU32(dt, node, "#power-domain-cells", &pdc);
+
+    if (!has_cn && !has_rn && !clks[0] && !rsts[0] && !pds[0] && !shmem[0] &&
+        !has_cc && !has_rc && !has_pdc)
+        return;
+
+    log("  [dt-detail 0x%x %s] #clk=%d(%u) #rst=%d(%u) #pd=%d(%u)",
+        node, tag, has_cc ? 1 : 0, cc, has_rc ? 1 : 0, rc_cells, has_pdc ? 1 : 0, pdc);
+    if (has_cn || clks[0])
+        log("    clock-names=\"%s\" clocks=[%s]", has_cn ? clk_names : "-", clks[0] ? clks : "-");
+    if (has_rn || rsts[0])
+        log("    reset-names=\"%s\" resets=[%s]", has_rn ? rst_names : "-", rsts[0] ? rsts : "-");
+    if (pds[0] || shmem[0])
+        log("    power-domains=[%s] shmem=[%s]", pds[0] ? pds : "-", shmem[0] ? shmem : "-");
+}
+
+void walkClockResetDetails(BusProbeLogFn log, TipcService* dt, u32 parent, u32 depth, u32* walked) {
+    if (depth > MaxWalkDepth || *walked >= MaxWalkNodes)
+        return;
+    u32 cur = DtInvalidNode;
+    Result rc = dtFirstChild(dt, parent, &cur);
+    u32 sibs = 0;
+    while (R_SUCCEEDED(rc) && cur != DtInvalidNode && sibs < 256 && *walked < MaxWalkNodes) {
+        char compat[64] = {};
+        dtReadStringList(dt, cur, "compatible", compat, sizeof(compat));
+        logNodeClockResetProps(log, dt, cur, compat[0] ? compat : "-");
+        (*walked)++;
+        sibs++;
+        walkClockResetDetails(log, dt, cur, depth + 1, walked);
+        u32 next = DtInvalidNode;
+        rc = dtNextSibling(dt, cur, &next);
+        if (next == cur)
+            break;
+        cur = next;
+    }
+}
+
 u32 dtGetIrqCount(TipcService* dt, u32 node) {
     u32 cnt = 0;
     const Result rc = tipcDispatchInOut(dt, 15, node, cnt);
@@ -286,6 +376,43 @@ void probeBusSacAndDt(BusProbeLogFn log) {
     u32 walked = 0;
     walkDtRecursive(log, &dt, 0, 1, &walked);
     log("  total walked nodes=%u", static_cast<unsigned>(walked));
+
+    log("%s", "");
+    log("[Device Tree (dt TIPC cmd 24) ACTMON / CAR / BPMP / Clock-Reset compatible scan]");
+    static constexpr const char* kCompats[] = {
+        "nvidia,tegra239-actmon", "nvidia,tegra234-actmon", "nvidia,tegra194-actmon",
+        "nvidia,tegra239-car",    "nvidia,tegra234-car",    "nvidia,tegra186-car",
+        "nvidia,tegra239-bpmp",   "nvidia,tegra234-bpmp",   "nvidia,tegra186-bpmp",
+        "nvidia,tegra239-hsp",    "nvidia,tegra234-hsp",    "nvidia,tegra239-pmc",
+        "nvidia,tegra239-mc",     "nvidia,tegra239-emc",    "nvidia,tegra239-soctherm",
+        "nvidia,tegra239-host1x", "nvidia,tegra239-tsec",   "nvidia,tegra239-nvdec",
+        "nvidia,tegra239-vic",    "nvidia,tegra239-gpu",    "nvidia,ga10f",
+    };
+    for (const char* cmp : kCompats) {
+        u32 prev = DtInvalidNode;
+        u32 hits = 0;
+        for (u32 iter = 0; iter < 16; iter++) {
+            u32 found = DtInvalidNode;
+            s32 cont = -1;
+            const Result frc = dtFindCompatible(&dt, cmp, prev, &found, &cont);
+            if (R_FAILED(frc) || found == DtInvalidNode)
+                break;
+            logDtNode(log, &dt, 1, found);
+            logNodeClockResetProps(log, &dt, found, cmp);
+            hits++;
+            if (cont < 0 || found == prev)
+                break;
+            prev = found;
+        }
+        if (hits == 0)
+            log("  %s: 0 nodes", cmp);
+    }
+
+    log("%s", "");
+    log("[Device Tree clock / reset / power-domain / shmem properties across tree]");
+    u32 detail_walked = 0;
+    logNodeClockResetProps(log, &dt, 0, "root");
+    walkClockResetDetails(log, &dt, 0, 1, &detail_walked);
 
     tipcClose(&dt);
 }

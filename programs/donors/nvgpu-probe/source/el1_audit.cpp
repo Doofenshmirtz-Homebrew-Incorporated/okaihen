@@ -36,6 +36,22 @@ asm(
     "    svc #0x85\n"
     "    ret\n"
     ".size svcNvUnmap85, .-svcNvUnmap85\n"
+
+    ".section .text.svcNvQueryPhysicalExtent81, \"ax\", %progbits\n"
+    ".global svcNvQueryPhysicalExtent81\n"
+    ".type svcNvQueryPhysicalExtent81, %function\n"
+    "svcNvQueryPhysicalExtent81:\n"
+    "    svc #0x81\n"
+    "    ret\n"
+    ".size svcNvQueryPhysicalExtent81, .-svcNvQueryPhysicalExtent81\n"
+
+    ".section .text.svcNvReleasePhysicalExtent82, \"ax\", %progbits\n"
+    ".global svcNvReleasePhysicalExtent82\n"
+    ".type svcNvReleasePhysicalExtent82, %function\n"
+    "svcNvReleasePhysicalExtent82:\n"
+    "    svc #0x82\n"
+    "    ret\n"
+    ".size svcNvReleasePhysicalExtent82, .-svcNvReleasePhysicalExtent82\n"
     ".previous\n"
 );
 

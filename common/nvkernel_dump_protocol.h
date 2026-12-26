@@ -20,6 +20,7 @@ enum NvKernelRelayPhase {
     NvKernelRelayPhase_BinaryReady = 2,
     NvKernelRelayPhase_Done = 3,
     NvKernelRelayPhase_Error = 4,
+    NvKernelRelayPhase_PinReady = 5,
 };
 
 typedef struct NvKernelRelayControl {
@@ -34,7 +35,18 @@ typedef struct NvKernelRelayControl {
     volatile uint32_t total_size;   /* clamped dump size */
     volatile uint32_t sent;         /* bytes written to data slots so far */
     volatile uint32_t error;        /* donor error code, 0 when none */
-    uint32_t reserved[8];
+    uint32_t pin_pa_lo;             /* FECS-D11 pinned donor page PA[31:0] */
+    uint32_t pin_pa_hi;             /* FECS-D11 pinned donor page PA[39:32] */
+    uint32_t pin_sentinel;          /* FECS-D11 per-run 32-bit sentinel */
+    uint32_t pin_status;            /* FECS-D11 pin status (0 = ready) */
+    uint32_t pin_readback;          /* FECS-D11 post-dc-civac DRAM reload word */
+    /* FECS-D13 post-run CPU verdict, written by the donor after its ack-wait
+     * re-read of the pinned page: post_fecs_page0 = observed word;
+     * post_fecs_state: 0 = unknown, 1 = unchanged (no store landed),
+     * 2 = marker written (FECS DMA store hit CPU DRAM), 3 = changed-other. */
+    uint32_t post_fecs_page0;
+    uint32_t post_fecs_state;
+    uint32_t reserved[1];
 } NvKernelRelayControl;
 
 #if defined(__cplusplus)

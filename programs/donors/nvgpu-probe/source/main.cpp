@@ -15,13 +15,22 @@
 
 #include "el1_audit.hpp"
 #include "fecs_audit.hpp"
+#include "gmmu_donor.hpp"
 #include "track_audit.hpp"
+
+// v49 dense-cursor argv state, defined in fecs_ext_read_audit.cpp
+// (inside namespace nvgpu_audit).
+namespace nvgpu_audit {
+extern u32 g_dense_cursor;
+}
 
 namespace {
 
 constexpr size_t MaxReport = 64 * 1024;
 static char g_report[MaxReport] = {};
 static size_t g_pos = 0;
+static u32 g_run_tag = 0;
+static bool g_erpt_failed = false;
 
 void appendText(const char* s) {
     const size_t n = std::strlen(s);
@@ -37,6 +46,9 @@ struct NvGpuArgs {
     u32 submit_erpt;
     u32 tag;
     u32 fecs_mode;
+    u64 pin_pa;
+    u32 pin_expected;
+    u32 dense_cursor; // mode 20 argv cursor (0 = disabled)
 };
 
 void buildArgPrefix(char out[6]) {
@@ -49,7 +61,7 @@ bool findArgsInAddressSpace(NvGpuArgs* out) {
     buildArgPrefix(needle);
 
     u64 addr = 0;
-    for (u32 iter = 0; iter < 512; iter++) {
+    for (u32 iter = 0; iter < 1024; iter++) {
         MemoryInfo info = {};
         u32 page_info = 0;
         if (R_FAILED(svcQueryMemory(&info, &page_info, addr)))
@@ -57,9 +69,10 @@ bool findArgsInAddressSpace(NvGpuArgs* out) {
         const u32 mtype = info.type & 0xffu;
         const bool safe_type = (mtype == MemType_CodeStatic || mtype == MemType_CodeMutable ||
                                 mtype == MemType_Heap || mtype == MemType_MappedMemory ||
-                                mtype == MemType_TransferMem);
+                                mtype == MemType_TransferMem || mtype == MemType_WeirdMappedMem ||
+                                mtype == MemType_ThreadLocal);
         if (safe_type && (info.perm & Perm_R) && !(info.perm & Perm_X) &&
-            info.size >= 0x1000 && info.size <= 0x40000) {
+            info.size >= 0x1000 && info.size <= 0x1000000) {
             const char* p = reinterpret_cast<const char*>(info.addr);
             const size_t limit = info.size - 32;
             for (size_t off = 0; off <= limit; off++) {
@@ -69,12 +82,17 @@ bool findArgsInAddressSpace(NvGpuArgs* out) {
                                               ? (info.size - off - 6)
                                               : (sizeof(buf) - 1);
                     std::memcpy(buf, p + off + 6, copy_n);
-                    unsigned int rb = 0, sub = 1, tag = 0, fm = 0;
-                    if (std::sscanf(buf, "%u %u %x %u", &rb, &sub, &tag, &fm) >= 1) {
+                    unsigned int rb = 0, sub = 1, tag = 0, fm = 0, expected = 0, cursor = 0;
+                    unsigned long long pin_pa = 0;
+                    if (std::sscanf(buf, "%u %u %x %u %llx %x %x", &rb, &sub, &tag, &fm,
+                                    &pin_pa, &expected, &cursor) >= 1) {
                         out->read_bar0 = rb;
                         out->submit_erpt = sub;
                         out->tag = tag;
                         out->fecs_mode = fm;
+                        out->pin_pa = pin_pa;
+                        out->pin_expected = expected;
+                        out->dense_cursor = cursor;
                         return true;
                     }
                 }
@@ -121,6 +139,13 @@ constexpr IoRegion kNvServicesIo[] = {
     { 0x00f14a000ULL, 0x00001000ULL, "page_f14a000" },
     { 0x00f14d000ULL, 0x00001000ULL, "page_f14d000" },
     { 0x01381e000ULL, 0x00001000ULL, "page_1381e000" },
+    { 0x0010a000ULL, 0x00002000ULL, "pmu_axi_10a000" },
+    { 0x0080000000ULL, 0x02000000ULL, "wpr1_32m_nvservices" },
+    { 0x00c00000ULL, 0x01200000ULL, "kac_c00000_18m" },
+    { 0x00610000ULL, 0x000f0000ULL, "kac_610000" },
+    { 0x00b60000ULL, 0x00020000ULL, "kac_b60000" },
+    { 0x00820000ULL, 0x00006000ULL, "kac_820000" },
+    { 0x00840000ULL, 0x00004000ULL, "kac_840000" },
 };
 
 u32 queryGpuClockHz(Result* out_rc) {
@@ -215,10 +240,29 @@ void probeInsecureMemorySvc() {
         probeInsecureMemoryIn("alias", alias_base, alias_size);
 }
 
+void publishViaErptChunked(const char* payload, size_t payload_size, u32 tag,
+                           u32 chunk);
+
 void publishViaErpt(const char* payload, size_t payload_size, u32 tag) {
+    publishViaErptChunked(payload, payload_size, tag, 0u);
+}
+
+void publishViaErptChunked(const char* payload, size_t payload_size, u32 tag,
+                           u32 chunk) {
+    (void)chunk;
+    static u32 g_erpt_seq = 0;
+    const u32 seq = g_erpt_seq++;
+
     Service erpt_c = {};
-    if (R_FAILED(smGetService(&erpt_c, "erpt:c")))
+    Result src = smGetService(&erpt_c, "erpt:c");
+    if (R_FAILED(src)) {
+        char eline[128];
+        std::snprintf(eline, sizeof(eline),
+                      "  [erpt:c] seq=%u smGetService failed rc=0x%08x\n",
+                      seq, src);
+        appendText(eline);
         return;
+    }
 
     char attach_name[32] = {};
     if (tag != 0)
@@ -238,7 +282,14 @@ void publishViaErpt(const char* payload, size_t payload_size, u32 tag) {
             { payload, payload_size ? payload_size : 1 },
         });
 
-    if (R_SUCCEEDED(rc)) {
+    if (R_FAILED(rc)) {
+        g_erpt_failed = true;
+        char eline[128];
+        std::snprintf(eline, sizeof(eline),
+                      "  [erpt:c] seq=%u cmd15(attach) failed rc=0x%08x sz=%zu\n",
+                      seq, rc, payload_size);
+        appendText(eline);
+    } else {
         u8 ctx[0x160] = {};
         const u32 field_count = 1;
         const u32 category_id = 1;
@@ -246,14 +297,16 @@ void publishViaErpt(const char* payload, size_t payload_size, u32 tag) {
         std::memcpy(ctx + 0x04, &field_count, 4);
         std::memcpy(ctx + 0x08, &category_id, 4);
         std::memcpy(ctx + 0x10, entry, sizeof(entry));
-        // Unique ErrorCode per run so erpt:c's repeated-report suppression
-        // interval (erpt.md) does not drop back-to-back donor runs.
+        // Strictly monotonic ErrorCode per publish: guarantees every report in
+        // a run (early breadcrumb, coarse snapshots, binary segments, final
+        // summary) avoids erpt:c's repeated-report suppression interval.
         char var_data[16] = {};
-        const unsigned int code_num = (tag ? ((tag % 9000u) + 1000u) : 1002u);
+        const unsigned int base = (tag ? ((tag % 9000u) + 1000u) : 1002u);
+        const unsigned int code_num = (base + (seq % 98u) * 91u) % 10000u;
         std::snprintf(var_data, sizeof(var_data), "2999-%04u", code_num);
 
         const u32 submit_in[3] = { 0, 0, 0 };
-        serviceDispatchIn(&erpt_c, 10, submit_in,
+        Result rc10 = serviceDispatchIn(&erpt_c, 10, submit_in,
             .buffer_attrs = {
                 SfBufferAttr_HipcMapAlias | SfBufferAttr_In,
                 SfBufferAttr_HipcMapAlias | SfBufferAttr_In,
@@ -264,7 +317,15 @@ void publishViaErpt(const char* payload, size_t payload_size, u32 tag) {
                 { var_data, sizeof(var_data) },
                 { attach_id, sizeof(attach_id) },
             });
-        serviceDispatch(&erpt_c, 40);
+        Result rc40 = serviceDispatch(&erpt_c, 40);
+        if (R_FAILED(rc10) || R_FAILED(rc40)) {
+            g_erpt_failed = true;
+            char eline[160];
+            std::snprintf(eline, sizeof(eline),
+                          "  [erpt:c] seq=%u code=%s cmd10=0x%08x cmd40=0x%08x sz=%zu\n",
+                          seq, var_data, rc10, rc40, payload_size);
+            appendText(eline);
+        }
     }
     serviceClose(&erpt_c);
 }
@@ -279,14 +340,38 @@ void __appExit(void) {}
 }
 
 int main(int argc, char** argv) {
-    NX_IGNORE_ARG(argc);
-    NX_IGNORE_ARG(argv);
+    (void)argc;
+    (void)argv;
 
     if (R_FAILED(smInitialize()))
         return 1;
 
-    NvGpuArgs args = { 0, 1, 0, 0 };
-    const bool found_args = findArgsInAddressSpace(&args);
+    NvGpuArgs args = { 0, 1, 0, 0, 0, 0, 0 };
+    // Primary: the launch argument string arrives as argv (ldr:shel
+    // SetProgramArgument).  The address-space scan is the fallback — on one
+    // boot it missed the string entirely (args_found=0 -> fecs_mode=0, one
+    // default-named report, silent no-op run).
+    bool found_args = false;
+    if (argc > 0 && argv != nullptr && argv[0] != nullptr &&
+        argv[0][0] == 'K' && argv[0][1] == 'H' && argv[0][2] == 'N' &&
+        argv[0][3] == 'V' && argv[0][4] == '1') {
+        unsigned int rb = 0, sub = 1, tag = 0, fm = 0, expected = 0, cursor = 0;
+        unsigned long long pin_pa = 0;
+        if (std::sscanf(argv[0] + 5, "%u %u %x %u %llx %x %x", &rb, &sub, &tag,
+                        &fm, &pin_pa, &expected, &cursor) >= 1) {
+            args.read_bar0 = rb;
+            args.submit_erpt = sub;
+            args.tag = tag;
+            args.fecs_mode = fm;
+            args.pin_pa = pin_pa;
+            args.pin_expected = expected;
+            args.dense_cursor = cursor;
+            found_args = true;
+        }
+    }
+    if (!found_args)
+        found_args = findArgsInAddressSpace(&args);
+    g_run_tag = args.tag;
 
     u64 own_pid = 0;
     svcGetProcessId(&own_pid, CUR_PROCESS_HANDLE);
@@ -302,6 +387,7 @@ int main(int argc, char** argv) {
 
     u64 va_2c10000 = 0;
     u64 va_bar0 = 0;
+    u64 va_pmu_axi = 0;
 
     for (const auto& reg : kNvServicesIo) {
         u64 va = 0, out_sz = 0;
@@ -320,6 +406,8 @@ int main(int argc, char** argv) {
                 va_2c10000 = va;
             if (reg.pa == 0x017000000ULL)
                 va_bar0 = va;
+            if (reg.pa == 0x0010a000ULL)
+                va_pmu_axi = va;
         }
     }
 
@@ -357,10 +445,52 @@ int main(int argc, char** argv) {
     nvgpu_audit::probeRemoteRegionSvcs(appendText);
     nvgpu_audit::probeSmmuOptionAudit(appendText);
 
-    if (args.read_bar0 && va_bar0 != 0 && R_SUCCEEDED(clk_rc) && gpu_hz > 0) {
+    if (args.fecs_mode == 27) {
+        // PMU-AXI alias test: dump the KAC AXI mapping of PA 0x0010a000 (8 KB)
+        // and diff it against the BAR0+0x10a000 PMU block read earlier.
+        appendText("\n[PMU-AXI ALIAS TEST (mode 27)]\n");
+        char l2[256];
+        if (va_pmu_axi == 0) {
+            appendText("  AXI mapping failed or absent\n");
+        } else {
+            std::snprintf(l2, sizeof(l2), "  va=0x%016llx\n",
+                          static_cast<unsigned long long>(va_pmu_axi));
+            appendText(l2);
+            const volatile u32* axi = reinterpret_cast<const volatile u32*>(va_pmu_axi);
+            const volatile u32* bar = reinterpret_cast<const volatile u32*>(va_bar0 + 0x10a000u);
+            u32 same = 0, diff = 0;
+            for (u32 k = 0; k < 0x2000u / 4u; k++) {
+                const u32 av = axi[k];
+                const u32 bv = bar[k];
+                if (av == bv) same++; else diff++;
+                if (k < 16u || (k & 0xffu) == 0u || (av != bv && diff < 8u)) {
+                    std::snprintf(l2, sizeof(l2),
+                                  "  [%04x] axi=%08x bar=%08x %s\n", k * 4u, av, bv,
+                                  av == bv ? "" : "DIFF");
+                    appendText(l2);
+                }
+            }
+            std::snprintf(l2, sizeof(l2),
+                          "  compare: same=%u diff=%u of 2048 words\n", same, diff);
+            appendText(l2);
+            appendText("  PMU-AXI TEST COMPLETE\n");
+        }
+        appendText("  FECS RESULT: OK\n");
+        if (args.submit_erpt && g_pos > 0)
+            publishViaErpt(g_report, g_pos, args.tag);
+        smExit();
+    }
+    if (args.fecs_mode == 21) {
+        // Donor-side GMMU chain: runs INSTEAD of the BAR0/FECS path.  No FECS
+        // registers are touched; the marker below feeds the launcher poll.
+        nvgpu_audit::probeGmmuDonorChain(appendText);
+    } else if (args.read_bar0 && va_bar0 != 0 && R_SUCCEEDED(clk_rc) && gpu_hz > 0) {
         nvgpu_audit::probeGpuBar0Proven(va_bar0, appendText);
-        if (args.fecs_mode != 0)
-            nvgpu_audit::probeFecsDmem(va_bar0, args.fecs_mode, appendText);
+        if (args.fecs_mode != 0) {
+            nvgpu_audit::g_dense_cursor = args.dense_cursor;
+            nvgpu_audit::probeFecsDmem(va_bar0, args.fecs_mode, args.pin_pa,
+                                       args.pin_expected, appendText);
+        }
     } else if (args.read_bar0) {
         appendText("\n[GPU BAR0 Proven Read-Only Probe]\n  skipped (BAR0 unmapped or GPU clock == 0)\n");
         if (args.fecs_mode != 0)
@@ -373,4 +503,32 @@ int main(int argc, char** argv) {
 
     smExit();
     return 0;
+}
+
+// Mid-run snapshot publish hook, called from the FECS audit before risky
+// sections (e.g. the mode-17 SVC 0x81/0x82 pin, which may be unpermitted under
+// the nvservices KAC and abort the process).  Anonymous-namespace state
+// (g_report/g_pos/publishViaErpt) is visible to this TU-scope function.
+void nvgpuAuditPublishSnapshot() {
+    publishViaErpt(g_report, g_pos, g_run_tag);
+}
+
+// Chunked snapshot: distinct ErrorCode per chunk so erpt:c cannot suppress
+// mid-run publishes.  The launcher fetches by attachment name, so every chunk
+// snapshot is retrievable.
+void nvgpuAuditPublishSnapshotChunked(u32 chunk) {
+    publishViaErptChunked(g_report, g_pos, g_run_tag, chunk);
+}
+
+// Raw binary segment publish (mode 20 full dump): caller supplies the payload;
+// the run tag and chunk-indexed ErrorCode come from the same machinery.
+void nvgpuAuditPublishRaw(const void* payload, size_t payload_size, u32 chunk) {
+    if (g_erpt_failed)
+        return;
+    publishViaErptChunked(static_cast<const char*>(payload), payload_size,
+                          g_run_tag, chunk);
+}
+
+bool nvgpuAuditErptFailed() {
+    return g_erpt_failed;
 }

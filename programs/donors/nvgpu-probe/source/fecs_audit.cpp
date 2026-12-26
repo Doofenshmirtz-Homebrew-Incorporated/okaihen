@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Gated FECS DMEM access validation (modes 1-3).
 #include "fecs_common.hpp"
+#include <cstring>
 
 namespace nvgpu_audit {
 namespace {
@@ -25,7 +26,8 @@ bool pollDmemValue(const Port& port, u32 addr, u32 flags, u32 expected,
 
 } // namespace
 
-void probeFecsDmem(u64 va_bar0, u32 mode, AppendFn append) {
+void probeFecsDmem(u64 va_bar0, u32 mode, u64 custom_pa, u32 custom_expected,
+                   AppendFn append) {
     char line[320];
     append("\n[FECS DMEM Audit (gated, BAR0 0x409000)]\n");
 
@@ -49,12 +51,188 @@ void probeFecsDmem(u64 va_bar0, u32 mode, AppendFn append) {
         probeFecsExternalLoad(va_bar0, append);
         return;
     }
-    if (mode == 9) {
-        probeFecsExternalTarget(va_bar0, append);
+    if (mode == 9 || mode == 28) {
+        probeFecsExternalTarget(va_bar0, mode, append);
         return;
     }
     if (mode == 10) {
-        probeFecsExternalReadMethod(va_bar0, append);
+        probeFecsExternalReadMethod(va_bar0, 10, 0, 0, append);
+        return;
+    }
+    if (mode == 11) {
+        probeFecsExternalReadMethod(va_bar0, 11, custom_pa, custom_expected, append);
+        return;
+    }
+    if (mode == 16) {
+        probeFecsExternalReadMethod(va_bar0, 16, 0, 0, append);
+        return;
+    }
+    if (mode == 17) {
+        probeFecsExternalReadMethod(va_bar0, 17, 0, 0, append);
+        return;
+    }
+    if (mode == 18) {
+        probeFecsExternalReadMethod(va_bar0, 18, 0, 0, append);
+        return;
+    }
+    if (mode == 19) {
+        probeFecsExternalReadMethod(va_bar0, 19, 0, 0, append);
+        return;
+    }
+    if (mode == 20) {
+        probeFecsExternalReadMethod(va_bar0, 20, 0, 0, append);
+        return;
+    }
+    if (mode == 22) {
+        probeFecsExternalReadMethod(va_bar0, 22, 0, 0, append);
+        return;
+    }
+    if (mode == 25) {
+        // BAR0 falcon/RISC-V status scan: pure MMIO reads (no FECS gate, no
+        // methods). Offsets are limited to ones nvservices' generic falcon
+        // code reads itself (23.0.1 .text 0xcfb24..0xd2bdc); it keeps separate
+        // falcon and RISC-V bases per engine. FECS is the known-good reference.
+        // SEC2 comes from the KAC range table only: nvservices has no accessor
+        // for it, so it is scanned last.
+        append("\n[BAR0 FALCON/RISC-V STATUS SCAN v2 (mode 25, read-only MMIO)]\n");
+        Port port = { reinterpret_cast<volatile u32*>(va_bar0), append };
+        port.setVerbose(false);
+        struct Reg { u32 off; const char* name; };
+        static const Reg kFalconRegs[] = {
+            { 0x0f4u, "HWCFG2" }, { 0x100u, "CPUCTL" },
+            { 0x108u, "HWCFG1" }, { 0x240u, "SCTL" },
+        };
+        static const Reg kRiscvRegs[] = {
+            { 0x388u, "CPUCTL" }, { 0x65cu, "BR_RETCODE" }, { 0x668u, "BCR_CTRL" },
+        };
+        static const struct { const char* name; u32 falcon; u32 riscv; } kEngines[] = {
+            { "FECS",  0x409000u, 0u },
+            { "GPCCS", 0x41a000u, 0u },
+            { "PMU",   0x10a000u, 0x10b000u },
+            { "GSP",   0x110000u, 0x111000u },
+            { "SEC2",  0x840000u, 0x841000u },
+        };
+        char line[320];
+        for (const auto& e : kEngines) {
+            std::snprintf(line, sizeof(line), "  %s falcon @0x%06x\n", e.name, e.falcon);
+            append(line);
+            for (const auto& r : kFalconRegs) {
+                std::snprintf(line, sizeof(line), "    +0x%03x %-10s = 0x%08x\n",
+                              r.off, r.name, port.readRaw(e.falcon + r.off));
+                append(line);
+            }
+            if (e.riscv == 0u)
+                continue;
+            std::snprintf(line, sizeof(line), "  %s riscv  @0x%06x\n", e.name, e.riscv);
+            append(line);
+            for (const auto& r : kRiscvRegs) {
+                std::snprintf(line, sizeof(line), "    +0x%03x %-10s = 0x%08x\n",
+                              r.off, r.name, port.readRaw(e.riscv + r.off));
+                append(line);
+            }
+        }
+        append("  [PTOP DEVICE_INFO2 table, 96 entries @+0x22800]\n");
+        for (u32 e = 0; e < 96u; e++) {
+            const u32 base = 0x22800u + e * 16u;
+            const u32 a = port.read(base, "ptop e0");
+            const u32 b = port.read(base + 4u, "ptop e1");
+            const u32 c = port.read(base + 8u, "ptop e2");
+            const u32 d = port.read(base + 12u, "ptop e3");
+            if (a == 0u && b == 0u && c == 0u && d == 0u)
+                continue;
+            std::snprintf(line, sizeof(line), "    [%02u] %08x %08x %08x %08x\n",
+                          e, a, b, c, d);
+            append(line);
+        }
+        append("  BAR0 FALCON SCAN COMPLETE\n");
+        append("  FECS RESULT: OK\n");
+        return;
+    }
+    if (mode == 26) {
+        // PMU deep register map: full word scan of BAR0 [0x10a000..0x10b000)
+        // and [0x503000..0x503800). Pure MMIO reads, no gate.
+        append("\n[PMU DEEP REGISTER MAP (mode 26, read-only MMIO)]\n");
+        Port port = { reinterpret_cast<volatile u32*>(va_bar0), append };
+        port.setVerbose(false);
+        char line[320];
+        // v3 (32c14a6f→): MASKED scan. The unmasked 1024-reg sweep is believed
+        // to have hit read-to-clear IRQ-status registers of the LIVE PMU and
+        // triggered the 2162-0002 nvservices SDK abort at teardown. Skip all
+        // read-sensitive ranges; keep the safe config/state regions.
+        static const u32 kRanges[] = { 0x10a000u };
+        static const u32 kSizes[] = { 0x1000u };
+        static const u32 kSkip[][2] = {
+            { 0x0170u, 0x02ffu },  // IRQ mask/status arrays + live counters
+            { 0x0600u, 0x07ffu },  // tick/clock + 0x78x-0x7fc status group
+            { 0x0870u, 0x09ffu },  // mailbox/IRQ status group
+            { 0x0b00u, 0x0b6fu },  // mask group
+            { 0x0e60u, 0x0fffu },  // 0x0f00 mask tail
+        };
+        for (size_t i = 0; i < 1u; i++) {
+            const u32 b = kRanges[i];
+            const u32 n = kSizes[i] / 4u;
+            std::snprintf(line, sizeof(line), "  block 0x%06x (%u words, masked scan):\n", b, n);
+            append(line);
+            for (u32 k = 0; k < n; k++) {
+                const u32 off = k * 4u;
+                bool skip = false;
+                for (size_t q = 0; q < sizeof(kSkip) / sizeof(kSkip[0]); q++)
+                    if (off >= kSkip[q][0] && off <= kSkip[q][1]) { skip = true; break; }
+                if (skip)
+                    continue;
+                const u32 v = port.read(b + off, "deep map reg");
+                if (((off / 4u) & 7u) == 0u) {
+                    std::snprintf(line, sizeof(line), "    +%04x:", off);
+                }
+                const size_t l = std::strlen(line);
+                std::snprintf(line + l, sizeof(line) - l, " %08x", v);
+                if (((off / 4u) & 7u) == 7u) {
+                    std::snprintf(line + std::strlen(line),
+                                  sizeof(line) - std::strlen(line), "\n");
+                    append(line);
+                }
+            }
+            if ((n & 7u) != 0u) {
+                std::snprintf(line + std::strlen(line),
+                              sizeof(line) - std::strlen(line), "\n");
+                append(line);
+            }
+        }
+        append("  PMU DEEP MAP COMPLETE\n");
+        append("  FECS RESULT: OK\n");
+        return;
+    }
+    if (mode == 23) {
+        probeFecsExternalReadMethod(va_bar0, 23, 0, 0, append);
+        return;
+    }
+    if (mode == 24) {
+        probeFecsExternalReadMethod(va_bar0, 24, 0, 0, append);
+        return;
+    }
+    if (mode == 12) {
+        probeFecsExternalWriteMethod(va_bar0, 0, 0, false, append);
+        return;
+    }
+    if (mode == 13) {
+        probeFecsExternalWriteMethod(va_bar0, custom_pa, custom_expected, false, append);
+        return;
+    }
+    if (mode == 14) {
+        // Window #2 store probe: target a READABLE data block from the D16 sweep
+        // (0xd7800000 read 0x00000000; the big zero-data region 0xd7800000..0xd7ed0000).
+        // Run FECS-D15 first (two-phase unbind) so FECS is in the no-context state.
+        probeFecsExternalWriteMethod(va_bar0, 0xd7800000ull, 0, false, append);
+        return;
+    }
+    if (mode == 15) {
+        probeFecsExternalWriteMethod(va_bar0, 0, 0, true, append);
+        return;
+    }
+    if (mode == 29 || mode == 30) {
+        // Unbind (two-phase, like D15) is allowed so the load runs in the
+        // no-context state FECS's boot load used.
+        probeFecsExternalWriteMethod(va_bar0, 0, 0, true, append, mode);
         return;
     }
 
@@ -63,8 +241,8 @@ void probeFecsDmem(u64 va_bar0, u32 mode, AppendFn append) {
                "  FECS RESULT: NOT OK (disabled or BAR0 unmapped)\n");
         return;
     }
-    if (mode > 10) {
-        append("  skipped: unsupported fecs_mode (allowed 1..10)\n"
+    if (mode > 19) {
+        append("  skipped: unsupported fecs_mode (allowed 1..19)\n"
                "  FECS RESULT: NOT OK (unsupported mode)\n");
         return;
     }
@@ -94,6 +272,19 @@ void probeFecsDmem(u64 va_bar0, u32 mode, AppendFn append) {
     const u32 dmemc_orig = port.read(kFecsDmemc0, "FECS DMEMC0 initial");
     const u32 hostint_before = port.read(kFecsHostIntStatus, "FECS HOST_INT_STATUS initial");
     const u32 hostint_enable = port.read(kFecsHostIntEnable, "FECS HOST_INT_ENABLE");
+    if (mode == 1) {
+        port.read(kFecsMemBase, "FECS MEMIF MEM_BASE");
+        port.read(kFecsMemArbPtr, "FECS MEMIF ARB_CTX_PTR");
+        port.read(kFecsMemArbCmd, "FECS MEMIF ARB_CTX_CMD");
+        port.read(kFecsMemTarget, "FECS MEMIF MEM_TARGET");
+        port.read(kFecsMemA38, "FECS MEMIF +0xa38");
+        port.read(kFecsMemA3c, "FECS MEMIF +0xa3c");
+        port.read(kFecsCurrentCtx, "FECS CURRENT_CTX");
+        port.read(kFecsNewCtx, "FECS NEW_CTX");
+        port.read(kFecsCtxSignal, "FECS CTXCTL SIGNAL");
+        port.read(kFecsXferStatus, "FECS XFER_STATUS");
+        logGpuMmuPgraphSnapshot(port, "mode1-preflight", append);
+    }
 
     const u32 imem_blocks = hwcfg & 0x1ffu;
     const u32 dmem_blocks = (hwcfg >> 9) & 0x1ffu;

@@ -9,11 +9,18 @@
 #include <switch.h>
 #include <kaihen.h>
 
-#define BIS_USER 30
-#define BIS_SYSTEM 31
 #define CHUNK_SIZE 0x40000
 
-typedef enum { CursorUser, CursorSystem, CursorCount } Cursor;
+// BisPartitionId values as on Switch 1 (Atmosphere fs_bis.hpp); 27, 30 and 31
+// match Switch 2's own use. The boot partitions hold the BCT and bootloaders.
+static const struct { u32 id; const char* name; } kTargets[] = {
+    {0, "BOOT0 (BootPartition1Root)"},
+    {10, "BOOT1 (BootPartition2Root)"},
+    {30, "USER"},
+    {31, "SYSTEM"},
+};
+#define TARGET_COUNT (sizeof(kTargets) / sizeof(kTargets[0]))
+typedef u32 Cursor;
 
 static Service g_hen = {};
 static bool g_hen_ready = false;
@@ -108,8 +115,9 @@ static void draw(Cursor cursor, Result result) {
     consoleClear();
     printf("  kaiHEN System Dumper\n");
     printf("  ====================\n\n");
-    printf("   %s Dump BIS 30 (USER)\n", cursor == CursorUser ? ">" : " ");
-    printf("   %s Dump BIS 31 (SYSTEM)\n\n", cursor == CursorSystem ? ">" : " ");
+    for (u32 i = 0; i < TARGET_COUNT; i++)
+        printf("   %s Dump BIS %u %s\n", cursor == i ? ">" : " ", kTargets[i].id, kTargets[i].name);
+    printf("\n");
     printf("  D-pad select   A dump   B/+ exit\n\n");
     printf("  Writes /kaihen/system-dump/bis<id>.bin on SD.\n");
     printf("  Reads NAND only; never writes it.\n");
@@ -126,7 +134,7 @@ int main(void) {
     padInitializeDefault(&pad);
 
     Result result = open_hen();
-    Cursor cursor = CursorUser;
+    Cursor cursor = 0;
     draw(cursor, result);
 
     while (appletMainLoop()) {
@@ -135,7 +143,10 @@ int main(void) {
         if (down & (HidNpadButton_Plus | HidNpadButton_B))
             break;
         if (down & (HidNpadButton_Up | HidNpadButton_Down)) {
-            cursor = (down & HidNpadButton_Down) ? CursorSystem : CursorUser;
+            if (down & HidNpadButton_Down)
+                cursor = (cursor + 1) % TARGET_COUNT;
+            else
+                cursor = (cursor + TARGET_COUNT - 1) % TARGET_COUNT;
             draw(cursor, result);
             continue;
         }
@@ -143,7 +154,7 @@ int main(void) {
             if (!g_hen_ready)
                 result = open_hen();
             if (g_hen_ready)
-                result = dump_bis(cursor == CursorUser ? BIS_USER : BIS_SYSTEM);
+                result = dump_bis(kTargets[cursor].id);
             draw(cursor, result);
         }
     }

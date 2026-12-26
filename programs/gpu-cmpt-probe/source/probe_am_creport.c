@@ -465,3 +465,148 @@ void probe_run_creport_donor(Service* hen, Service* sm_proxy, FILE* log) {
              needle, frc, got, PROBE_CREPORT_LOG_PATH);
     probe_log_line(log, line);
 }
+
+void probe_run_creport_kip_sweep(Service* hen, Service* sm_proxy, FILE* log) {
+    char line[256];
+    struct stat st = {};
+    if (stat("sdmc:" PROBE_CREPORT_NSO_PATH, &st) != 0) {
+        snprintf(line, sizeof(line), "[kip-sweep] missing sdmc:%s (stage NSO first)",
+                 PROBE_CREPORT_NSO_PATH);
+        probe_log_line(log, line);
+        return;
+    }
+
+    const u32 tag = ((u32)(armGetSystemTick() & 0xffffu) | 0x7800u) & 0xffffu;
+    char arg_str[96];
+    snprintf(arg_str, sizeof(arg_str), "KHCR1 1 3 1 50 0 %x", tag);
+    Result arc = set_program_args(sm_proxy, PID_CREPORT, arg_str);
+    snprintf(line, sizeof(line), "[kip-sweep] set_args(pid=1..80 tag=%04x)=0x%08x",
+             tag, arc);
+    probe_log_line(log, line);
+    if (R_FAILED(arc))
+        return;
+
+    HenDonorLaunchStatus dst = {};
+    Result lrc = launch_donor_wait(hen, PID_CREPORT, PROBE_CREPORT_NSO_PATH, &dst);
+    snprintf(line, sizeof(line), "[kip-sweep] launch=0x%08x res=0x%08x pid=%" PRIu64,
+             lrc, dst.result, dst.process_id);
+    probe_log_line(log, line);
+    if (R_FAILED(lrc) || R_FAILED(dst.result))
+        return;
+
+    char needle[32];
+    snprintf(needle, sizeof(needle), "khcr-%04x.bin", tag);
+    size_t got = 0;
+    Result frc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    for (u32 attempt = 0; attempt < 10; attempt++) {
+        svcSleepThread(500000000ULL);
+        frc = fetch_creport_attachment(sm_proxy, needle, PROBE_KIP_LOG_PATH, &got);
+        if (R_SUCCEEDED(frc))
+            break;
+    }
+    snprintf(line, sizeof(line), "[kip-sweep] erpt_fetch(%s)=0x%08x bytes=%zu -> %s",
+             needle, frc, got, PROBE_KIP_LOG_PATH);
+    probe_log_line(log, line);
+}
+
+// Boot process watch. The donor must be running before anything crashes: with
+// Loader gone, no process can be launched, HEN's donors included. Its reports
+// go through erpt, so they survive a crash and a reboot.
+#define WATCH_STATE_PATH "sdmc:/kaihen/logs/kip-watch-tag.txt"
+#define WATCH_SECONDS    900u
+#define WATCH_REPORTS    40u
+
+static Result watch_fetch(Service* sm_proxy, u32 tag, const char* path, size_t* got) {
+    char needle[32];
+    snprintf(needle, sizeof(needle), "khcr-%04x.bin", tag);
+    return fetch_creport_attachment(sm_proxy, needle, path, got);
+}
+
+void probe_kip_watch_start(Service* hen, Service* sm_proxy, FILE* log) {
+    char line[256];
+    struct stat st = {};
+    if (stat("sdmc:" PROBE_CREPORT_NSO_PATH, &st) != 0) {
+        probe_log_line(log, "[kip-watch] missing sdmc:" PROBE_CREPORT_NSO_PATH);
+        return;
+    }
+    // Each report needs its own tag, so leave room for a full run.
+    const u32 tag = ((u32)armGetSystemTick() & 0x0fc0u) | 0x8000u;
+    char args[96];
+    snprintf(args, sizeof(args), "KHCR1 1 4 1 9 %x %x", WATCH_SECONDS, tag);
+    Result rc = set_program_args(sm_proxy, PID_CREPORT, args);
+    HenDonorLaunchStatus dst = {};
+    if (R_SUCCEEDED(rc))
+        rc = launch_donor_wait(hen, PID_CREPORT, PROBE_CREPORT_NSO_PATH, &dst);
+    snprintf(line, sizeof(line), "[kip-watch] launch=0x%08x res=0x%08x pid=%" PRIu64 " tag=%04x",
+             rc, dst.result, dst.process_id, tag);
+    probe_log_line(log, line);
+    if (R_FAILED(rc) || R_FAILED(dst.result))
+        return;
+
+    FILE* f = fopen(WATCH_STATE_PATH, "wb");
+    const bool saved = f && fprintf(f, "%x", tag) > 0;
+    if ((f && fclose(f) != 0) || !saved)
+        probe_log_line(log, "[kip-watch] could not save the tag; note it from the line above");
+
+    size_t got = 0;
+    rc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    for (u32 i = 0; i < 10 && R_FAILED(rc); i++) {
+        svcSleepThread(500000000ULL);
+        rc = watch_fetch(sm_proxy, tag, PROBE_KIP_WATCH_LOG_PATH, &got);
+    }
+    snprintf(line, sizeof(line), "[kip-watch] starting state=0x%08x bytes=%zu -> %s", rc, got,
+             PROBE_KIP_WATCH_LOG_PATH);
+    probe_log_line(log, line);
+    probe_log_line(log, R_SUCCEEDED(rc)
+        ? "[kip-watch] WATCHING for 15 minutes. Run KIP-WATCH-GET afterwards, also after a reboot."
+        : "[kip-watch] the watcher did not report; treat it as not running");
+}
+
+void probe_kip_watch_get(Service* hen, Service* sm_proxy, FILE* log) {
+    (void)hen;
+    char line[256], path[128];
+    u32 tag = 0;
+    FILE* f = fopen(WATCH_STATE_PATH, "rb");
+    if (f) {
+        if (fscanf(f, "%x", &tag) != 1)
+            tag = 0;
+        fclose(f);
+    }
+    if (!tag) {
+        probe_log_line(log, "[kip-watch] no watch was started");
+        return;
+    }
+    mkdir("sdmc:/kaihen/dumps", 0777);
+    static char head[4096];
+    u32 found = 0, memory = 0;
+    for (u32 i = 0; i < WATCH_REPORTS; i++) {
+        size_t got = 0;
+        snprintf(path, sizeof(path), "sdmc:/kaihen/dumps/kip-watch-%04x-%02u.bin", tag, i);
+        if (R_FAILED(watch_fetch(sm_proxy, tag + i, path, &got)) || got == 0)
+            continue;               // one lost report must not hide later ones
+        found++;
+        f = fopen(path, "rb");
+        const size_t n = f ? fread(head, 1, sizeof(head) - 1, f) : 0;
+        if (f)
+            fclose(f);
+        head[n] = 0;
+        if (memcmp(head, "KHCWMEM", 8) == 0) {
+            memory++;
+            continue;
+        }
+        // Later text reports repeat the earlier lines, so the last one wins.
+        if (strncmp(head, "=== boot process watch", 22) == 0) {
+            f = fopen(PROBE_KIP_WATCH_LOG_PATH, "wb");
+            if (f) {
+                fwrite(head, 1, n, f);
+                fclose(f);
+            }
+        }
+    }
+    snprintf(line, sizeof(line), "[kip-watch] tag=%04x: %u reports, %u with process memory -> %s",
+             tag, found, memory, PROBE_KIP_WATCH_LOG_PATH);
+    probe_log_line(log, line);
+    probe_log_line(log, memory ? "[kip-watch] VERDICT: a boot process was ATTACHED and dumped"
+                       : found ? "[kip-watch] VERDICT: nothing was attached; see the log for exits"
+                               : "[kip-watch] VERDICT: no reports found");
+}

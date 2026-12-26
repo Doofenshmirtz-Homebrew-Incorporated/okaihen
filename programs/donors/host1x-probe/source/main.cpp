@@ -85,7 +85,7 @@ constexpr MappingRegion kHost1xRanges[] = {
     { 0x013e00000ULL, 0x00005000ULL, "host1x_main" },
     { 0x015340000ULL, 0x0000f000ULL, "vic_reg" },
     { 0x015480000ULL, 0x00005000ULL, "nvdec_reg" },
-    { 0x0154c0000ULL, 0x00003000ULL, "nvjpg_enc_reg" },
+    { 0x0154c0000ULL, 0x00003000ULL, "nvenc_reg" },
     { 0x080c00000ULL, 0x00100000ULL, "rsvd_carveout_1m" },
 };
 

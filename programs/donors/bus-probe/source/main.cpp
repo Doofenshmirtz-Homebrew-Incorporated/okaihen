@@ -121,6 +121,14 @@ constexpr RrwRegister kRrwProbes[] = {
     { 0x0c370000ULL + 0x014ULL, "pmc_wake_page_014" },
     { 0x02c00000ULL + 0x050ULL, "mc_sid_050" },
     { 0x02c10000ULL + 0x050ULL, "mc_broadcast_050" },
+    { 0x20000000ULL + 0x000ULL, "car_base_000" },
+    { 0x20000000ULL + 0x010ULL, "car_base_010" },
+    { 0x20010000ULL + 0x000ULL, "car_clk_10000" },
+    { 0x20100000ULL + 0x000ULL, "car_rst_100000" },
+    { 0x0d230000ULL + 0x000ULL, "actmon_glb_000" },
+    { 0x0d230000ULL + 0x080ULL, "actmon_dev_080" },
+    { 0x03c00000ULL + 0x000ULL, "hsp_top0_000" },
+    { 0x0d000000ULL + 0x000ULL, "bpmp_base_000" },
 };
 
 u32 readPinmux(const PinmuxRegister& reg, Result* out_qrc, u64* out_va) {
