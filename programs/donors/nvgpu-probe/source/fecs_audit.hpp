@@ -46,6 +46,12 @@ using AppendFn = void (*)(const char*);
 
 void probeFecsDmem(u64 va_bar0, u32 mode, u64 custom_pa, u32 custom_expected,
                    AppendFn append);
+// Mode 31: GSP mailbox check, then one-word IMEM and DMEM port reads (gsp_mem_audit.cpp).
+void probeGspMem(u64 va_bar0, AppendFn append);
+// Mode 32: GSP scheduler counter and queue registers, reads only (gsp_mem_audit.cpp).
+void probeGspScheduler(u64 va_bar0, AppendFn append);
+// Mode 33: dump of the EMEM scheduler queues through EMEM port 3 (gsp_mem_audit.cpp).
+void probeGspQueueMemory(u64 va_bar0, AppendFn append);
 void probeFecsMethodQueue(u64 va_bar0, AppendFn append);
 void probeFecsMethodErrorPath(u64 va_bar0, AppendFn append);
 void probeFecsMethodDmemWrite(u64 va_bar0, AppendFn append);

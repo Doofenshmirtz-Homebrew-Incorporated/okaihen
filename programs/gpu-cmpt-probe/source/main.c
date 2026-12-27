@@ -31,6 +31,12 @@ static void run_nvdrv_priv(Service* hen, Service* sm_proxy, FILE* f) {
     probe_nvdrv_privileged(sm_proxy, f);
 }
 
+static void run_gsp_sync(Service* hen, Service* sm_proxy, FILE* f) {
+    (void)hen;
+    probe_log_line(f, "=== [GSP-SYNC] READ THE TWO IDS BEHIND GSP COMMAND 0x10 ===");
+    probe_gsp_sync_ids(sm_proxy, f);
+}
+
 static void run_gpuk(Service* hen, Service* sm_proxy, FILE* f) {
     (void)hen;
     probe_log_line(f, "=== [GPUK] GPUK:DRV & GPUK:GSV TIPC PROBE ===");
@@ -198,6 +204,21 @@ static void run_nvgpu_fecs25(Service* hen, Service* sm_proxy, FILE* f) {
 static void run_nvgpu_fecs26(Service* hen, Service* sm_proxy, FILE* f) {
     probe_log_line(f, "=== [PMU-DEEP] PMU DEEP REGISTER MAP (mode 26, pure BAR0 MMIO, RO) ===");
     probe_run_nvgpu_donor_fecs(hen, sm_proxy, 26, f);
+}
+
+static void run_nvgpu_gsp_mem(Service* hen, Service* sm_proxy, FILE* f) {
+    probe_log_line(f, "=== [GSP-MEM] GSP MAILBOX + IMEM/DMEM READ TEST (mode 31) ===");
+    probe_run_nvgpu_donor_fecs(hen, sm_proxy, 31, f);
+}
+
+static void run_nvgpu_gsp_sched(Service* hen, Service* sm_proxy, FILE* f) {
+    probe_log_line(f, "=== [GSP-SCHED] GSP SCHEDULER STATUS (mode 32, pure BAR0 MMIO, RO) ===");
+    probe_run_nvgpu_donor_fecs(hen, sm_proxy, 32, f);
+}
+
+static void run_nvgpu_gsp_emem(Service* hen, Service* sm_proxy, FILE* f) {
+    probe_log_line(f, "=== [GSP-EMEM] GSP QUEUE MEMORY DUMP (mode 33) ===");
+    probe_run_nvgpu_donor_fecs(hen, sm_proxy, 33, f);
 }
 
 static void run_nvgpu_fecs27(Service* hen, Service* sm_proxy, FILE* f) {
@@ -712,6 +733,10 @@ static const ProbeItem kProbes[] = {
     { "FECS-D24",   "FECS: WPR2-head sampler 32w/page @128 B (RO)",                   PROBE_FECS_LOG_PATH,     PROBE_DONOR_NSO_PATH, run_nvgpu_fecs24 },
     { "BAR0-FALCON","BAR0 falcon/RISC-V status: FECS/GPCCS/PMU/GSP/SEC2 (RO)",       PROBE_FECS_LOG_PATH,     PROBE_DONOR_NSO_PATH, run_nvgpu_fecs25 },
     { "PMU-DEEP",   "PMU block deep register map 0x10a000/0x503000 (RO)",           PROBE_FECS_LOG_PATH,     PROBE_DONOR_NSO_PATH, run_nvgpu_fecs26 },
+    { "GSP-MEM",    "GSP: read mailboxes + 1 word IMEM/DMEM (MAY CRASH, reboot after)", PROBE_FECS_LOG_PATH, PROBE_DONOR_NSO_PATH, run_nvgpu_gsp_mem },
+    { "GSP-SCHED",  "GSP: scheduler counter + queue registers (RO)",               PROBE_FECS_LOG_PATH,     PROBE_DONOR_NSO_PATH, run_nvgpu_gsp_sched },
+    { "GSP-EMEM",   "GSP: dump scheduler queue memory (MAY CRASH, reboot after)", PROBE_FECS_LOG_PATH,     PROBE_DONOR_NSO_PATH, run_nvgpu_gsp_emem },
+    { "GSP-SYNC",   "nvservices: read the 2 IDs behind GSP command 0x10",       PROBE_LOG_PATH,          NULL,                 run_gsp_sync },
     { "PMU-AXI",    "PMU AXI-alias compare PA 0x0010a000 vs BAR0 (RO)",            PROBE_FECS_LOG_PATH,     PROBE_DONOR_NSO_PATH, run_nvgpu_fecs27 },
     { "FECS-D20C",  "FECS: dense-cursor full-surface sweep (auto-loop)",             PROBE_FECS_LOG_PATH,     PROBE_DONOR_NSO_PATH, run_nvgpu_fecs20c },
     { "GMMU-DONOR", "GMMU: chain inside nvservices donor (owner-identity test)",     PROBE_FECS_LOG_PATH,     PROBE_DONOR_NSO_PATH, run_gmmu_donor },
@@ -743,7 +768,7 @@ static const size_t kProbeCount = sizeof(kProbes) / sizeof(kProbes[0]);
 static const char* kVisibleTags[] = {
     "FECS-D28", "FECS-D29", "FECS-D30", "KIP-WATCH", "KIP-WATCH-GET", "GPU-UNMAP", "GPU-FREE", "GPU-RACE", "FUSE-DUMP", "SVC-SECURE", "SVC-PIN",
     "ACTMON-CAR", "BUS+DT", "ERPT-DRAIN", "FECS-D20C", "FECS-D22", "FECS-D23", "CUBIN-TAIL", "BAR0-FALCON",
-    "PMU-DEEP", "PMU-AXI", "NVKERNEL", "HOST1X", "TSEC", "GPUK", "GPUK-FUZZ", "GPUK-SLICEMAP", "NVGPU", "GMMU-GSV", "GMMU-DONOR", "AM-RESIDENT", "CREPORT", "SASS-POC", "CUBIN-RUN", "SASS-GSV",
+    "PMU-DEEP", "GSP-MEM", "GSP-SCHED", "GSP-EMEM", "GSP-SYNC", "PMU-AXI", "NVKERNEL", "HOST1X", "TSEC", "GPUK", "GPUK-FUZZ", "GPUK-SLICEMAP", "NVGPU", "GMMU-GSV", "GMMU-DONOR", "AM-RESIDENT", "CREPORT", "SASS-POC", "CUBIN-RUN", "SASS-GSV",
 };
 static const ProbeItem* kProbesVis[sizeof(kVisibleTags) / sizeof(kVisibleTags[0])];
 static size_t kVisCount = sizeof(kVisibleTags) / sizeof(kVisibleTags[0]);

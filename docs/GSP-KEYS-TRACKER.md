@@ -261,13 +261,17 @@ until `corpus EXHAUSTED` (no crasher) or a run reboots the console → reboot, r
 **ERPT-DRAIN**/**CREPORT** for the fault PC, then re-run GPUK-FUZZ (it records the crasher
 and continues). The corpus is 18 cases (16 read-only active + 2 write gated).
 
-## Thread 7 — GSP firmware RE  [CLOSED — blocked by encryption, 2026-12-25]
+## Thread 7 — GSP firmware RE  [production images still encrypted; debug images readable, 2026-12-27]
+
+**Update 2026-12-27:** the "dead end" below holds only for the production images. The
+debug images are decrypted; see "Thread 7 addendum" at the end of this file.
 
 The GSP RISC-V firmware images we hold (`ucode/acr-gsp*.encrypt.bin[.prod]`,
 `automatic-scheduler*`, `gsp-stress*`) and the HS blobs extracted from the carveout
 (`re/hs_blobs/hs_blob{1..4}*.bin`) all measure **~8.00 bits/byte entropy = encrypted**.
 Reading the firmware that holds the keys requires the fused decryption keys — the very
-keys we are hunting. Chicken-and-egg; **GSP firmware RE is a dead end on stock firmware.**
+keys we are hunting. Chicken-and-egg; **RE of the production
+images is a dead end on stock firmware** (the debug images are not, see the addendum).
 The only GSP code readable in the clear is the bootloader-stub strings in nvservices
 (e.g. `*** RISCV ENCOUNTERED MEMERR ***`, `identity MPU mapping set up by the bootloader`).
 
@@ -278,7 +282,8 @@ All avenues to WPR1 / HS keys are closed for a direct or low-effort route:
 Thread 1 mask decode (done), Thread 2 PMU (mailboxes, dead end), Thread 3 ACR/GSP boot
 (fused in-flight decrypt), Thread 4 CCE→WPR1 GMMU (unconstructable + level-0), Thread 5
 nvservices→GSP command surface (no arbitrary-read command), Thread 6 kernel bug hunt (no
-bug in first-pass audit; large fuzzing effort remains), Thread 7 GSP firmware (encrypted).
+bug in first-pass audit; large fuzzing effort remains), Thread 7 GSP firmware (production encrypted;
+debug images readable since 2026-12-27, which gave no keys or WPR1 access).
 The only non-walled continuation is the open-ended Thread 6 fuzzing effort.
 
 ---
@@ -436,3 +441,65 @@ Traced offline in `re/nvservices_mem.bin` (base `0x7100000000`):
 - **Verdict:** the nvservices bit-6/bit-7 patch is closed as a key or WPR1 route. It
   could not be applied anyway: kaiHEN starts after nvservices has finished init, and
   `exefs_patches` only covers game NSOs (`layeredfs/README.md`).
+
+---
+
+## Thread 7 addendum (2026-12-27): debug GSP firmware decrypted and compared with the live scheduler
+
+Addresses starting `0x10xxxx` below are in the decrypted debug scheduler unless marked
+as nvservices or BAR0. Source material: `splprobe/more/gsp-debug-probe-bundle/`.
+
+### Decryption (confirmed offline)
+- The debug images (`acr-gsp`, `automatic-scheduler`, `gsp-stress`) are AES-128-CBC under
+  NVIDIA's public test keys: slot `0x31` for text/data, `0x2e` for manifests, IV = first
+  16 bytes. 8 of the friend's 9 outputs were reproduced byte for byte. The ninth
+  (scheduler manifest) was not checked.
+- All 256 test-key slots fail on the production images.
+- The same keys were tried on BCT, MB1, PSC-BL, MBCT and both package2 files: no match.
+  Not covered: XTS, derived keys, unusual nonces.
+- Debug ACR: `gpu_mode == 0x10000` (descriptor `+0x58`) skips the signature check and
+  decryption. The carveout dumps show `gpu_mode = 0`.
+
+### Live scheduler against the debug image (console runs)
+| Test | Tag | Result |
+|---|---|---|
+| `GSP-MEM` (mode 31) | b269 | `MAILBOX1 = 0xf1f2f3f4`, as in the debug image. IMEM/DMEM ports read 0 (inconclusive) |
+| `GSP-SCHED` (mode 32) | 9e7d, bd29, 39eb, 97a0 | `MAILBOX0` counts about 180/s; both queues empty and in the expected ranges |
+| `GSP-EMEM` (mode 33) | f748 | 4 KiB queue memory readable through EMEM port 3; nvservices uses port 0 |
+| `GSP-SCHED` with `0x110808` | 97a0 | `0x00000000` |
+| `GSP-SYNC` (nvservices ioctl) | none | IDs `0xc1` and `0xb0`, both set |
+
+Everything compared so far matches. That is strong evidence that production behaves like
+the debug build, not proof that the two builds are identical.
+
+### Queue format
+- BAR0: command head/tail `0x110c00`/`0x110c04`, message head/tail `0x110c80`/`0x110c84`,
+  pending `0x110a00` bit 0. Bit 3 was set in every run; meaning unknown.
+- Pointers are `0x01000000` + EMEM offset. Replies `0x000-0x7ff`, commands `0x800-0xfff`.
+- Header: opcode, size, flags, seq (one byte each); entries are 4-byte aligned; opcode 0
+  is a rewind marker. Replies are 6 bytes with status in byte 5 (0 = success).
+- Replies seen in f748, all successful: `0x03` x2, `0x05` x14, `0x06` x12, `0x07` x82,
+  `0x09` x1, `0x0e` x1, `0x10` x1, `0x11` x69.
+
+### Command 0x10
+- Takes two counter addresses: the scheduler watches the first and advances the second.
+  Probably frame-timing sync through syncpoints (inferred from base + ID * stride).
+- nvservices sent it once in the f748 session. It builds the addresses itself from two IDs
+  and rejects a base outside its own list of mappings.
+- The IDs belong to `/dev/nvhost-nvs-gpu` (dispatcher nvservices `0x661c0`): ioctl `0x0e`
+  sets them, `0x14` (`0xc0080614`) reads them. Who sets them is not confirmed (`vi2` likely).
+- `0x110808` holds the first counter's value from when `0x10` ran. Both IDs are set, so the
+  zero most likely means that counter was still 0.
+
+### Verdict
+- Useful as a readable guide to the production scheduler and ACR.
+- No production keys, no WPR1 access, no code execution on the GSP.
+- Sending our own commands to the live queue was not done.
+
+### Still unknown
+- Whether the production and debug builds differ in places we have not compared.
+- Whether the GSP scheduler can reach WPR1 (`WPR_ALLOW_READ` level not decoded, Thread 1).
+- The meaning of `0x110a00` bit 3.
+
+Code: modes 31-33 in `programs/donors/nvgpu-probe/source/gsp_mem_audit.cpp`; `GSP-SYNC` in
+`programs/gpu-cmpt-probe/source/probe_nvdrv.c`.

@@ -88,6 +88,8 @@ void probe_nvdrvdbg_all(Service* sm_proxy, FILE* log);
 void probe_nvgem_status(Service* sm_proxy, FILE* log);
 void probe_nvdrv_privileged(Service* sm_proxy, FILE* log);
 
+void probe_gsp_sync_ids(Service* sm_proxy, FILE* log);
+
 void probe_gmmu_dma(Service* hen, Service* sm_proxy, FILE* log);
 void probe_gmmu_gsv(Service* hen, Service* sm_proxy, FILE* log);
 void probe_sass_poc(Service* hen, Service* sm_proxy, FILE* log);

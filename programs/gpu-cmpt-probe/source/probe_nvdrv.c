@@ -583,3 +583,67 @@ void probe_nvdrv_privileged(Service* sm_proxy, FILE* log) {
         nv_cleanup_session(&drv, &tmem, "nvdrv:s", log);
     }
 }
+
+// GSP-SYNC: asks nvservices for the two IDs behind GSP command 0x10. Ioctl 0x14
+// (nvservices 0x667e8) only copies two saved words; ioctl 0x0e, which sets them,
+// is never sent. An ID of 0xffffffff means that address is off.
+// Closing the last client of this device makes nvservices update every runlist
+// (0x65fb4), so this relies on the system's own client staying open.
+void probe_gsp_sync_ids(Service* sm_proxy, FILE* log) {
+    static const char kDevice[] = "/dev/nvhost-nvs-gpu";
+    const u32 kGetIds = 0xc0080614u;
+    const u32 kUntouched = 0xa5a5a5a5u;
+    char line[224];
+
+    Service drv = {};
+    Result rc = probe_open_service(sm_proxy, "nvdrv:t", &drv);
+    snprintf(line, sizeof(line), "  open service nvdrv:t rc=0x%08x", rc);
+    probe_log_line(log, line);
+    if (R_FAILED(rc)) {
+        probe_log_line(log, "  GSP-SYNC RESULT: NOT OK (service refused)");
+        return;
+    }
+
+    TransferMemory tmem = {};
+    u32 st = 0xffffffffu;
+    rc = nv_init_session(&drv, &tmem, &st);
+    snprintf(line, sizeof(line), "  init rc=0x%08x st=0x%x", rc, st);
+    probe_log_line(log, line);
+    if (R_FAILED(rc) || st != 0) {
+        probe_log_line(log, "  GSP-SYNC RESULT: NOT OK (session init failed)");
+        nv_cleanup_session(&drv, &tmem, "gsp-sync", log);
+        return;
+    }
+
+    s32 fd = -1;
+    rc = nv_open_dev(&drv, kDevice, &fd, &st);
+    snprintf(line, sizeof(line), "  open %s rc=0x%08x fd=%d st=0x%x", kDevice, rc, fd, st);
+    probe_log_line(log, line);
+    if (R_FAILED(rc) || st != 0 || fd < 0) {
+        probe_log_line(log, "  GSP-SYNC RESULT: NOT OK (device refused)");
+        nv_cleanup_session(&drv, &tmem, "gsp-sync", log);
+        return;
+    }
+
+    u32 ids[2] = { kUntouched, kUntouched };
+    rc = nv_ioctl1(&drv, fd, kGetIds, ids, sizeof(ids), &st);
+    snprintf(line, sizeof(line), "  get IDs (0x%08x) rc=0x%08x st=0x%x first=0x%08x second=0x%08x",
+             kGetIds, rc, st, ids[0], ids[1]);
+    probe_log_line(log, line);
+
+    if (R_FAILED(rc) || st != 0) {
+        probe_log_line(log, "  GSP-SYNC RESULT: NOT OK (command refused)");
+    } else if (ids[0] == kUntouched && ids[1] == kUntouched) {
+        probe_log_line(log, "  GSP-SYNC RESULT: NOT OK (nothing was written back)");
+    } else {
+        snprintf(line, sizeof(line), "  GSP-SYNC RESULT: OK (first address %s, second address %s)",
+                 ids[0] == 0xffffffffu ? "OFF" : "ON", ids[1] == 0xffffffffu ? "OFF" : "ON");
+        probe_log_line(log, line);
+    }
+
+    u32 close_st = 0xffffffffu;
+    rc = nv_close_dev(&drv, fd, &close_st);
+    snprintf(line, sizeof(line), "  close rc=0x%08x st=0x%x", rc, close_st);
+    probe_log_line(log, line);
+    nv_cleanup_session(&drv, &tmem, "gsp-sync", log);
+}

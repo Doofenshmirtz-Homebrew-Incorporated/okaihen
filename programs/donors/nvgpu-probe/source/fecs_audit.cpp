@@ -202,6 +202,18 @@ void probeFecsDmem(u64 va_bar0, u32 mode, u64 custom_pa, u32 custom_expected,
         append("  FECS RESULT: OK\n");
         return;
     }
+    if (mode == 31) {
+        probeGspMem(va_bar0, append);
+        return;
+    }
+    if (mode == 32) {
+        probeGspScheduler(va_bar0, append);
+        return;
+    }
+    if (mode == 33) {
+        probeGspQueueMemory(va_bar0, append);
+        return;
+    }
     if (mode == 23) {
         probeFecsExternalReadMethod(va_bar0, 23, 0, 0, append);
         return;
