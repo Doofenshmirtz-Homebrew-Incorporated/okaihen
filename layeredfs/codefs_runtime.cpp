@@ -159,6 +159,8 @@ extern "C" void layeredfsObserveCodeFsMount(
     uint32_t module_flags = codeFsModuleFlags(layeredfsCodeFsBindings,
                                               requested_program_id);
     if (!is_app) module_flags &= CodeFsModule_Creport;
+    if (!homebrew && is_app)
+        readCodeFsModuleFolders(layeredfsCodeFsBindings, &slot->workspace.module_folders);
     const CodeFsMountResult prepared = homebrew
         ? prepareCodeFsHomebrewMount(filesystem, layeredfsSdFilesystem,
                                      requested_program_id, fileMethods(),
@@ -166,7 +168,8 @@ extern "C" void layeredfsObserveCodeFsMount(
         : prepareCodeFsMount(filesystem, layeredfsSdFilesystem,
                              requested_program_id, fileMethods(),
                              directoryMethods(), &slot->workspace,
-                             module_flags);
+                             module_flags,
+                             is_app ? &slot->workspace.module_folders : nullptr);
     const bool ready =
         prepared.status == CodeFsMountStatus::Ready &&
         slot->workspace.program_id == requested_program_id;
@@ -365,6 +368,7 @@ extern "C" void layeredfsRetireCodeFsMount(void* object) {
     // The native release decremented the wrapper reference from one to zero
     // before reaching this branch. The interface is still intact until the
     // displaced load resumes the native destructor.
-    LayeredFs::retireCodeFsBinding(
-        layeredfsCodeFsBindings, static_cast<uint8_t*>(object) + 8);
+    uint8_t* const filesystem = static_cast<uint8_t*>(object) + 8;
+    LayeredFs::releaseCodeFsPackageDonor(layeredfsCodeFsBindings, filesystem);
+    LayeredFs::retireCodeFsBinding(layeredfsCodeFsBindings, filesystem);
 }

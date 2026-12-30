@@ -10,10 +10,14 @@
 #include <switch/types.h>
 
 /// The version of HEN's protocol, in HenStatus::protocol_version.
-#define HEN_PROTOCOL_VERSION 14
+#define HEN_PROTOCOL_VERSION 15
 
 #define HEN_PLUGIN_NAME_SIZE 64
 #define HEN_MAX_PLUGINS 16
+/// Most folders whose modules games get at the same time, and the size of a
+/// folder's path with its terminating zero.
+#define HEN_MAX_GAME_MODULE_FOLDERS 4
+#define HEN_GAME_MODULE_FOLDER_SIZE 64
 
 /// Private request on the plugin's control session to create a client session.
 #define HEN_PLUGIN_CONTROL_CREATE_SESSION 0
@@ -21,6 +25,11 @@
 /// answers it with success cleans up and exits in its own time. One that
 /// answers with an error has nothing to clean up, and HEN ends it.
 #define HEN_PLUGIN_CONTROL_REQUEST_EXIT 1
+/// Private notice on the plugin's control session: the running application's
+/// program ID, as a u64 input (0 for the Home Menu). HEN sends it when the
+/// application changes and when a plugin starts. A plugin that does not know
+/// the command answers BadInput, and HEN ignores that.
+#define HEN_PLUGIN_CONTROL_APPLICATION 2
 
 /// What RO and HEN answer for a command ID they do not have, as Horizon's
 /// CMIF services do: sf (module 10), UnknownCommandId (221). A client can
@@ -50,6 +59,12 @@
 typedef struct {
     char name[HEN_PLUGIN_NAME_SIZE];
 } HenPluginName;
+
+/// A folder on the SD card for HenHomebrewCommand_AddGameModules: "/SaltySD",
+/// without a slash at its end.
+typedef struct {
+    char path[HEN_GAME_MODULE_FOLDER_SIZE];
+} HenGameModuleFolder;
 
 /// RO's private commands on the ldr:ro session. hbloader passes this session
 /// to each NRO as the "ldr:ro" service override. It is initialized for the
@@ -253,10 +268,14 @@ typedef enum {
     /// Returns a COPY of FS's process handle, for kaihen/patch.h. Returns
     /// NotInitialized until the bootstrap has given HEN the handle.
     HenHomebrewCommand_GetFilesystemProcess = 27,
-    /// Takes HenNextPackage. Overrides the next armed CodeFS swap with a
-    /// one-shot @Sdcard:/... package path (auto-clears after one swap so
-    /// hbmenu can never be locked out).
-    HenHomebrewCommand_SetNextPackage = 28,
+    /// Takes a HenGameModuleFolder. While the session stays open, each 64-bit
+    /// game that starts gets the folder's core.nso and the modules of its
+    /// plugins/ (attach/README.md). Closing the session, as the plugin's end
+    /// does, takes them back for the games after it. Returns
+    /// AlreadyInitialized when the session has a folder already or another one
+    /// has this folder, and OutOfMemory after HEN_MAX_GAME_MODULE_FOLDERS
+    /// folders. A HEN without it answers KAIHEN_RESULT_UNKNOWN_COMMAND.
+    HenHomebrewCommand_AddGameModules = 28,
     /// Clears any pending one-shot next-package override so the next armed
     /// launch boots the default hbmenu package.
     HenHomebrewCommand_ClearNextPackage = 29,
@@ -282,6 +301,11 @@ typedef enum {
     /// reload, updating override_key (including '!' inversion) and LayeredFS
     /// per-game/module settings. Returns HenConfigReloadResult.
     HenHomebrewCommand_ReloadConfig = 39,
+    /// Takes HenNextPackage. Overrides the next armed CodeFS swap with a
+    /// one-shot @Sdcard:/... package path (auto-clears after one swap so
+    /// hbmenu can never be locked out). Moved from 28 to 40 in protocol v15
+    /// so HenHomebrewCommand_AddGameModules keeps upstream ID 28.
+    HenHomebrewCommand_SetNextPackage = 40,
     /// Takes HenPluginActionRequest and starts, stops or restarts a plugin.
     /// The reply only says that HEN accepted it: GetPluginActionStatus
     /// follows it. A HEN without it answers KAIHEN_RESULT_UNKNOWN_COMMAND.

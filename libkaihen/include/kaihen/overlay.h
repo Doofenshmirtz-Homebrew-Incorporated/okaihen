@@ -13,7 +13,9 @@
 
 #include <string.h>
 #include <switch.h>
+#ifdef __SWITCH__
 #include "../kaihen.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -160,6 +162,7 @@ typedef struct {
 } KaihenOvlFrameReply;
 
 /* --- Inline client helpers --- */
+#ifdef __SWITCH__
 
 NX_INLINE Result kaihenOverlayOpen(Service* hen, Service* out_overlay) {
     HenPluginName name;
@@ -298,6 +301,8 @@ NX_INLINE Result kaihenOverlaySetOvlVisible(Service* overlay, u32 mode, u32* out
         *out_active = active;
     return rc;
 }
+
+#endif /* __SWITCH__ */
 
 #ifdef __cplusplus
 }

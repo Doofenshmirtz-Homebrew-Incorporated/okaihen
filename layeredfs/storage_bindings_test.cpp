@@ -32,6 +32,29 @@ int main() {
            0x040000000000100eull);
     assert(!LayeredFs::contentsFolderId(0x0400000000000802ull));
     assert(!LayeredFs::baseApplicationId(0x0400000000000000ull));
+
+    // Unowned views must not match system applets whose baseApplicationId is 0.
+    constexpr std::uint64_t ErrorApplet = 0x0100000000001005ull;
+    constexpr std::uint64_t HomeMenu = 0x0100000000001000ull;
+    LayeredFs::StorageBindingTable rule = {};
+    assert(!LayeredFs::bindStorage(&rule, &objects[3], ErrorApplet, &view_a));
+    assert(!LayeredFs::bindStorage(&rule, &objects[3], 0, &view_a));
+    LayeredFs::MountedView unowned = {};
+    assert(!LayeredFs::bindStorage(&rule, &objects[3], ProgramA, &unowned));
+    assert(!LayeredFs::bindStorage(&rule, &objects[3], ErrorApplet, &unowned));
+    assert(!LayeredFs::lookupStorage(&rule, &objects[3]));
+    const LayeredFs::MountedView published[] = {view_a, view_b};
+    assert(LayeredFs::hasMountForProgram(published, 2, ProgramA));
+    assert(LayeredFs::hasMountForProgram(published, 2, NativeProgramA));
+    assert(LayeredFs::hasMountForProgram(published, 2, ProgramB));
+    assert(!LayeredFs::hasMountForProgram(published, 2, ErrorApplet));
+    assert(!LayeredFs::hasMountForProgram(published, 2, HomeMenu));
+    assert(!LayeredFs::hasMountForProgram(published, 2, 0x0100f2c0115b7000ull));
+    assert(!LayeredFs::hasMountForProgram(published, 1, ProgramB));
+    assert(!LayeredFs::hasMountForProgram(published, 0, ProgramA));
+    assert(!LayeredFs::hasMountForProgram(nullptr, 2, ProgramA));
+    assert(!LayeredFs::hasMountForProgram(&unowned, 1, ErrorApplet));
+
     LayeredFs::StorageBindingTable native_binding = {};
     assert(LayeredFs::bindStorage(&native_binding, &objects[0], NativeProgramA,
                                   &view_a));

@@ -59,6 +59,7 @@ class HenReloader {
     /// True once the thread has finished. When *replaced is true the new HEN
     /// waits for this process to exit, whatever the result.
     bool takeOutcome(Result* result, bool* replaced);
+    bool stoppedPlugins() const { return stopped_plugins_; }
     HenReloadStage stage() const { return stage_.load(std::memory_order_relaxed); }
 
   private:
@@ -78,6 +79,7 @@ class HenReloader {
     Thread thread_ = {};
     bool busy_ = false;
     bool replaced_ = false;
+    bool stopped_plugins_ = false;
     Result result_ = 0;
     std::atomic<bool> finished_{false};
     /// Each side sets its own flag before it reads the other's, so that a

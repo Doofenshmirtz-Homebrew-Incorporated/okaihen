@@ -81,6 +81,12 @@ void scanPatchRoot(void* sd_filesystem,
     if (scan.status != SdTreeScanStatus::Success) workspace->patch_count = 0;
 }
 
+void formatFolderId(char* out, uint64_t program_id) {
+    const uint64_t base_id = program_id & ~0xfffull;
+    for (int shift = 60; shift >= 0; shift -= 4) *out++ = Hex[(base_id >> shift) & 0xf];
+    *out = '\0';
+}
+
 bool formatLoosePath(char (&path)[CodeFsModPathCapacity], uint64_t program_id) {
     // Games clear their last three hex digits; system programs/applets keep
     // their full program ID (matching contentsFolderId in storage_bindings.cpp).
@@ -223,13 +229,13 @@ bool setNextModulePath(CodeFsMountWorkspace* workspace, const char* dir_prefix,
     size_t pos = 0;
     if (dir_prefix) {
         for (; dir_prefix[pos]; pos++) {
-            if (pos + 2 >= CodeFsModPathCapacity) return false;
+            if (pos + 2 >= CodeFsModulePathCapacity) return false;
             dst[pos] = dir_prefix[pos];
         }
         dst[pos++] = '/';
     }
     for (size_t i = 0; name_or_full[i]; i++) {
-        if (pos + 1 >= CodeFsModPathCapacity) return false;
+        if (pos + 1 >= CodeFsModulePathCapacity) return false;
         dst[pos++] = name_or_full[i];
     }
     dst[pos] = '\0';
@@ -304,6 +310,188 @@ bool sdFileSize(void* sd_filesystem, const CodeFsFileMethods& methods,
     methods.release(file);
     *size = static_cast<uint64_t>(signed_size);
     return sized;
+}
+
+/// Lists a module on SD for the view, if the file is an NSO: Loader fails the
+/// game's launch on anything else.
+void listModule(void* sd_filesystem, const CodeFsFileMethods& methods,
+                CodeFsMountWorkspace* workspace) {
+    const size_t index = workspace->module_count;
+    if (index >= CodeFsMaxExtraModules) return;
+    void* file = nullptr;
+    CodeFsFileOutput output = {&file};
+    if (methods.open(sd_filesystem, &output, workspace->module_paths[index], 1) || !file)
+        return;
+    constexpr uint32_t NsoMagic = 0x304f534e; // "NSO0"
+    uint32_t magic = 0;
+    uint64_t count = 0;
+    int64_t size = 0;
+    const CodeFsFileBuffer buffer = {&magic, sizeof(magic)};
+    if (!methods.get_size(file, &size) && size > 0x100 &&
+        !methods.read(file, &count, 0, &buffer, sizeof(magic), 0) &&
+        count == sizeof(magic) && magic == NsoMagic) {
+        workspace->module_sizes[index] = static_cast<uint64_t>(size);
+        workspace->module_count = index + 1;
+    }
+    methods.release(file);
+}
+
+/// Joins the parts to path. False when it does not fit.
+template <size_t Count>
+bool joinPath(char (&path)[CodeFsModulePathCapacity], const char* const (&parts)[Count]) {
+    size_t used = 0;
+    for (const char* part : parts) {
+        for (; *part; part++) {
+            if (used == CodeFsModulePathCapacity - 1) return false;
+            path[used++] = *part;
+        }
+    }
+    path[used] = '\0';
+    return true;
+}
+
+/// What a folder's exceptions.txt says of a game.
+enum class ModuleException {
+    None,
+    NoPlugins, ///< Only core.nso.
+    NoModules,
+};
+
+/// Finds a game's lines in an exceptions.txt, which is read in pieces.
+class ExceptionReader {
+  public:
+    explicit ExceptionReader(uint64_t program_id) : base_id_(program_id & ~0xfffull) {}
+
+    ModuleException result() const { return result_; }
+
+    void take(char c) {
+        if (c == '\n' || c == '\r') {
+            id_ = 0;
+            digits_ = 0;
+            has_x_ = false;
+            ignored_ = false;
+            return;
+        }
+        if (ignored_) return;
+        const uint8_t byte = static_cast<uint8_t>(c);
+        if (!digits_ && !has_x_) {
+            if (c == 'X' || c == 'x') {
+                has_x_ = true;
+                return;
+            }
+            if (byte == 0xef || byte == 0xbb || byte == 0xbf) return; // a byte order mark
+        }
+        uint32_t digit = 0;
+        if (c >= '0' && c <= '9') digit = static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') digit = static_cast<uint32_t>(c - 'a') + 10;
+        else if (c >= 'A' && c <= 'F') digit = static_cast<uint32_t>(c - 'A') + 10;
+        else {
+            ignored_ = true;
+            return;
+        }
+        id_ = id_ << 4 | digit;
+        if (++digits_ < 16) return;
+        ignored_ = true; // the rest of the line is the user's own note
+        if ((id_ & ~0xfffull) != base_id_) return;
+        if (has_x_) result_ = ModuleException::NoModules;
+        else if (result_ == ModuleException::None) result_ = ModuleException::NoPlugins;
+    }
+
+  private:
+    uint64_t base_id_;
+    uint64_t id_ = 0;
+    uint32_t digits_ = 0;
+    bool has_x_ = false;
+    bool ignored_ = false;
+    ModuleException result_ = ModuleException::None;
+};
+
+/// A file that is missing or can't be read leaves no game out.
+ModuleException readModuleException(void* sd_filesystem, const CodeFsFileMethods& methods,
+                                    const char* path, uint64_t program_id,
+                                    char (&text)[CodeFsTextCapacity]) {
+    void* file = nullptr;
+    CodeFsFileOutput output = {&file};
+    if (methods.open(sd_filesystem, &output, path, 1) || !file)
+        return ModuleException::None;
+    ExceptionReader reader(program_id);
+    const CodeFsFileBuffer buffer = {text, sizeof(text)};
+    int64_t size = 0;
+    if (methods.get_size(file, &size)) size = 0;
+    for (int64_t offset = 0; offset < size;) {
+        const int64_t wanted = size - offset < static_cast<int64_t>(sizeof(text))
+            ? size - offset : static_cast<int64_t>(sizeof(text));
+        uint64_t count = 0;
+        if (methods.read(file, &count, offset, &buffer, wanted, 0) ||
+            !count || count > static_cast<uint64_t>(wanted)) break;
+        for (uint64_t index = 0; index < count; index++) reader.take(text[index]);
+        offset += static_cast<int64_t>(count);
+    }
+    methods.release(file);
+    return reader.result();
+}
+
+bool nameBefore(const char* left, const char* right) {
+    while (*left && *left == *right) left++, right++;
+    return static_cast<uint8_t>(*left) < static_cast<uint8_t>(*right);
+}
+
+/// Lists the modules in <folder>/plugins<subfolder> by name. Uses native_files,
+/// which the native scan fills later.
+void listPluginFolder(void* sd_filesystem, const CodeFsFileMethods& file_methods,
+                      const CodeFsDirectoryMethods& directory_methods,
+                      CodeFsMountWorkspace* workspace, const char* folder,
+                      const char* subfolder) {
+    if (workspace->module_count == CodeFsMaxExtraModules ||
+        !joinPath(workspace->module_paths[workspace->module_count],
+                  {folder, "/plugins", subfolder}))
+        return;
+    CodeFsScannedFile* const files = workspace->native_files;
+    size_t count = 0;
+    scanCodeFsDirectory(sd_filesystem, workspace->module_paths[workspace->module_count],
+                        directory_methods, &workspace->directory_entry, files,
+                        CodeFsMaxFiles, &count, true);
+    const char* last = "";
+    while (workspace->module_count < CodeFsMaxExtraModules) {
+        const char* next = nullptr;
+        for (size_t index = 0; index < count; index++) {
+            const char* const name = files[index].name;
+            if (isDropInModuleName(name) && nameBefore(last, name) &&
+                (!next || nameBefore(name, next)))
+                next = name;
+        }
+        if (!next) return;
+        last = next;
+        if (joinPath(workspace->module_paths[workspace->module_count],
+                     {folder, "/plugins", subfolder, "/", next}))
+            listModule(sd_filesystem, file_methods, workspace);
+    }
+}
+
+/// Lists the modules of plugin-registered folders (AddGameModules).
+void listRegisteredFolders(void* sd_filesystem, const CodeFsFileMethods& file_methods,
+                           const CodeFsDirectoryMethods& directory_methods,
+                           CodeFsMountWorkspace* workspace, const CodeFsModuleFolders* folders,
+                           uint64_t program_id) {
+    char game_folder[18] = {'/'};
+    formatFolderId(game_folder + 1, program_id);
+    for (size_t index = 0; folders && index < folders->count &&
+         index < CodeFsMaxModuleFolders; index++) {
+        const char* const folder = folders->paths[index];
+        if (workspace->module_count == CodeFsMaxExtraModules) return;
+        char (&path)[CodeFsModulePathCapacity] =
+            workspace->module_paths[workspace->module_count];
+        if (!joinPath(path, {folder, "/exceptions.txt"})) continue;
+        const ModuleException exception = readModuleException(
+            sd_filesystem, file_methods, path, program_id, workspace->text);
+        if (exception == ModuleException::NoModules) continue;
+        if (joinPath(path, {folder, "/core.nso"}))
+            listModule(sd_filesystem, file_methods, workspace);
+        if (exception == ModuleException::NoPlugins) continue;
+        listPluginFolder(sd_filesystem, file_methods, directory_methods, workspace, folder, "");
+        listPluginFolder(sd_filesystem, file_methods, directory_methods, workspace, folder,
+                         game_folder);
+    }
 }
 
 } // namespace
@@ -383,7 +571,8 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
                                      const CodeFsFileMethods& file_methods,
                                      const CodeFsDirectoryMethods& directory_methods,
                                      CodeFsMountWorkspace* workspace,
-                                     uint32_t module_flags) {
+                                     uint32_t module_flags,
+                                     const CodeFsModuleFolders* folders) {
     const CodeFsScanResult no_scan = {CodeFsScanStatus::InvalidInput, 0};
     if (!native_filesystem || !sd_filesystem || !workspace) {
         return {CodeFsMountStatus::InvalidInput,
@@ -422,13 +611,20 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
     const bool has_mods = loose_count || workspace->has_package || workspace->patch_count;
 
     // Auto-injected modules:
-    //  - attach: any 64-bit game (01/04), giving RO its process handle
+    //  - attach & plugin-registered folders (AddGameModules): any 64-bit game (01/04)
     //  - libinject & drop-in (/kaihen/modules/*.nso): any 64-bit game (01/04)
     uint64_t attach_size = 0;
-    const bool want_attach =
+    const bool allow_attach =
         (module_flags & CodeFsModule_Attach) != 0 &&
-        isApplicationProgramId(requested_program_id) &&
+        isApplicationProgramId(requested_program_id);
+    const bool want_attach =
+        allow_attach &&
         sdFileSize(sd_filesystem, file_methods, AttachModulePath, &attach_size);
+    if (allow_attach && folders && folders->count) {
+        listRegisteredFolders(sd_filesystem, file_methods, directory_methods,
+                              workspace, folders, requested_program_id);
+    }
+    const size_t registered_modules = workspace->module_count;
     uint64_t libinject_size = 0;
     const char* libinject_path = nullptr;
     if ((module_flags & CodeFsModule_LibInject) != 0) {
@@ -465,8 +661,8 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
         requested_program_id == CreportProgramId &&
         sdFileSize(sd_filesystem, file_methods, CreportPath, &creport_size);
 
-    if (!has_mods && !want_attach && !want_libinject && !want_dropin &&
-        !want_creport) {
+    if (!has_mods && !want_attach && !registered_modules && !want_libinject &&
+        !want_dropin && !want_creport) {
         return {CodeFsMountStatus::NativeOnly,
                 CodeFsIdentityStatus::NotChecked, loose_scan,
                 CodeFsViewResult::InvalidInput};
@@ -523,29 +719,46 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
     }
 
     // Auto-injected modules are 64-bit AArch64 NSOs: a 32-bit game keeps its
-    // own modules. Order: attach, then libinject, then /kaihen/modules/*.nso.
+    // own modules. Order: attach, plugin folders (AddGameModules), libinject,
+    // /kaihen/modules/*.nso.
+    size_t added_modules = 0;
     if (identity.is_64bit) {
-        if (want_attach) {
+        if (want_attach &&
             appendExtraModule(workspace, &view_count, nullptr,
-                              AttachModulePath, attach_size);
+                              AttachModulePath, attach_size)) {
+            added_modules++;
+        }
+        for (size_t i = 0; i < registered_modules; i++) {
+            if (addCodeFsModule(workspace->view, CodeFsMaxFiles, &view_count,
+                                workspace->module_sizes[i],
+                                static_cast<uint32_t>(i))) {
+                added_modules++;
+            }
         }
         if (want_libinject &&
-            !hasDuplicateLooseSubsdk9(workspace, loose_file_count, libinject_size)) {
+            !hasDuplicateLooseSubsdk9(workspace, loose_file_count, libinject_size) &&
             appendExtraModule(workspace, &view_count, nullptr,
-                              libinject_path, libinject_size);
+                              libinject_path, libinject_size)) {
+            added_modules++;
         }
         if (want_dropin) {
             for (size_t i = 0; i < dropin_count; i++) {
                 const CodeFsScannedFile& f = workspace->dropin_files[i];
                 if (!isDropInModuleName(f.name) || f.size == 0) continue;
-                appendExtraModule(workspace, &view_count, DropInModulesDir,
-                                  f.name, f.size);
+                if (appendExtraModule(workspace, &view_count, DropInModulesDir,
+                                      f.name, f.size)) {
+                    added_modules++;
+                }
             }
         }
-        if (want_creport) appendCreport(workspace, &view_count, creport_size);
+        if (want_creport) {
+            const size_t before = view_count;
+            appendCreport(workspace, &view_count, creport_size);
+            if (view_count > before) added_modules++;
+        }
     }
 
-    if (workspace->module_count == 0 && !has_mods) {
+    if (added_modules == 0 && !has_mods) {
         return {CodeFsMountStatus::NativeOnly, identity.status, native_scan,
                 view_result};
     }

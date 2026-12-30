@@ -18,6 +18,7 @@
 namespace {
 
 constexpr Result UnexpectedState = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+constexpr Result PathNotFound = MAKERESULT(2, 1);
 /// PM's result for a process ID that no process has.
 constexpr Result ProcessNotFound = MAKERESULT(15, 1);
 /// PM's result for StartProcess on a process that runs already.
@@ -26,6 +27,9 @@ constexpr Result ProcessAlreadyStarted = MAKERESULT(15, 2);
 constexpr u32 MigrationServiceSpace = 1;
 /// The content attributes of HEN's program, as the bootstrap reads it.
 constexpr u8 ProgramAttributes = 1;
+
+/// LayeredFS serves this file instead of kaiHEN's creport.
+constexpr char CreportModPath[] = "/kaihen/contents/0400000000000036/exefs/rtld";
 
 constexpr size_t ActionStackSize = 0x8000;
 constexpr size_t CallStackSize = 0x4000;
@@ -82,6 +86,7 @@ struct PluginLauncher::ExitRequestCall {
 /// PM's LaunchProgram, which returns only after Loader's code mounts.
 struct PluginLauncher::LaunchCall {
     u64 program_id = 0;
+    bool signal_crash = false;
     u64 process = 0;
     Result result = 0;
     std::atomic<bool> finished{false};
@@ -262,31 +267,33 @@ Result PluginLauncher::checkExecutable(const char* path) {
     return 0;
 }
 
-/// Moves a loose <name>.nso into its folder first, as the bootstrap does,
-/// reads toolbox.json, and writes the package with the selected program's
-/// signed policy.
+/// Moves a loose <name>.nso into its folder first, as the bootstrap does, and
+/// writes the package that startNewProcess launches first.
 Result PluginLauncher::preparePackage() {
     mark(HenPluginStage_Package);
     const char* name = outcome_.request.name.name;
     FsFileSystem sd = {};
     R_TRY(ounce::openPluginSdCard(fs_root_, &sd));
     const Result moved = ounce::movePluginIntoFolder(&sd, name);
-    const ounce::PluginToolbox toolbox =
-        R_SUCCEEDED(moved) ? ounce::readPluginToolbox(&sd, name) : ounce::PluginToolbox{};
     fsFsClose(&sd);
     R_TRY(moved);
-    // Without the broker the plugin still runs, on HEN's one core.
-    request_multicore_ = toolbox.multicore && outcome_.request.handoff_ready;
-    if (toolbox.multicore && !request_multicore_) {
-        hen::logWrite("hen plugin %s: all cores need LayeredFS and a HEN reload after "
-                      "toolbox.json changed; starting it on one", name);
-    }
     R_UNLESS(ounce::pluginFilePath(executable_path_, sizeof(executable_path_), "", name, ".nso") &&
              ounce::pluginFilePath(package_path_, sizeof(package_path_), "", name, ".nsp") &&
              ounce::pluginFilePath(package_name_, sizeof(package_name_), "@Sdcard:", name, ".nsp"),
              MAKERESULT(Module_Libnx, LibnxError_BadInput));
-    return writePackage(request_multicore_ ? MulticoreProgramId : program_id_,
-                        request_multicore_ ? multicore_policy_ : policy_);
+    const bool multicore = outcome_.request.handoff_ready;
+    return writePackage(multicore ? MulticoreProgramId : program_id_,
+                        multicore ? multicore_policy_ : policy_);
+}
+
+/// Whether a mod or kaiHEN replaces creport. The system's creport ends a
+/// plugin's crash with a fatal error.
+bool PluginLauncher::replacesCreport() {
+    if (!outcome_.request.serves_creport) return false;
+    const Result mod = checkExecutable(CreportModPath);
+    if (mod != PathNotFound) return R_SUCCEEDED(mod);
+    return outcome_.request.creport_setting &&
+        R_SUCCEEDED(checkExecutable(LayeredFs::CreportPath));
 }
 
 Result PluginLauncher::writePackage(u64 target_program, SignedPolicy& target_policy) {
@@ -445,11 +452,12 @@ Result PluginLauncher::startProcess(u64 process) {
     return rc == ProcessAlreadyStarted ? 0 : rc;
 }
 
-/// A multi-core plugin that never takes its handles from the broker was built
-/// with a libkaihen that only knows mig:usr, which only HEN's program may
-/// register: it starts again under that program, on one core.
+/// Starts the plugin on all cores, which needs LayeredFS's handoff broker. A
+/// plugin that never takes its handles there was built with a libkaihen that
+/// only knows mig:usr, which only HEN's program may register: it starts again
+/// under that program, on one core. So does every plugin without the broker.
 Result PluginLauncher::startNewProcess() {
-    if (request_multicore_) {
+    if (outcome_.request.handoff_ready) {
         bool retry = false;
         const Result rc = startNewProcessOn(true, &retry);
         if (!retry) return rc;
@@ -470,7 +478,7 @@ Result PluginLauncher::startNewProcessOn(bool multicore, bool* out_retry) {
     bool adopted = false;
     Handle broker_client = INVALID_HANDLE;
     bool broker_armed = false;
-    Result rc = launchProcess(target_program, &process);
+    Result rc = launchProcess(target_program, replacesCreport(), &process);
     if (R_SUCCEEDED(rc) && multicore) {
         Handle broker_server = INVALID_HANDLE;
         rc = svcCreateSession(&broker_server, &broker_client, 0, 0);
@@ -512,15 +520,16 @@ void PluginLauncher::launchMain(void* argument) {
     NcmProgramLocation location = {};
     location.program_id = call->program_id;
     location.storageID = NcmStorageId_BuiltInSystem;
-    call->result = pmshellLaunchProgram(PmLaunchFlag_StartSuspended | PmLaunchFlag_SignalOnCrash,
-                                        &location, &call->process);
+    const u32 flags = PmLaunchFlag_StartSuspended |
+        (call->signal_crash ? PmLaunchFlag_SignalOnCrash : 0);
+    call->result = pmshellLaunchProgram(flags, &location, &call->process);
     call->finished.store(true, std::memory_order_release);
 }
 
 /// Creates the package's process, suspended. *out_process is also set when
 /// it fails after PM made a process, which then has the stock program's
 /// code: the caller ends it without starting it.
-Result PluginLauncher::launchProcess(u64 program_id, u64* out_process) {
+Result PluginLauncher::launchProcess(u64 program_id, bool signal_crash, u64* out_process) {
     mark(HenPluginStage_Launch);
     GameMemory memory(game_.memoryChannel(), game_.readerSession(),
                       game_.filesystemProcessHandle());
@@ -538,6 +547,7 @@ Result PluginLauncher::launchProcess(u64 program_id, u64* out_process) {
     GameMount mount(memory, config);
     LaunchCall call;
     call.program_id = program_id;
+    call.signal_crash = signal_crash;
     for (u32 attempt = 0; attempt < ParkAttempts; attempt++) {
         bool launched = false;
         rc = parkAndLaunch(memory, mount, call, &launched);
@@ -807,7 +817,7 @@ Result PluginLauncher::startHen(HandOverHen hand_over, void* context, u64* out_p
     call->transfer = adoptHen;
     call->hand_over = hand_over;
     call->context = context;
-    Result rc = launchProcess(program_id_, &process);
+    Result rc = launchProcess(program_id_, false, &process);
     if (R_SUCCEEDED(rc)) rc = startProcess(process);
     if (R_SUCCEEDED(rc)) rc = startThreadAndHandOff(&call, process);
     if (call) hen_session = call->hen_session;
@@ -848,7 +858,7 @@ Result PluginLauncher::startSystemDonor(u64 program_id, const char* executable_p
     R_TRY(rc);
 
     u64 process = 0;
-    rc = launchProcess(program_id, &process);
+    rc = launchProcess(program_id, false, &process);
     if (R_SUCCEEDED(rc)) rc = startProcess(process);
     if (R_FAILED(rc)) {
         if (process) terminate(process);

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstring>
 #include <switch/types.h>
+#include "../../common/plugin_toolbox.hpp"
 
 namespace ounce {
 
@@ -33,6 +34,27 @@ inline bool samePluginName(const char* a, const char* b) {
         b++;
     }
     return lower(*a) == lower(*b);
+}
+
+/// Whether a HenGameModuleFolder's path is one that LayeredFS can use:
+/// absolute, terminated, without a slash at its end or an empty, "." or ".."
+/// part.
+template <size_t Size>
+bool isGameModuleFolder(const char (&path)[Size]) {
+    const size_t length = strnlen(path, sizeof(path));
+    if (length < 2 || length == sizeof(path) || path[0] != '/' || path[length - 1] == '/')
+        return false;
+    for (size_t index = 0; index < length; index++) {
+        const char c = path[index];
+        if (static_cast<unsigned char>(c) < 0x20 || c == ':' || c == '\\') return false;
+        if (c != '/') continue;
+        const char* const part = path + index + 1;
+        const size_t part_length = std::strcspn(part, "/");
+        if (!part_length || (part[0] == '.' && (part_length == 1 ||
+                                                (part_length == 2 && part[1] == '.'))))
+            return false;
+    }
+    return true;
 }
 
 /// Case-insensitive comparison, matching the SD card's file system. Used to
@@ -87,178 +109,6 @@ inline bool pluginFilePath(char* out, size_t capacity, const char* prefix, const
     return true;
 }
 
-/// Settings from a plugin's optional toolbox.json. Missing keys and keys with
-/// the wrong type keep their defaults. A file that is not a single JSON
-/// object, or is larger than MaxToolboxSize, uses all defaults.
-/// Whether a plugin starts at boot is not one of them: that is the user's
-/// flags/manual.flag (plugin_folder.cpp), which a plugin update that replaces
-/// toolbox.json can't undo.
-struct PluginToolbox {
-    /// Marks a static module for sysmodule managers. Parsed, but not used by
-    /// kaiHEN.
-    bool requires_reboot = false;
-    /// Lower values start first. Ties are ordered by name.
-    s32 load_priority = 50;
-    /// Runs the plugin as the multi-core system program (0400000000000012,
-    /// cores 0..7, SVC 0x50/0x51) instead of HEN's single-core program.
-    bool multicore = false;
-};
-
-constexpr size_t MaxToolboxSize = 1024;
-
-namespace toolbox {
-
-struct Cursor {
-    const char* at;
-    const char* end;
-};
-
-inline void skipSpace(Cursor& cursor) {
-    while (cursor.at < cursor.end &&
-           (*cursor.at == ' ' || *cursor.at == '\t' || *cursor.at == '\n' || *cursor.at == '\r'))
-        cursor.at++;
-}
-
-inline bool take(Cursor& cursor, char c) {
-    skipSpace(cursor);
-    if (cursor.at == cursor.end || *cursor.at != c) return false;
-    cursor.at++;
-    return true;
-}
-
-/// Reads a string and returns its raw text. Escape sequences are not
-/// decoded; none of the keys kaiHEN reads contain them.
-inline bool readString(Cursor& cursor, const char** out, size_t* length) {
-    if (!take(cursor, '"')) return false;
-    const char* start = cursor.at;
-    while (cursor.at < cursor.end) {
-        const char c = *cursor.at;
-        if (c == '"') {
-            *out = start;
-            *length = static_cast<size_t>(cursor.at - start);
-            cursor.at++;
-            return true;
-        }
-        if (static_cast<unsigned char>(c) < 0x20) return false;
-        if (c == '\\' && cursor.end - cursor.at < 2) return false;
-        cursor.at += c == '\\' ? 2 : 1;
-    }
-    return false;
-}
-
-inline bool isWordChar(char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-        c == '+' || c == '-' || c == '.';
-}
-
-/// Reads a bare token: a number, true, false or null.
-inline bool readWord(Cursor& cursor, const char** out, size_t* length) {
-    skipSpace(cursor);
-    const char* start = cursor.at;
-    while (cursor.at < cursor.end && isWordChar(*cursor.at)) cursor.at++;
-    *out = start;
-    *length = static_cast<size_t>(cursor.at - start);
-    return *length != 0;
-}
-
-/// Skips a nested object or array.
-inline bool skipNested(Cursor& cursor) {
-    u32 depth = 0;
-    while (cursor.at < cursor.end) {
-        const char c = *cursor.at;
-        if (c == '"') {
-            const char* text;
-            size_t length;
-            if (!readString(cursor, &text, &length)) return false;
-            continue;
-        }
-        cursor.at++;
-        if (c == '{' || c == '[') {
-            depth++;
-        } else if (c == '}' || c == ']') {
-            if (--depth == 0) return true;
-        }
-    }
-    return false;
-}
-
-inline bool sameText(const char* text, size_t length, const char* expected) {
-    return std::strlen(expected) == length && !std::memcmp(text, expected, length);
-}
-
-inline bool readBool(const char* word, size_t length, bool* out) {
-    if (sameText(word, length, "true")) {
-        *out = true;
-        return true;
-    }
-    if (sameText(word, length, "false")) {
-        *out = false;
-        return true;
-    }
-    return false;
-}
-
-/// Parses an integer, clamped to the s32 range.
-inline bool readInteger(const char* word, size_t length, s32* out) {
-    const bool negative = length && word[0] == '-';
-    size_t index = negative ? 1 : 0;
-    if (index == length) return false;
-    s64 value = 0;
-    for (; index < length; index++) {
-        if (word[index] < '0' || word[index] > '9') return false;
-        if (value <= 0x7FFFFFFF) value = value * 10 + (word[index] - '0');
-    }
-    if (value > 0x7FFFFFFF) value = 0x7FFFFFFF;
-    *out = static_cast<s32>(negative ? -value : value);
-    return true;
-}
-
-} // namespace toolbox
-
-/// Parses toolbox.json into *out. On malformed input, returns false and
-/// leaves *out at the defaults.
-inline bool parsePluginToolbox(const char* text, size_t size, PluginToolbox* out) {
-    using namespace toolbox;
-    *out = {};
-    PluginToolbox read;
-    Cursor cursor = {text, text + size};
-    // Skip a UTF-8 byte order mark, which some Windows editors add.
-    if (size >= 3 && !std::memcmp(text, "\xEF\xBB\xBF", 3)) cursor.at += 3;
-    if (!take(cursor, '{')) return false;
-    if (!take(cursor, '}')) {
-        for (;;) {
-            const char* key;
-            size_t key_length;
-            if (!readString(cursor, &key, &key_length) || !take(cursor, ':')) return false;
-            skipSpace(cursor);
-            if (cursor.at == cursor.end) return false;
-            if (*cursor.at == '"') {
-                const char* value;
-                size_t length;
-                if (!readString(cursor, &value, &length)) return false;
-            } else if (*cursor.at == '{' || *cursor.at == '[') {
-                if (!skipNested(cursor)) return false;
-            } else {
-                const char* word;
-                size_t length;
-                if (!readWord(cursor, &word, &length)) return false;
-                if (sameText(key, key_length, "requires_reboot"))
-                    readBool(word, length, &read.requires_reboot);
-                else if (sameText(key, key_length, "load_priority"))
-                    readInteger(word, length, &read.load_priority);
-                else if (sameText(key, key_length, "multicore"))
-                    readBool(word, length, &read.multicore);
-            }
-            if (take(cursor, '}')) break;
-            if (!take(cursor, ',')) return false;
-        }
-    }
-    skipSpace(cursor);
-    if (cursor.at != cursor.end) return false;
-    *out = read;
-    return true;
-}
-
 /// Whether a plugin folder is started, and if not, why.
 enum PluginFolderState : u8 {
     PluginFolderState_Start,        ///< Started at boot and by a HEN reload.
@@ -273,7 +123,6 @@ struct PluginFolder {
     char name[PluginNameSize];
     s32 load_priority;
     PluginFolderState state;
-    bool multicore;
 };
 
 /// Start order: plugins to start first, then by load_priority, then by name.

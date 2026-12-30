@@ -39,6 +39,11 @@ std::uint64_t baseApplicationId(std::uint64_t program_id);
 // 04 for Switch 2 games and Switch 2 Editions, and with 01 for Switch 1
 // games. Zero for a program that is not a game (isApplicationProgramId).
 std::uint64_t contentsFolderId(std::uint64_t program_id);
+// Whether any published view in mounts can serve program_id. Matches the rule
+// bindStorage uses: an open this skips could never have bound, so the open
+// hook returns before making any re-entrant call back into FS.
+bool hasMountForProgram(const MountedView* mounts, std::size_t mount_count,
+                        std::uint64_t program_id);
 bool bindStorage(StorageBindingTable* table, void* storage,
                  std::uint64_t program_id, const MountedView* mount);
 const MountedView* lookupStorage(StorageBindingTable* table, void* storage);

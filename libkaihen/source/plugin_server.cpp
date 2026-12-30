@@ -38,6 +38,11 @@ constexpr s32 WorkerWait_FirstSession = 2;
 // The control thread
 //-----------------------------------------------------------------------------
 
+// The running application, as HEN reported it last. The control thread writes
+// it; pluginRunningApplication reads it.
+Mutex gApplicationLock;
+u64 gApplicationProgramId = 0;
+
 bool isControlCommand(const ounce::CmifRequest& request, u32 command) {
     return request.valid && request.hipc.meta.type == CmifCommandType_Request &&
         request.command_id == command &&
@@ -84,6 +89,14 @@ Result serveControlRequest(PluginService* service) {
     } else if (isControlCommand(request, HEN_PLUGIN_CONTROL_REQUEST_EXIT) &&
                __atomic_load_n(&service->handles_exit, __ATOMIC_ACQUIRE)) {
         rc = svcSignalEvent(service->exit_write);
+    } else if (isControlCommand(request, HEN_PLUGIN_CONTROL_APPLICATION) &&
+               request.data_size >= sizeof(u64)) {
+        u64 programId = 0;
+        std::memcpy(&programId, request.data, sizeof(programId));
+        mutexLock(&gApplicationLock);
+        gApplicationProgramId = programId;
+        mutexUnlock(&gApplicationLock);
+        rc = 0;
     }
     if (!retained_fs)
         ounce::closeRequestHandles(request);
@@ -402,6 +415,13 @@ Result pluginServiceAcceptExit(PluginService* service, Handle* out_event) {
     *out_event = service->exit_read;
     __atomic_store_n(&service->handles_exit, true, __ATOMIC_RELEASE);
     return 0;
+}
+
+u64 pluginRunningApplication(void) {
+    mutexLock(&gApplicationLock);
+    const u64 programId = gApplicationProgramId;
+    mutexUnlock(&gApplicationLock);
+    return programId;
 }
 
 Result pluginServiceStop(PluginService* service) {

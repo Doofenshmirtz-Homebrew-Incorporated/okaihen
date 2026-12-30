@@ -2,6 +2,7 @@
 #include <cstring>
 #include "../libkaihen/include/kaihen/protocol.h"
 #include "plugin_folder.hpp"
+#include "result.hpp"
 
 static_assert(ounce::PluginNameSize == HEN_PLUGIN_NAME_SIZE);
 
@@ -113,7 +114,6 @@ PluginFolder inspectFolder(FsFileSystem* sd, const char* name) {
         folder.load_priority == PluginToolbox{}.load_priority) {
         folder.load_priority = -1000;
     }
-    folder.multicore = toolbox.multicore;
     folder.state = hasManualFlag(sd, name) ? PluginFolderState_Manual
                                            : PluginFolderState_Start;
     return folder;
@@ -130,10 +130,14 @@ Result openPluginSdCard(Handle fs_root, FsFileSystem* out) {
     Service root = {};
     serviceCreate(&root, fs_root);
     root.own_handle = false;
-    return serviceDispatch(&root, FsProxyCommand_OpenSdCardFileSystem,
+    R_TRY(serviceDispatch(&root, FsProxyCommand_OpenSdCardFileSystem,
         .out_num_objects = 1,
         .out_objects = &out->s,
-    );
+    ));
+    // Files and directories opened on a domain share its session. Without a
+    // domain, each one has a session of its own.
+    serviceConvertToDomain(&out->s);
+    return 0;
 }
 
 Result movePluginIntoFolder(FsFileSystem* sd, const char* name) {
@@ -230,25 +234,6 @@ Result listPluginFolders(FsFileSystem* sd, PluginFolder* list, u32 capacity, u32
     }
     fsDirClose(&directory);
     return rc;
-}
-
-bool hasMulticorePlugin(Handle fs_root) {
-    FsFileSystem sd = {};
-    if (R_FAILED(openPluginSdCard(fs_root, &sd)))
-        return false;
-    bool found = false;
-    FsDir directory = {};
-    if (R_SUCCEEDED(fsFsOpenDirectory(&sd, PluginRoot, FsDirOpenMode_ReadDirs, &directory))) {
-        FsDirectoryEntry entry = {};
-        s64 read = 0;
-        while (!found && R_SUCCEEDED(fsDirRead(&directory, &read, 1, &entry)) && read == 1) {
-            found = entry.type == FsDirEntryType_Dir && !isHiddenPluginEntry(entry.name) &&
-                readPluginToolbox(&sd, entry.name).multicore;
-        }
-        fsDirClose(&directory);
-    }
-    fsFsClose(&sd);
-    return found;
 }
 
 } // namespace ounce

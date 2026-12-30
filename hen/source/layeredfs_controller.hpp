@@ -36,6 +36,9 @@ class LayeredFsController {
     void setConfig(const KaihenConfig& config);
     /// Updates per-game LayeredFS/module settings live while Ready.
     Result reloadConfig(const KaihenConfig& config);
+    /// Sets the plugin-registered game module folders; published on the next
+    /// safe step() (or when installation activates).
+    void setModuleFolders(const HenGameModuleFolder* folders, u32 count);
     /// True when the last observed application overlay has retired (monotonic exit count).
     u32 retiredExitCount() const { return retired_exits_; }
     /// FS's SM session, once the bootstrap has given it to HEN. Installation
@@ -60,6 +63,10 @@ class LayeredFsController {
     /// True when LayeredFS is Ready and its FS handoff broker hook is live
     /// for multi-core plugins.
     bool handoffReady() const;
+    bool servesCode() const { return status_.phase == HenLayeredFsPhase_Ready; }
+    bool creportSetting() const {
+        return (module_settings_.attach & LayeredFs::CodeFsModule_Creport) != 0;
+    }
     /// True when a HEN reload may take LayeredFS out of FS.
     bool canRemove() const { return canPause() && settled(); }
     /// Withdraws the last game's view, for a HEN reload. An application that
@@ -101,6 +108,8 @@ class LayeredFsController {
     void failInstallation(Result result);
     bool isGameLayeredFsDisabled(u64 program_id) const;
     Result publishModuleSettings(u64 binding_table);
+    Result publishModuleFolders(u64 binding_table);
+    void stepModuleFolders();
 
     // Status
     void disable(HenLayeredFsDisabledReason reason, Result result);
@@ -119,6 +128,10 @@ class LayeredFsController {
     bool enabled_ = true;
     HenLayeredFsCarry carry_ = {};
     LayeredFs::CodeFsModuleSettings module_settings_ = {};
+    LayeredFs::CodeFsModuleFolders module_folders_ = {};
+    u32 module_folders_sequence_ = 0; ///< The resident's, even.
+    bool module_folders_changed_ = false;
+    u64 module_folders_next_ = 0; ///< Tick from which a failed write is tried again.
     u64 last_prepared_process_ = 0;
     u64 overlay_process_id_ = 0;
     u64 next_overlay_exit_check_ = 0;

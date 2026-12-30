@@ -166,12 +166,68 @@ Result LayeredFsController::publishModuleSettings(u64 binding_table) {
     return R_FAILED(result) ? result : restore;
 }
 
+void LayeredFsController::setModuleFolders(const HenGameModuleFolder* folders, u32 count) {
+    static_assert(HEN_MAX_GAME_MODULE_FOLDERS == LayeredFs::CodeFsMaxModuleFolders);
+    static_assert(sizeof(HenGameModuleFolder::path) == LayeredFs::CodeFsModuleFolderCapacity);
+    module_folders_ = {};
+    module_folders_.count = count;
+    for (u32 index = 0; index < count; index++)
+        __builtin_memcpy(module_folders_.paths[index], folders[index].path,
+                         sizeof(folders[index].path));
+    module_folders_changed_ = true;
+    module_folders_next_ = 0;
+}
+
+/// Writes the module folders into the resident's CodeFS binding table. FS may
+/// be reading them for a game that starts, so the sequence number is odd
+/// meanwhile (readCodeFsModuleFolders).
+Result LayeredFsController::publishModuleFolders(u64 binding_table) {
+    const u64 address = binding_table +
+        offsetof(LayeredFs::CodeFsBindingTable, module_folders);
+    constexpr size_t Contents = offsetof(LayeredFs::CodeFsModuleFolders, count);
+    const ounce::RetainedMemoryConfig& memory = game_.memoryChannel();
+    LayeredFsHeapChannel channel(memory.storage, memory.pointer_offset,
+                                 memory.data_offset);
+    R_TRY(channel.begin());
+    const u32 writing = module_folders_sequence_ | 1;
+    Result result = channel.write(address, &writing, sizeof(writing));
+    if (R_SUCCEEDED(result))
+        result = channel.write(address + Contents, &module_folders_.count,
+                               sizeof(module_folders_) - Contents);
+    const u32 written = writing + 1;
+    if (R_SUCCEEDED(result))
+        result = channel.write(address, &written, sizeof(written));
+    if (R_SUCCEEDED(result)) module_folders_sequence_ = written;
+    const Result restore = channel.restore();
+    if (R_FAILED(restore)) {
+        // FS's own pointer is not back in place.
+        status_.phase = HenLayeredFsPhase_Unsafe;
+        writeStatusFile();
+        return restore;
+    }
+    return result;
+}
+
+/// Publishes a change of the module folders once LayeredFS is Ready. While
+/// game arming holds Loader, a game is starting: the change is for the next.
+void LayeredFsController::stepModuleFolders() {
+    constexpr u64 ModuleFoldersRetryNs = 1000000000ull;
+    if (!module_folders_changed_ || status_.phase != HenLayeredFsPhase_Ready ||
+        game_.holdsLoader() || armGetSystemTick() < module_folders_next_)
+        return;
+    if (R_SUCCEEDED(publishModuleFolders(status_.codefs_binding_table)))
+        module_folders_changed_ = false;
+    else
+        module_folders_next_ = armGetSystemTick() + armNsToTicks(ModuleFoldersRetryNs);
+}
+
 void LayeredFsController::setServiceManager(Handle sm_session) {
     sm_session_ = sm_session;
 }
 
 bool LayeredFsController::step() {
     retireExitedOverlay();
+    stepModuleFolders();
     if (status_.phase == HenLayeredFsPhase_Ready ||
         application_hook_.active()) {
         stepApplicationLaunch();
@@ -608,8 +664,8 @@ Result LayeredFsController::prepareInstallation() {
     if (!installation_)
         return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
 
-    // FS gets the broker's hook only when a plugin needs it.
-    if (ounce::hasMulticorePlugin(fs_root_)) installation_->requestHandoff();
+    // Install FS's handoff broker hook so plugins run on all cores by default.
+    installation_->requestHandoff();
 
     Handle ro_handle = INVALID_HANDLE;
     R_TRY(sm_proxy_.openService("ro:dmnt", &ro_handle));
@@ -841,6 +897,10 @@ void LayeredFsController::stepInstallation() {
         result = launch_watchdog_.start();
         if (R_SUCCEEDED(result))
             result = publishModuleSettings(
+                installation_->plan()->codefs_binding_table);
+        // An earlier HEN's list may still be there.
+        if (R_SUCCEEDED(result))
+            result = publishModuleFolders(
                 installation_->plan()->codefs_binding_table);
         if (R_SUCCEEDED(result))
             result = installation_->activateForwarding();

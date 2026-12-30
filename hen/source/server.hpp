@@ -145,6 +145,10 @@ class HenServer {
     void syncOverlayNotificationSetting();
     void stepLaunchNotifications();
     void removePlugin(u32 index);
+    Result addGameModules(const HenGameModuleFolder& folder, u32 session);
+    void removeGameModules(u32 session);
+    void publishGameModules();
+    void publishApplication();
     void removeExitedPlugins();
 
     // Plugin actions
@@ -196,8 +200,13 @@ class HenServer {
             reload_status_.stage == HenReloadStage_ReplaceRo;
     }
     void continueTakeover();
+    struct QueuedPlugin {
+        HenPluginName name = {};
+    };
     void findReloadPlugins();
     Result listReloadPlugins();
+    u32 dropEndedPlugins(QueuedPlugin* out_names);
+    void restartPlugins();
     void stepReloadPlugins();
 
     // Plugins that start at boot, when the bootstrap left them to HEN
@@ -229,6 +238,19 @@ class HenServer {
     Handle homebrew_processes_[MaxSessions] = {};
     PluginRecord plugins_[HEN_MAX_PLUGINS] = {};
     u32 plugin_count_ = 0;
+    /// The folders whose modules games get, each until its homebrew session
+    /// closes.
+    struct GameModules {
+        HenGameModuleFolder folder;
+        u32 session; ///< Its index in homebrew_sessions_.
+    };
+    GameModules game_modules_[HEN_MAX_GAME_MODULE_FOLDERS] = {};
+    u32 game_module_count_ = 0;
+    /// The program ID that the plugins were last told (0 for the Home Menu),
+    /// or PublishUnknown, which makes the next step tell every plugin.
+    static constexpr u64 PublishUnknown = ~static_cast<u64>(0);
+    u64 published_program_ = PublishUnknown;
+    u64 application_next_poll_ = 0;
     HenStatus status_ = {};
     KaihenConfig config_ = {};
     GameArm game_ = {};
@@ -285,10 +307,6 @@ class HenServer {
     u64 takeover_deadline_ = 0;
     /// The old HEN left nothing in FS that its RO still has to undo.
     bool takeover_clean_ = false;
-    struct QueuedPlugin {
-        HenPluginName name = {};
-        bool multicore = false;
-    };
     /// The plugins to start after a reload or at boot, or null.
     QueuedPlugin* reload_plugins_ = nullptr;
     /// Why /kaihen/plugins could not be read, or zero.
@@ -297,11 +315,13 @@ class HenServer {
     u32 reload_plugin_next_ = 0;
     u32 reload_plugin_attempts_ = 0;
     bool reload_plugin_starting_ = false;
+    /// reload_plugins_ holds the plugins that a failed reload stopped.
+    bool restarting_plugins_ = false;
     /// The bootstrap left the boot plugins to HEN; they are listed once startup
     /// is over, and reload_plugins_ then holds them (boot_plugins_listed_).
     bool boot_plugins_taken_ = false;
     bool boot_plugins_listed_ = false;
-    /// How long boot waits for LayeredFS before starting a multi-core plugin.
+    /// How long boot waits for LayeredFS before starting the plugins.
     u64 boot_layeredfs_deadline_ = 0;
     /// plugin-status.txt's text, built as the plugins are started.
     char* boot_status_ = nullptr;

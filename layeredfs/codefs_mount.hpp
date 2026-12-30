@@ -13,6 +13,19 @@ constexpr size_t CodeFsModPathCapacity = 128;
 constexpr size_t CodeFsMaxPatches = 64;
 /// Horizon's Loader scans subsdk0..subsdk9 (10 slots total).
 constexpr size_t CodeFsMaxExtraModules = 10;
+/// Plugin-registered game module folders (HenHomebrewCommand_AddGameModules).
+constexpr size_t CodeFsMaxModuleFolders = 4;
+constexpr size_t CodeFsModuleFolderCapacity = 64;
+constexpr size_t CodeFsModulePathCapacity = 192;
+constexpr size_t CodeFsTextCapacity = 512;
+
+/// Folders on SD whose core.nso and plugins/ games get, published by HEN
+/// through CodeFsBindingTable::module_folders.
+struct CodeFsModuleFolders {
+    uint32_t sequence; ///< Odd while HEN writes the rest.
+    uint32_t count;
+    char paths[CodeFsMaxModuleFolders][CodeFsModuleFolderCapacity];
+};
 
 /// Bitmask of auto-injected LayeredFS module groups and per-game flags.
 enum CodeFsModuleFlags : uint32_t {
@@ -48,8 +61,13 @@ struct CodeFsMountWorkspace {
     /// For an R launch of a Switch 1 game (prepareCodeFsHomebrewMount): the
     /// SD file served as the game's rtld. Empty for a mod view.
     char rtld_path[CodeFsModPathCapacity];
-    /// The SD paths of auto-injected modules (attach, libinject, /kaihen/modules/*.nso).
-    char module_paths[CodeFsMaxExtraModules][CodeFsModPathCapacity];
+    /// The SD paths of auto-injected modules (attach, plugin folders, libinject, /kaihen/modules/*.nso).
+    char module_paths[CodeFsMaxExtraModules][CodeFsModulePathCapacity];
+    uint64_t module_sizes[CodeFsMaxExtraModules];
+    /// The mount's own copy of the binding table's module folders.
+    CodeFsModuleFolders module_folders;
+    /// Scratch buffer for reading a folder's exceptions.txt.
+    char text[CodeFsTextCapacity];
     /// Scratch list for scanning /kaihen/modules without consuming worker stack.
     CodeFsScannedFile dropin_files[CodeFsMaxExtraModules];
     char package_path[CodeFsModPathCapacity];
@@ -111,7 +129,8 @@ CodeFsMountResult prepareCodeFsMount(void* native_filesystem,
                                      const CodeFsFileMethods& file_methods,
                                      const CodeFsDirectoryMethods& directory_methods,
                                      CodeFsMountWorkspace* workspace,
-                                     uint32_t module_flags = CodeFsModule_None);
+                                     uint32_t module_flags = CodeFsModule_None,
+                                     const CodeFsModuleFolders* folders = nullptr);
 
 /// nx-hbloader on the SD card, as the release installs it.
 inline constexpr char HomebrewLoaderPath[] = "/kaihen/bin/game/main";

@@ -153,33 +153,25 @@ void testStatusLimits() {
     assert(!ounce::isCompletePluginStatus(text, ounce::MaxStatusPlugins));
 }
 
-void testToolboxMulticore() {
-    ounce::PluginToolbox toolbox;
-    const char empty[] = "{}";
-    assert(ounce::parsePluginToolbox(empty, sizeof(empty) - 1, &toolbox));
-    assert(!toolbox.requires_reboot && toolbox.load_priority == 50 && !toolbox.multicore);
-
-    const char enabled[] = R"({"load_priority": 10, "multicore": true, "requires_reboot": false})";
-    assert(ounce::parsePluginToolbox(enabled, sizeof(enabled) - 1, &toolbox));
-    assert(!toolbox.requires_reboot && toolbox.load_priority == 10 && toolbox.multicore);
-
-    const char disabled[] = R"({"multicore": false})";
-    assert(ounce::parsePluginToolbox(disabled, sizeof(disabled) - 1, &toolbox));
-    assert(!toolbox.multicore);
-
-    // Wrong types keep defaults.
-    const char wrong_type[] = R"({"multicore": 1, "load_priority": 25})";
-    assert(ounce::parsePluginToolbox(wrong_type, sizeof(wrong_type) - 1, &toolbox));
-    assert(!toolbox.multicore && toolbox.load_priority == 25);
-
-    const char wrong_string[] = R"({"multicore": "true"})";
-    assert(ounce::parsePluginToolbox(wrong_string, sizeof(wrong_string) - 1, &toolbox));
-    assert(!toolbox.multicore);
-
-    // Malformed JSON resets everything to defaults.
-    const char malformed[] = R"({"multicore": true)";
-    assert(!ounce::parsePluginToolbox(malformed, sizeof(malformed) - 1, &toolbox));
-    assert(!toolbox.multicore && toolbox.load_priority == 50);
+void testGameModuleFolder() {
+    auto valid = [](const char* path) {
+        char buf[64] = {};
+        strncpy(buf, path, sizeof(buf) - 1);
+        return ounce::isGameModuleFolder(buf);
+    };
+    assert(valid("/SaltySD"));
+    assert(valid("/kaihen/extra/modules"));
+    assert(!valid(""));
+    assert(!valid("/"));
+    assert(!valid("SaltySD"));
+    assert(!valid("/SaltySD/"));
+    assert(!valid("/SaltySD//plugins"));
+    assert(!valid("/SaltySD/./plugins"));
+    assert(!valid("/SaltySD/../plugins"));
+    assert(!valid("/SaltySD:bad"));
+    assert(!valid("/SaltySD\\bad"));
+    char unterminated[4] = {'/', 'a', 'b', 'c'};
+    assert(!ounce::isGameModuleFolder(unterminated));
 }
 
 } // namespace
@@ -191,6 +183,6 @@ int main() {
     testToolbox();
     testFolderOrdering();
     testStatusLimits();
-    testToolboxMulticore();
+    testGameModuleFolder();
     return 0;
 }

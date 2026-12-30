@@ -170,6 +170,14 @@ Result pluginServiceStartEx(PluginService* service, Handle control_session,
 Result pluginServiceAcceptExit(PluginService* service, Handle* out_event);
 
 /**
+ * @brief The running application's program ID, as HEN last reported it: 0 for
+ *        the Home Menu, and until HEN reports one.
+ * @note Returns at once and needs no session, since HEN sends the value on
+ *       the plugin's control session.
+ */
+u64 pluginRunningApplication(void);
+
+/**
  * @brief Stops the threads and closes the client sessions. The borrowed
  *        control session stays open.
  * @return The first failure of the worker or control thread, or 0. HEN
