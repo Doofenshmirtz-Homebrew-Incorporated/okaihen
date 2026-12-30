@@ -62,6 +62,24 @@ rawSvcCloseHandle:
     svc     #0x16
     ret
 
+.global rawSvcClearEvent
+rawSvcClearEvent:
+    svc     #0x12
+    ret
+
+.global rawSvcResetSignal
+rawSvcResetSignal:
+    svc     #0x17
+    ret
+
+.global rawSvcWaitSynchronization
+rawSvcWaitSynchronization:
+    str     x0, [sp, #-16]!
+    svc     #0x18
+    ldr     x2, [sp], #16
+    str     w1, [x2]
+    ret
+
 .global rawSvcSleepThread
 rawSvcSleepThread:
     svc     #0x0b
@@ -103,15 +121,23 @@ subsdk_svc_stack_locks:
 .extern subsdkSvcDispatch
 .extern g_subsdk_fast_ok
 .extern g_subsdk_hash_cnt
+.extern g_subsdk_has_vhandles
 
 // Entered from patched sdk SVC thunks: w16 = svc_num, x0..x7 = args
 nup_subsdk_svc_entry:
-    // Fast-path untracked SendSyncRequest (0x21 / 0x22) and CloseHandle (0x16) once
-    // sm: and fsp-srv registration is complete: skips the 336-byte GPR+NEON save,
-    // 64 KiB stack pool CAS, 256-byte TLS snapshot, and g_lock linear scan.
+    // Fast-path untracked SendSyncRequest (0x21 / 0x22), CloseHandle (0x16),
+    // ClearEvent (0x12), ResetSignal (0x17), and WaitSynchronization (0x18):
+    // skips the 336-byte GPR+NEON save, 64 KiB stack pool CAS, and locks.
     stp     x9,  x10, [sp, #-32]!
     stp     x11, x12, [sp, #16]
     mrs     x9,  nzcv
+
+    cmp     w16, #0x12
+    b.eq    .Lsubsdk_fast_12
+    cmp     w16, #0x17
+    b.eq    .Lsubsdk_fast_17
+    cmp     w16, #0x18
+    b.eq    .Lsubsdk_fast_18
 
     adrp    x11, g_subsdk_fast_ok
     add     x11, x11, :lo12:g_subsdk_fast_ok
@@ -125,6 +151,39 @@ nup_subsdk_svc_entry:
     cmp     w16, #0x16
     b.eq    .Lsubsdk_fast_16
     b       .Lsubsdk_slow
+
+.Lsubsdk_fast_12:
+    lsr     w10, w0, #16
+    mov     w11, #0x4E55
+    cmp     w10, w11
+    b.eq    .Lsubsdk_slow
+    msr     nzcv, x9
+    ldp     x11, x12, [sp, #16]
+    ldp     x9,  x10, [sp], #32
+    svc     #0x12
+    ret
+
+.Lsubsdk_fast_17:
+    lsr     w10, w0, #16
+    mov     w11, #0x4E55
+    cmp     w10, w11
+    b.eq    .Lsubsdk_slow
+    msr     nzcv, x9
+    ldp     x11, x12, [sp, #16]
+    ldp     x9,  x10, [sp], #32
+    svc     #0x17
+    ret
+
+.Lsubsdk_fast_18:
+    adrp    x11, g_subsdk_has_vhandles
+    add     x11, x11, :lo12:g_subsdk_has_vhandles
+    ldar    w12, [x11]
+    cbnz    w12, .Lsubsdk_slow
+    msr     nzcv, x9
+    ldp     x11, x12, [sp, #16]
+    ldp     x9,  x10, [sp], #32
+    svc     #0x18
+    ret
 
 .Lsubsdk_fast_21:
     lsr     w10, w0, #16
