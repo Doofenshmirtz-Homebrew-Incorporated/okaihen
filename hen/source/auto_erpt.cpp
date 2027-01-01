@@ -6,6 +6,7 @@
 #include <new>
 
 #include "../../common/erpt_decode.h"
+#include "../../common/nvgem_cd.h"
 #include "../../common/sd_writer.hpp"
 #include "log.hpp"
 
@@ -146,22 +147,41 @@ bool findCrashReport(Service* erpt_root, const ErptId& report, ErptId* out) {
     return false;
 }
 
-/// Writes last_crash.txt: the decoded report, then creport's record, which is
-/// read into @p buffer (ErptMaxReportBytes).
-bool writeLastCrash(Handle fs_root, Service* erpt_root, const ErptId& report,
-                    const char* text, size_t length, u8* buffer) {
+/// Writes last_crash.txt: the decoded report, creport's record (into @p buffer),
+/// and an optional read-only nvgem:cd GPU core-dump status tail.
+bool writeLastCrash(Handle fs_root, Service* erpt_root, SmProxy& sm_proxy,
+                    const ErptId& report, const char* text, size_t length, u8* buffer) {
     size_t record_size = 0;
     ErptId attachment = {};
     if (!findCrashReport(erpt_root, report, &attachment) ||
         R_FAILED(readReport(erpt_root, attachment, buffer, ErptMaxReportBytes,
                             &record_size, OpenAttachmentCommand)))
         record_size = 0;
+
+    char gpu_tail[256] = {};
+    size_t gpu_tail_len = 0;
+    {
+        KaihenNvGemStatus gst = {};
+        Handle cd_handle = INVALID_HANDLE;
+        const Result orc = sm_proxy.openService("nvgem:cd", &cd_handle);
+        if (R_SUCCEEDED(orc) && cd_handle != INVALID_HANDLE) {
+            Service cd = {};
+            serviceCreate(&cd, cd_handle);
+            kaihenNvGemQuerySession(&cd, &gst);
+            serviceClose(&cd);
+        } else {
+            gst.open_rc = static_cast<uint32_t>(orc);
+        }
+        gpu_tail_len = kaihenNvGemFormatStatus(&gst, gpu_tail, sizeof(gpu_tail));
+    }
+
     const size_t heading = record_size ? sizeof(CrashReportHeading) - 1 : 0;
     SdWriter writer;
-    Result rc = writer.begin(fs_root, LastCrashPath, length + heading + record_size);
+    Result rc = writer.begin(fs_root, LastCrashPath, length + heading + record_size + gpu_tail_len);
     if (R_SUCCEEDED(rc)) rc = writer.write(text, length);
     if (R_SUCCEEDED(rc) && record_size) rc = writer.write(CrashReportHeading, heading);
     if (R_SUCCEEDED(rc) && record_size) rc = writer.write(buffer, record_size);
+    if (R_SUCCEEDED(rc) && gpu_tail_len) rc = writer.write(gpu_tail, gpu_tail_len);
     if (R_SUCCEEDED(rc)) rc = writer.finish();
     return R_SUCCEEDED(rc);
 }
@@ -281,7 +301,7 @@ void AutoErpt::runOnce() {
                     const size_t len = kaihenErptFormatSummary(
                         &best_summary, id_str, text, ErptOutputCapacity);
                     if (len > 0)
-                        writeLastCrash(fs_root_, &erpt_root, newest_id, text, len, report_buf);
+                        writeLastCrash(fs_root_, &erpt_root, sm_proxy_, newest_id, text, len, report_buf);
                     delete[] text;
                 }
             } else if (changed) {
@@ -312,7 +332,7 @@ void AutoErpt::runOnce() {
                             len += fields_len;
                         }
                     }
-                    if (writeLastCrash(fs_root_, &erpt_root, newest_id, text, len, report_buf)) {
+                    if (writeLastCrash(fs_root_, &erpt_root, sm_proxy_, newest_id, text, len, report_buf)) {
                         hen::logWrite("auto-erpt: decoded %s (%s) -> %s",
                                       best_summary.error_code[0] ? best_summary.error_code : "?",
                                       best_summary.program_id[0] ? best_summary.program_id : "?",

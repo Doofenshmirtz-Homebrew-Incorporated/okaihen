@@ -8,7 +8,7 @@ OUT := build
 SOURCES := $(wildcard source/*.cpp)
 OBJECTS := $(patsubst source/%.cpp,$(OUT)/%.o,$(SOURCES))
 # Code that HEN shares with the bootstrap.
-OBJECTS += $(OUT)/policy_package.o $(OUT)/sd_writer.o $(OUT)/plugin_folder.o $(OUT)/erpt_decode.o
+OBJECTS += $(OUT)/policy_package.o $(OUT)/sd_writer.o $(OUT)/plugin_folder.o $(OUT)/erpt_decode.o $(OUT)/nvgem_cd.o
 # The built-in LayeredFS: its installer and the code HEN shares with the
 # resident image, from ../layeredfs.
 LAYEREDFS := ../layeredfs
@@ -52,6 +52,12 @@ $(OUT)/%.o: ../common/%.cpp | $(OUT)
 
 $(OUT)/erpt_decode.o: ../common/erpt_decode.c ../common/erpt_decode.h | $(OUT)
 	$(PREFIX)gcc $(ARCH) -std=c11 -O2 -Wall -Wextra -Werror -MMD -MP \
+	    -c $< -o $@
+
+$(OUT)/nvgem_cd.o: ../common/nvgem_cd.c ../common/nvgem_cd.h | $(OUT)
+	$(PREFIX)gcc $(ARCH) -std=gnu11 -O2 -Wall -Wextra -Werror -MMD -MP \
+	    -D__SWITCH__ -D__SWITCH2__ \
+	    -I$(LIBOUNCE)/include -I$(DEVKITPRO)/libnx/include \
 	    -c $< -o $@
 
 $(OUT)/%.o: $(LAYEREDFS)/%.cpp | $(OUT)

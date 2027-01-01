@@ -26,6 +26,9 @@ build/tests/plugin_boot_guard
 ${CC:-gcc} -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -c ../common/erpt_decode.c -o build/tests/erpt_decode.o
 $cxx $flags build/tests/erpt_decode.o tests/erpt_decode_test.cpp -o build/tests/erpt_decode
 build/tests/erpt_decode
+${CC:-gcc} -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -DKAIHEN_HOST_TEST -c ../common/nvgem_cd.c -o build/tests/nvgem_cd.o
+$cxx $flags -DKAIHEN_HOST_TEST build/tests/nvgem_cd.o tests/nvgem_cd_test.cpp -o build/tests/nvgem_cd
+build/tests/nvgem_cd
 $cxx $flags -I"$nx/include" tests/exefs_package_test.cpp -o build/tests/exefs_package
 build/tests/exefs_package
 $cxx $flags -I"$nx/include" -I../libkaihen/include tests/policy_meta_test.cpp -o build/tests/policy_meta
