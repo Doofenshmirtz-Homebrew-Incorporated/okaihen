@@ -19,7 +19,7 @@ DEVKITPRO ?= /opt/devkitpro
 LIBOUNCE ?= $(DEVKITPRO)/libounce
 export DEVKITPRO LIBOUNCE
 
-COMPONENTS := libkaihen ro hen bootstrap attach creport plugin-host programs/echo-plugin programs/hen-settings programs/system-dumper
+COMPONENTS := libkaihen ro hen bootstrap attach creport programs/hen-settings programs/system-dumper
 
 all: $(COMPONENTS)
 
@@ -34,7 +34,6 @@ test:
 	sh hen/test.sh
 	sh ro/test.sh
 	bash libkaihen/test.sh
-	$(MAKE) -C plugin-host test
 	$(MAKE) -C attach test
 	$(MAKE) -C layeredfs test LIBOUNCE_NX=$(abspath $(LIBOUNCE)) \
 	    A64_PREFIX=$(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-

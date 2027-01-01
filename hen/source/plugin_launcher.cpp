@@ -8,7 +8,6 @@
 #include "plugin_image.hpp"
 #include "../../common/code_mount_request.hpp"
 #include "../../common/plugin_folder.hpp"
-#include "../../common/plugin_host_protocol.h"
 #include "../../common/result.hpp"
 #include "../../common/sd_writer.hpp"
 #include "../../layeredfs/codefs_mount.hpp"
@@ -123,8 +122,6 @@ PluginLauncher::~PluginLauncher() {
     if (mode_ == Mode::Plugin) {
         ounce::closeHandle(&outcome_.request.old_control);
         ounce::closeHandle(&outcome_.new_control);
-    } else if (mode_ == Mode::Hosted) {
-        ounce::closeHandle(&hosted_action_.host_control);
     }
 }
 
@@ -167,14 +164,6 @@ Result PluginLauncher::beginDonor(u64 program_id, const char* executable_path) {
     return startAction(Mode::Donor, donorThreadMain);
 }
 
-Result PluginLauncher::beginHosted(const HenPluginActionRequest& request, u64 host_process,
-                                   Handle host_control) {
-    R_UNLESS(!busy_, MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized));
-    hosted_action_ = {request, host_process, host_control, 0};
-    mark(startsPlugin(request.action) ? HenPluginStage_Start : HenPluginStage_Stop);
-    return startAction(Mode::Hosted, hostedThreadMain);
-}
-
 bool PluginLauncher::takeOutcome(Outcome* out) {
     if (!takeFinished(Mode::Plugin)) return false;
     *out = outcome_;
@@ -185,29 +174,6 @@ bool PluginLauncher::takeDonorOutcome(DonorOutcome* out) {
     if (!takeFinished(Mode::Donor)) return false;
     *out = donor_outcome_;
     return true;
-}
-
-bool PluginLauncher::takeHostedAction(HostedAction* out) {
-    if (!takeFinished(Mode::Hosted)) return false;
-    *out = hosted_action_;
-    return true;
-}
-
-void PluginLauncher::hostedThreadMain(void* argument) {
-    auto* self = static_cast<PluginLauncher*>(argument);
-    HostedAction& action = self->hosted_action_;
-    u32 command = PluginHostCmd_ReloadModule;
-    if (action.request.action == HenPluginAction_Start) {
-        command = PluginHostCmd_LoadModule;
-    } else if (!startsPlugin(action.request.action)) {
-        command = PluginHostCmd_UnloadModule;
-    }
-    Service control = {};
-    serviceCreate(&control, action.host_control);
-    control.own_handle = false;
-    action.result = serviceDispatchIn(&control, command, action.request.name);
-    if (R_SUCCEEDED(action.result)) self->mark(HenPluginStage_Done);
-    self->finished_.store(true, std::memory_order_release);
 }
 
 void PluginLauncher::donorThreadMain(void* argument) {

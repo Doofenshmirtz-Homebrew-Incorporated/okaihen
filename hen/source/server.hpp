@@ -12,7 +12,6 @@
 #include "ro_reloader.hpp"
 #include "config.hpp"
 #include "auto_erpt.hpp"
-#include "../../common/plugin_host_protocol.h"
 #include "../../libkaihen/source/cmif_server.hpp"
 
 /// HEN's IPC server. It serves the mig:usr control port, on which the
@@ -154,13 +153,6 @@ class HenServer {
     void removeExitedPlugins();
 
     // Plugin actions
-    PluginRecord* findPluginHost();
-    u32 pluginHostModuleCount();
-    bool pluginHostModuleName(u32 index, HenPluginName* out);
-    bool pluginHostModuleRunning(const HenPluginName& name, u64* out_pid);
-    bool pluginHostHasNroFile(const char* name) const;
-    Result beginHostedAction(const HenPluginActionRequest& request);
-    void finishHostedAction(const PluginLauncher::HostedAction& action);
     void findStartupPlugins();
     Result readPluginStatus(char* text, u64* out_size);
     void addPluginProcess(const HenPluginName& name, u64 process_id);
@@ -272,10 +264,6 @@ class HenServer {
     HenPluginActionRequest action_ = {};
     HenPluginActionStatus action_status_ = {};
     u64 action_deadline_ = 0;
-    /// plugin-host's plugins when the hosted action began, for the list
-    /// commands until it ends.
-    HenPluginName hosted_modules_[PLUGIN_HOST_MAX_MODULES] = {};
-    u32 hosted_module_count_ = 0;
     HenDonorLaunchRequest donor_request_ = {};
     HenDonorLaunchStatus donor_status_ = {};
     bool donor_waiting_ = false;

@@ -110,10 +110,6 @@ PluginFolder inspectFolder(FsFileSystem* sd, const char* name) {
     }
     const PluginToolbox toolbox = readPluginToolbox(sd, name);
     folder.load_priority = toolbox.load_priority;
-    if (samePluginName(name, "plugin-host") &&
-        folder.load_priority == PluginToolbox{}.load_priority) {
-        folder.load_priority = -1000;
-    }
     folder.state = hasManualFlag(sd, name) ? PluginFolderState_Manual
                                            : PluginFolderState_Start;
     return folder;

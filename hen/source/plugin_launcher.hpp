@@ -77,30 +77,11 @@ class PluginLauncher {
         Result result;
     };
 
-    /// An action on a .nro plugin inside plugin-host.
-    struct HostedAction {
-        HenPluginActionRequest request;
-        u64 host_process;
-        /// plugin-host's control session. The thread has it to itself: a
-        /// second request on it would wait for the first one's answer.
-        Handle host_control;
-        Result result;
-    };
-
     /// Starts the thread. On failure the request's handles stay the caller's.
     Result begin(const Request& request);
     /// Starts an arbitrary BuiltInSystem donor program on the launcher thread.
     Result beginDonor(u64 program_id, const char* executable_path);
-    /// Has plugin-host load, unload or reload a plugin. The plugin's own code
-    /// runs meanwhile and can call HEN, so HEN's main loop must not wait for
-    /// it. On failure host_control stays the caller's.
-    Result beginHosted(const HenPluginActionRequest& request, u64 host_process,
-                       Handle host_control);
     bool busy() const { return busy_; }
-    /// The action that plugin-host is running, or null.
-    const HostedAction* hostedAction() const {
-        return busy_ && mode_ == Mode::Hosted ? &hosted_action_ : nullptr;
-    }
     /// True while an action needs the Loader gate and FS's memory to itself.
     /// Stopping does not, and must not pause game arming: PM can be waiting
     /// for a game launch that game arming has to finish first.
@@ -112,9 +93,6 @@ class PluginLauncher {
     bool takeOutcome(Outcome* out);
     /// True once a donor launch thread has finished; ends it and returns it.
     bool takeDonorOutcome(DonorOutcome* out);
-    /// True once a hosted action's thread has finished; ends it and returns
-    /// it. The caller owns host_control again.
-    bool takeHostedAction(HostedAction* out);
     /// A HEN reload runs the functions below on a thread of its own while no
     /// action runs.
 
@@ -154,7 +132,7 @@ class PluginLauncher {
 
   private:
     /// What the thread runs, and so which outcome it leaves.
-    enum class Mode { Plugin, Donor, Hosted };
+    enum class Mode { Plugin, Donor };
 
     struct LaunchCall;
     struct HandoffCall;
@@ -162,7 +140,6 @@ class PluginLauncher {
 
     static void threadMain(void* argument);
     static void donorThreadMain(void* argument);
-    static void hostedThreadMain(void* argument);
     Result startAction(Mode mode, ThreadFunc entry);
     bool takeFinished(Mode mode);
     static void launchMain(void* argument);
@@ -209,7 +186,6 @@ class PluginLauncher {
     std::atomic<HenPluginStage> stage_{HenPluginStage_None};
     Outcome outcome_ = {};
     DonorOutcome donor_outcome_ = {};
-    HostedAction hosted_action_ = {};
     char donor_executable_path_[128] = {};
     // Too large for the thread's stack.
     SignedPolicy policy_ = {};
