@@ -18,6 +18,9 @@ struct PluginToolbox {
     bool requires_reboot = false;
     /// Lower values start first. Ties are ordered by name.
     int32_t load_priority = 50;
+    /// Optional requested heap size in MiB (0 = default; clamped to 4..64 MiB).
+    /// Allows high-throughput plugins like nupvfs.nso to cache more NSD blocks.
+    uint32_t heap_mb = 0;
 };
 
 constexpr size_t MaxToolboxSize = 1024;
@@ -164,6 +167,14 @@ inline bool parsePluginToolbox(const char* text, size_t size, PluginToolbox* out
                     readBool(word, length, &read.requires_reboot);
                 else if (sameText(key, key_length, "load_priority"))
                     readInteger(word, length, &read.load_priority);
+                else if (sameText(key, key_length, "heap_mb")) {
+                    int32_t mb = 0;
+                    if (readInteger(word, length, &mb) && mb > 0) {
+                        if (mb < 4) mb = 4;
+                        if (mb > 64) mb = 64;
+                        read.heap_mb = static_cast<uint32_t>(mb);
+                    }
+                }
             }
             if (take(cursor, '}')) break;
             if (!take(cursor, ',')) return false;
