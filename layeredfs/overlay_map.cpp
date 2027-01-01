@@ -39,11 +39,18 @@ bool readOverlay(const View& view, std::uint64_t offset, void* destination,
     }
 
     const std::uint64_t end = offset + size;
+    // The first segment that ends after offset. validateView checked that
+    // they are sorted and do not overlap.
     std::size_t segment_index = 0;
-    while (segment_index < view.segment_count &&
-           view.segments[segment_index].offset +
-               view.segments[segment_index].size <= offset) {
-        segment_index++;
+    std::size_t segment_end = view.segment_count;
+    while (segment_index < segment_end) {
+        const std::size_t middle =
+            segment_index + (segment_end - segment_index) / 2;
+        const Segment& segment = view.segments[middle];
+        if (segment.offset + segment.size <= offset)
+            segment_index = middle + 1;
+        else
+            segment_end = middle;
     }
     if (end <= view.original_size &&
         (segment_index == view.segment_count ||

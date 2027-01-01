@@ -89,4 +89,32 @@ int main() {
         8, 12, &bad_alias, 1, &original, readSource,
     };
     assert(!LayeredFs::validateView(bad_alias_view));
+
+    // Every start in views of 0 to 9 segments, with and without gaps, finds
+    // the same bytes as a plain walk over the segments.
+    for (std::size_t count = 0; count < 10; count++) {
+        for (std::size_t gap = 0; gap < 3; gap++) {
+            LayeredFs::Segment many[10] = {};
+            char want[64] = {};
+            std::size_t at = gap;
+            for (std::size_t index = 0; index < count; index++) {
+                const std::size_t length = 1 + index % 3;
+                many[index] = {at, length, index, &original, readSource};
+                original = {"ABCDEFGHIJKLMNOP", 16, 0};
+                std::memcpy(want + at, original.bytes + index, length);
+                at += length + gap;
+            }
+            const LayeredFs::View view_of_many = {
+                0, sizeof(want), many, count, &original, readSource,
+            };
+            assert(LayeredFs::validateView(view_of_many));
+            for (std::size_t start = 0; start < sizeof(want); start++) {
+                char got[64] = {};
+                const std::size_t length = sizeof(want) - start;
+                assert(LayeredFs::readOverlay(view_of_many, start, got, length,
+                                              &result));
+                assert(!result && !std::memcmp(got, want + start, length));
+            }
+        }
+    }
 }
