@@ -238,13 +238,14 @@ Result callHandler(PluginService* service, const ounce::CmifRequest& request,
     return rc;
 }
 
-/// Serves a request on a client session.
-Result serveSessionRequest(PluginService* service, Handle session) {
+/// Serves a request on a client session and leaves the reply in the message
+/// buffer, for the worker's next wait to send.
+void serveSessionRequest(PluginService* service) {
     void* message = armGetTls();
     const ounce::CmifRequest request = ounce::parseRequest(message);
     if (ounce::isQueryPointerBufferSize(request)) {
         ounce::writePointerBufferSizeReply(message);
-        return ounce::sendReply(session);
+        return;
     }
 
     u8 output[KAIHEN_PLUGIN_MESSAGE_SIZE] = {};
@@ -263,12 +264,12 @@ Result serveSessionRequest(PluginService* service, Handle session) {
         ounce::writeReply(message, rc, output, output_size, &out_copy_handle, 1);
     else
         ounce::writeReply(message, rc, output, output_size);
-    return ounce::sendReply(session);
 }
 
 /// Handles what the worker received on a client session: a request, a close
-/// request, or the client closing the session.
-Result serveSession(PluginService* service, u32 slot, Result receive_rc) {
+/// request, or the client closing the session. Sets reply when the message
+/// buffer has a reply to send on that session.
+Result serveSession(PluginService* service, u32 slot, Result receive_rc, bool* reply) {
     if (receive_rc == KERNELRESULT(ConnectionClosed)) {
         closeClientSession(service, slot);
         return 0;
@@ -281,22 +282,31 @@ Result serveSession(PluginService* service, u32 slot, Result receive_rc) {
         return 0;
     }
 
-    const Result rc = serveSessionRequest(service, service->sessions[slot]);
-    if (rc == KERNELRESULT(ConnectionClosed)) {
-        closeClientSession(service, slot);
-        return 0;
-    }
-    return rc;
+    serveSessionRequest(service);
+    *reply = true;
+    return 0;
 }
 
 /// Serves the client sessions until the stop event is signaled or a wait
-/// fails.
+/// fails. Each wait first sends the reply to the request before it, so
+/// nothing between the two may use the message buffer.
 Result runWorker(PluginService* service) {
+    bool reply = false;
+    u32 reply_slot = 0;
     for (;;) {
         const WaitList list = makeWaitList(service);
+        const bool replied = reply;
+        reply = false;
         s32 index = -1;
         Result rc = svcReplyAndReceive(&index, list.handles, list.count,
-                                       INVALID_HANDLE, UINT64_MAX);
+                                       replied ? service->sessions[reply_slot] : INVALID_HANDLE,
+                                       UINT64_MAX);
+
+        // The client left before its reply. The kernel has not waited then.
+        if (replied && index < 0 && rc == KERNELRESULT(ConnectionClosed)) {
+            closeClientSession(service, reply_slot);
+            continue;
+        }
 
         if (index == WorkerWait_Stop && R_SUCCEEDED(rc))
             return 0;
@@ -314,7 +324,8 @@ Result runWorker(PluginService* service) {
             continue;
         }
 
-        rc = serveSession(service, list.slots[index], rc);
+        reply_slot = list.slots[index];
+        rc = serveSession(service, reply_slot, rc, &reply);
         if (R_FAILED(rc))
             return rc;
     }

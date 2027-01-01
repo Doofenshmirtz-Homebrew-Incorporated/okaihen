@@ -25,6 +25,14 @@ cc -std=gnu11 -O2 -Wall -Wextra -Werror \
     -o "$TMP/test_plugin_settings"
 "$TMP/test_plugin_settings"
 
+# The plugin server's worker, against libnx's IPC formats and a scripted kernel.
+c++ -std=gnu++20 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers \
+    -fsanitize=address,undefined -fno-sanitize=alignment \
+    -D__SWITCH__ -D__SWITCH2__ -DLIBNX_HOST_TEST_TLS \
+    -I"$DIR/tests/host_server" -I"${LIBOUNCE:-${DEVKITPRO:-/opt/devkitpro}/libounce}/include" -I"$DIR/include" \
+    "$DIR/tests/test_plugin_server.cpp" -o "$TMP/test_plugin_server"
+"$TMP/test_plugin_server"
+
 # 2. Build a real AArch64 .nro using kaihen_nro.specs + libkaihen_nro.a + elf2nro,
 #    and verify its NRO0 header matches kaiHEN ro's image.cpp constraints.
 DEVKITPRO="${DEVKITPRO:-/opt/devkitpro}"
