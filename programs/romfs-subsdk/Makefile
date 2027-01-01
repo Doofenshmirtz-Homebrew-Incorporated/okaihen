@@ -21,7 +21,7 @@ build/start.o: source/start.S
 	@mkdir -p build
 	$(AS) $(CFLAGS) -c $< -o $@
 
-build/main.o: source/main.c source/save_map.h
+build/main.o: source/main.c source/save_map.h source/standin.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c $< -o $@
 
