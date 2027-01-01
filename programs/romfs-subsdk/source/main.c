@@ -59,6 +59,28 @@ typedef struct {
 #define NUPVFS_CMD_MOUNT_ROMFS  2u
 #define NUPVFS_CMD_READ_ROMFS   3u
 #define NUPVFS_CMD_GET_ACTIVE   6u
+#define NUPVFS_CMD_ATTACH_RING  11u
+#define NUPVFS_CMD_READ_RING    12u
+#define NUPVFS_CMD_DETACH_RING  13u
+
+typedef struct {
+    u32 slot_size;
+    u32 slot_count;
+} NupVfsRingAttachReq;
+
+typedef struct {
+    u32 ring_id;
+    u32 slot_size;
+} NupVfsRingAttachReply;
+
+typedef struct {
+    u32 slot_id;
+    u32 ring_id;
+    u32 ring_slot;
+    u32 need;
+    u64 offset;
+    u64 size;
+} NupVfsReadRingReq;
 
 typedef struct {
     u64 title_id;
@@ -74,7 +96,7 @@ typedef struct {
 
 typedef struct {
     u32 slot_id;
-    u32 pad;
+    u32 need;  // for a read-ahead: the part wanted now; it may stop at the end of that part's file
     u64 offset;
     u64 size;
 } NupVfsReadReq;
@@ -100,6 +122,7 @@ extern Result rawSvcConnectToNamedPort(Handle* out, const char* name);
 extern Result rawSvcSendSyncRequest(Handle session);
 extern Result rawSvcSendSyncRequestWithUserBuffer(void* buf, u64 size, Handle session);
 extern Result rawSvcCloseHandle(Handle h);
+extern Result rawSvcCreateTransferMemory(Handle* out, void* addr, size_t size, u32 perm);
 extern Result rawSvcClearEvent(Handle h);
 extern Result rawSvcResetSignal(Handle h);
 extern Result rawSvcWaitSynchronization(int32_t* out_index, const Handle* handles, int32_t count, u64 timeout);
@@ -121,7 +144,11 @@ extern Result nnSmGetServiceHandle(Handle* out, const char* name, size_t length)
 static void* s_memcpy(void* dst, const void* src, size_t n) {
     u8* d = (u8*)dst;
     const u8* s = (const u8*)src;
-    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    typedef struct { u64 a, b; } __attribute__((packed, may_alias)) Chunk;
+    size_t i = 0;
+    for (; n - i >= sizeof(Chunk); i += sizeof(Chunk))
+        *(Chunk*)(d + i) = *(const Chunk*)(s + i);
+    for (; i < n; i++) d[i] = s[i];
     return dst;
 }
 
@@ -383,6 +410,7 @@ static void tipc_close_session(Handle h) {
 
 #define SUBSDK_FS_MAX_PATH 0x301u
 #define SUBSDK_VFS_POOL    4u
+#define SUBSDK_BOUNCE_BLK  0x20000u /* 128 KiB per pool slot = 512 KiB shared TransferMemory ring */
 #define SUBSDK_META_SLOTS  8u
 #define SUBSDK_META_BLK    0x4000u
 #define SUBSDK_RA_SLOTS    4u
@@ -393,11 +421,12 @@ static Handle g_vfs = INVALID_HANDLE;
 static Handle g_vfs_pool[SUBSDK_VFS_POOL] = {};
 static u32    g_vfs_pool_count = 0;
 static volatile u32 g_vfs_busy_mask = 0;
+static Handle g_ring_tmem = INVALID_HANDLE;
+static u32    g_ring_id = 0;
 static Handle g_sd = INVALID_HANDLE;
 static Handle g_log_file = INVALID_HANDLE;
 static s64    g_log_off = 0;
 static volatile u32 g_sd_lock = 0;
-static volatile u32 g_bounce_lock = 0;
 static volatile u32 g_cache_lock = 0;
 static volatile u32 g_log_vfs_reads = 0;
 static volatile u32 g_log_svc_cnt = 0;
@@ -412,7 +441,7 @@ static volatile u32 g_sm_tracked = 0;
 volatile u32 g_subsdk_fast_ok = 0;
 volatile u32 g_subsdk_has_vhandles = 0;
 volatile u16 g_subsdk_hash_cnt[256] = {};
-static u8     g_vfs_bounce[0x4000] __attribute__((aligned(0x1000)));
+static u8     g_vfs_bounce[SUBSDK_VFS_POOL][SUBSDK_BOUNCE_BLK] __attribute__((aligned(0x1000)));
 static u64    g_title_id = 0;
 static u32    g_prog_idx = 0;
 static u32    g_vfs_flags = NUPVFS_FLAG_MODS;
@@ -475,38 +504,106 @@ static void vfs_pool_release(u32 idx) {
     __atomic_fetch_and(&g_vfs_busy_mask, ~(1u << idx), __ATOMIC_RELEASE);
 }
 
+static size_t s_append_u32(char* dst, size_t cap, size_t pos, u32 v);
+static size_t s_append_hex(char* dst, size_t cap, size_t pos, u64 v);
+static void subsdk_log_line(const char* s);
+
+static void vfs_ring_init(void) {
+    if (g_vfs == INVALID_HANDLE || g_ring_id != 0)
+        return;
+    Handle tm = INVALID_HANDLE;
+    // Owner keeps Perm_R (1): nupvfs maps RW via svcMapTransferMemory and writes
+    // directly into g_vfs_bounce[pidx], while romfs-subsdk only reads out.
+    if (R_FAILED(rawSvcCreateTransferMemory(&tm, g_vfs_bounce, sizeof(g_vfs_bounce), 1u)) ||
+        tm == INVALID_HANDLE)
+        return;
+    const NupVfsRingAttachReq req = { SUBSDK_BOUNCE_BLK, SUBSDK_VFS_POOL };
+    NupVfsRingAttachReply rep = {};
+    const Result rc = cmif_call(g_vfs, NUPVFS_CMD_ATTACH_RING, &req, sizeof(req), &rep, sizeof(rep),
+                                false, tm, NULL, 0, NULL, 0, NULL, NULL);
+    if (R_SUCCEEDED(rc) && rep.ring_id != 0 && rep.slot_size >= SUBSDK_BOUNCE_BLK) {
+        g_ring_tmem = tm;
+        g_ring_id = rep.ring_id;
+    } else {
+        // Restore g_vfs_bounce to normal RW for standard HipcMapAlias bounce fallback.
+        rawSvcCloseHandle(tm);
+    }
+}
+
+static Result vfs_read_via_slot(Handle vh, u32 bslot, u32 slot, u32 need, u64 off, u64 chunk,
+                                u8* dst, u64* out_got) {
+    u64 got = 0;
+    Result rc;
+    if (g_ring_id != 0) {
+        const NupVfsReadRingReq rreq = { slot, g_ring_id, bslot, need, off, chunk };
+        rc = cmif_call(vh, NUPVFS_CMD_READ_RING, &rreq, sizeof(rreq), &got, sizeof(got),
+                       false, INVALID_HANDLE, NULL, 0, NULL, 0, NULL, NULL);
+    } else {
+        const NupVfsReadReq rreq = { slot, need, off, chunk };
+        rc = cmif_call(vh, NUPVFS_CMD_READ_ROMFS, &rreq, sizeof(rreq), &got, sizeof(got),
+                       false, INVALID_HANDLE, NULL, 0, g_vfs_bounce[bslot], (size_t)chunk, NULL, NULL);
+    }
+    if (R_FAILED(rc)) return rc;
+    if (got) {
+        const u64 n = got < chunk ? got : chunk;
+        s_memcpy(dst, g_vfs_bounce[bslot], (size_t)n);
+    }
+    *out_got = got;
+    return 0;
+}
+
 static Result vfs_read_chunk(u32 slot, u64 off, u8* dst, u64 chunk, u64* out_got) {
+    // Fast path: when a shared TransferMemory ring is attached and the read fits in one
+    // 128 KiB slot, avoid per-IPC HipcMapAlias page remapping altogether.
+    if (g_ring_id != 0 && chunk <= SUBSDK_BOUNCE_BLK) {
+        u32 pidx = 0xFFFFFFFFu;
+        const Handle vh = vfs_pool_acquire(&pidx);
+        const u32 bslot = pidx < SUBSDK_VFS_POOL ? pidx : 0u;
+        const Result rc = vfs_read_via_slot(vh, bslot, slot, 0u, off, chunk, dst, out_got);
+        vfs_pool_release(pidx);
+        if (R_SUCCEEDED(rc)) return 0;
+        // nupvfs may have dropped the ring: read as without one.
+    }
+
     const NupVfsReadReq rreq = { slot, 0u, off, chunk };
     u64 got = 0;
     u32 pidx = 0xFFFFFFFFu;
     const Handle vh = vfs_pool_acquire(&pidx);
     Result rc = cmif_call(vh, NUPVFS_CMD_READ_ROMFS, &rreq, sizeof(rreq), &got, sizeof(got),
                           false, INVALID_HANDLE, NULL, 0, dst, (size_t)chunk, NULL, NULL);
-    vfs_pool_release(pidx);
     if (R_SUCCEEDED(rc)) {
+        vfs_pool_release(pidx);
         *out_got = got;
         return 0;
     }
-    // Fallback through static .bss bounce buffer if kernel refuses to map
+    // Fallback through per-pool-slot 128 KiB bounce buffer if kernel refuses to map
     // the game's VAM/alias buffer into nupvfs (0xd401 InvalidMemoryState).
+    // Lock-free: each acquired pool slot owns g_vfs_bounce[bslot] exclusively!
+    static u32 s_bounced = 0;
+    const u32 nbounced = __atomic_add_fetch(&s_bounced, 1u, __ATOMIC_RELAXED);
+    if ((nbounced & (nbounced - 1u)) == 0u) {
+        char lb[128]; size_t lp = 0;
+        lp = s_append(lb, sizeof(lb), lp, "[vfs] bounced reads=");
+        lp = s_append_u32(lb, sizeof(lb), lp, nbounced);
+        lp = s_append(lb, sizeof(lb), lp, " sz=");
+        lp = s_append_hex(lb, sizeof(lb), lp, chunk);
+        lp = s_append(lb, sizeof(lb), lp, " rc=");
+        lp = s_append_hex(lb, sizeof(lb), lp, rc);
+        lp = s_append(lb, sizeof(lb), lp, "\n");
+        subsdk_log_line(lb);
+    }
+    const u32 bslot = pidx < SUBSDK_VFS_POOL ? pidx : 0u;
     u64 bdone = 0;
     Result brc = 0;
-    spin_lock(&g_bounce_lock);
     while (bdone < chunk) {
-        const u64 bchunk = (chunk - bdone) > sizeof(g_vfs_bounce) ? sizeof(g_vfs_bounce) : (chunk - bdone);
-        const NupVfsReadReq breq = { slot, 0u, off + bdone, bchunk };
+        const u64 bchunk = (chunk - bdone) > SUBSDK_BOUNCE_BLK ? SUBSDK_BOUNCE_BLK : (chunk - bdone);
         u64 bgot = 0;
-        u32 bpidx = 0xFFFFFFFFu;
-        const Handle bvh = vfs_pool_acquire(&bpidx);
-        brc = cmif_call(bvh, NUPVFS_CMD_READ_ROMFS, &breq, sizeof(breq), &bgot, sizeof(bgot),
-                        false, INVALID_HANDLE, NULL, 0, g_vfs_bounce, (size_t)bchunk, NULL, NULL);
-        vfs_pool_release(bpidx);
+        brc = vfs_read_via_slot(vh, bslot, slot, 0u, off + bdone, bchunk, dst + bdone, &bgot);
         if (R_FAILED(brc)) break;
-        if (bgot) s_memcpy(dst + bdone, g_vfs_bounce, (size_t)(bgot < bchunk ? bgot : bchunk));
         bdone += bgot;
         if (bgot < bchunk) break;
     }
-    spin_unlock(&g_bounce_lock);
+    vfs_pool_release(pidx);
     if (R_FAILED(brc)) return brc;
     *out_got = bdone;
     return 0;
@@ -524,7 +621,9 @@ static bool vfs_try_cached_read(u32 slot, u64 total_size, u64 off, u64 want, u8*
     if (want > max_want)
         return false;
 
-    const u64 blk_base = off & ~((u64)blk_sz - 1ull);
+    // File data from the read itself on: small files may lie before it in the same block, and each
+    // costs nupvfs an open.
+    const u64 blk_base = is_meta ? off & ~((u64)blk_sz - 1ull) : off;
     if ((off - blk_base) + want > blk_sz)
         return false; // Straddles two cache blocks: let direct streaming serve it
 
@@ -563,12 +662,19 @@ static bool vfs_try_cached_read(u32 slot, u64 total_size, u64 off, u64 want, u8*
     if (total_size - blk_base < fill)
         fill = total_size - blk_base;
     u8* vbuf = is_meta ? g_meta_bufs[victim] : g_ra_bufs[victim];
-    const NupVfsReadReq rreq = { slot, 0u, blk_base, fill };
+    const u32 need = is_meta ? 0u : (u32)want;
     u64 got = 0;
     u32 pidx = 0xFFFFFFFFu;
     const Handle vh = vfs_pool_acquire(&pidx);
-    const Result rc = cmif_call(vh, NUPVFS_CMD_READ_ROMFS, &rreq, sizeof(rreq), &got, sizeof(got),
-                                false, INVALID_HANDLE, NULL, 0, vbuf, (size_t)fill, NULL, NULL);
+    Result rc;
+    if (g_ring_id != 0 && fill <= SUBSDK_BOUNCE_BLK) {
+        const u32 bslot = pidx < SUBSDK_VFS_POOL ? pidx : 0u;
+        rc = vfs_read_via_slot(vh, bslot, slot, need, blk_base, fill, vbuf, &got);
+    } else {
+        const NupVfsReadReq rreq = { slot, need, blk_base, fill };
+        rc = cmif_call(vh, NUPVFS_CMD_READ_ROMFS, &rreq, sizeof(rreq), &got, sizeof(got),
+                       false, INVALID_HANDLE, NULL, 0, vbuf, (size_t)fill, NULL, NULL);
+    }
     vfs_pool_release(pidx);
 
     bool ok = false;
@@ -920,9 +1026,10 @@ static void format_save_dir(u64 app_id, u8 save_type, const u64 uid[2], u16 save
 typedef enum {
     SESS_NONE = 0, SESS_SM, SESS_FSP_SRV, SESS_AOC,
     SESS_NIFM, SESS_NIFM_GEN, SESS_NIFM_REQ,
-    SESS_ACC, SESS_ACC_MGR
+    SESS_ACC, SESS_ACC_MGR,
+    SESS_OTHER // named by sm as something else, so never guessed to be fsp-srv (until that is found)
 } SessKind;
-typedef enum { VOBJ_NONE = 0, VOBJ_STORAGE, VOBJ_FS, VOBJ_FILE, VOBJ_DIR, VOBJ_EVENT } VObjKind;
+typedef enum { VOBJ_NONE = 0, VOBJ_STORAGE, VOBJ_FS, VOBJ_FILE, VOBJ_DIR, VOBJ_EVENT, VOBJ_SAVE_READER } VObjKind;
 
 #define NIFM_DOM_OBJ_MAX 16
 static u32 g_nifm_gen_objs[NIFM_DOM_OBJ_MAX] = {};
@@ -989,6 +1096,7 @@ typedef struct {
     u64 total_size;
     Handle sd_h;
     bool read_only;
+    u64 reader_pos; // VOBJ_SAVE_READER: entries already read
     char sd_root[0x120];
 } VirtObj;
 
@@ -1053,6 +1161,20 @@ static void sess_del(Handle h) {
                 __atomic_store_n(&g_subsdk_hash_cnt[hb], (u16)(g_subsdk_hash_cnt[hb] - 1u), __ATOMIC_RELEASE);
             break;
         }
+    }
+    spin_unlock(&g_lock);
+}
+
+// Once sm has handed out fsp-srv nothing is guessed any more: forget the sessions kept only to
+// rule them out, so that the trampoline's fast path skips them.
+static void sess_forget_others(void) {
+    spin_lock(&g_lock);
+    for (int i = 0; i < MAX_SESS; i++) {
+        if (g_sess[i].kind != SESS_OTHER) continue;
+        const u32 hb = subsdk_sess_hash(g_sess[i].h);
+        if (g_subsdk_hash_cnt[hb] > 0u)
+            __atomic_store_n(&g_subsdk_hash_cnt[hb], (u16)(g_subsdk_hash_cnt[hb] - 1u), __ATOMIC_RELEASE);
+        g_sess[i] = (TrackedSess){};
     }
     spin_unlock(&g_lock);
 }
@@ -1276,6 +1398,131 @@ static bool join_sd_subpath(const char* root, const char* rel, char* out, size_t
 
 static bool path_is_root(const char* rel) {
     return !rel || rel[0] == '\0' || (rel[0] == '/' && rel[1] == '\0');
+}
+
+// --- Cache storages: folders on the SD, as in Load-inator's svc_saves.c ---
+
+#define SAVE_TYPE_CACHE   5u
+#define CACHE_DIR_PREFIX  "cache_"
+#define FS_RC_NO_TARGET   MAKERESULT(2u, 1002u)
+
+typedef struct {
+    u64 save_data_id;
+    u8  space_id, type, pad[6];
+    u64 uid[2];
+    u64 system_save_data_id;
+    u64 application_id;
+    u64 size;
+    u16 index;
+    u8  rank, unk[0x25];
+} SubsdkSaveInfo;
+_Static_assert(sizeof(SubsdkSaveInfo) == 0x60, "nn::fs::SaveDataInfo");
+
+static void cache_storage_dir(u16 index, char* out, size_t out_sz) {
+    const u64 no_uid[2] = {};
+    format_save_dir(0, SAVE_TYPE_CACHE, no_uid, index, 0, false, out, out_sz);
+}
+
+// Index of a "cache_<n>" folder, or -1. Only the spelling format_save_dir writes counts.
+static int parse_cache_index(const char* name) {
+    const size_t n = sizeof(CACHE_DIR_PREFIX) - 1;
+    if (s_strncmp(name, CACHE_DIR_PREFIX, n) != 0) return -1;
+    const char* p = name + n;
+    if (!*p || (*p == '0' && p[1])) return -1;
+    u32 v = 0;
+    for (; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+        v = v * 10u + (u32)(*p - '0');
+        if (v > 0xFFFFu) return -1;
+    }
+    return (int)v;
+}
+
+// Lists the game's cache storages into out, after the first skip of them.
+static s64 list_cache_storages(SubsdkSaveInfo* out, u64 max, u64 skip) {
+    char dir[SUBSDK_FS_MAX_PATH];
+    s_memset(dir, 0, sizeof(dir));
+    cache_storage_dir(0, dir, sizeof(dir));
+    size_t n = s_strlen(dir);
+    while (n > 0 && dir[n - 1] != '/') dir[--n] = '\0';
+    if (n > 0) dir[n - 1] = '\0';
+    Handle dir_h = INVALID_HANDLE;
+    const u32 mode = 1u; // ReadDirs
+    spin_lock(&g_sd_lock);
+    const Result orc = cmif_call_fs(g_sd, 9u /* OpenDirectory */, &mode, sizeof(mode), NULL, 0,
+                                    dir, sizeof(dir), NULL, 0, NULL, 0, NULL, 0, &dir_h);
+    spin_unlock(&g_sd_lock);
+    if (R_FAILED(orc) || dir_h == INVALID_HANDLE) return 0;
+    s64 written = 0;
+    SubsdkDirEntry ents[4];
+    while ((u64)written < max) {
+        s64 got = 0;
+        const Result rrc = cmif_call_fs(dir_h, 0u /* Read */, NULL, 0, &got, sizeof(got),
+                                        NULL, 0, NULL, 0, NULL, 0, ents, sizeof(ents), NULL);
+        if (R_FAILED(rrc) || got <= 0) break;
+        for (s64 i = 0; i < got && (u64)written < max; i++) {
+            const int idx = parse_cache_index(ents[i].name);
+            if (idx < 0) continue;
+            if (skip) { skip--; continue; }
+            SubsdkSaveInfo* o = &out[written++];
+            s_memset(o, 0, sizeof(*o));
+            o->save_data_id = 0x1000000000000004ull + (u64)idx;
+            o->space_id = 1u; // User
+            o->type = SAVE_TYPE_CACHE;
+            o->application_id = g_title_id;
+            o->size = 0x80000000ull; // what GetCacheStorageSize (34) answers
+            o->index = (u16)idx;
+        }
+    }
+    sd_close_session(dir_h);
+    return written;
+}
+
+// Exported (module.ver): rtld binds the game's imports to the first module that defines them, and
+// subsdks come before sdk. The sdk sends these to appletOE, which answers for the donor title: it
+// has no cache storage, so creating one fails and the sdk aborts (Fantasy Life).
+#define SUBSDK_EXPORT __attribute__((visibility("default"), used))
+
+SUBSDK_EXPORT Result nnFsCreateCacheStorage(int index, s64 data_size, s64 journal_size)
+    __asm__("_ZN2nn2fs18CreateCacheStorageEill");
+SUBSDK_EXPORT Result nnFsDeleteCacheStorage(int index) __asm__("_ZN2nn2fs18DeleteCacheStorageEi");
+
+static void log_cache_storage(const char* what, const char* dir, Result rc) {
+    char lb[400]; size_t lp = 0;
+    lp = s_append(lb, sizeof(lb), lp, what);
+    lp = s_append(lb, sizeof(lb), lp, dir);
+    lp = s_append(lb, sizeof(lb), lp, " rc=");
+    lp = s_append_hex(lb, sizeof(lb), lp, rc);
+    s_append(lb, sizeof(lb), lp, "\n");
+    subsdk_log_line(lb);
+}
+
+Result nnFsCreateCacheStorage(int index, s64 data_size, s64 journal_size) {
+    (void)data_size; // an SD folder has no fixed size
+    (void)journal_size;
+    if (index < 0 || index > 0xFFFF) return FS_RC_INVALID_ARG;
+    char dir[SUBSDK_FS_MAX_PATH];
+    cache_storage_dir((u16)index, dir, sizeof(dir));
+    sd_mkdir_recursive(dir);
+    const Result rc = sd_dir_exists(dir) ? 0 : FS_RC_NOT_FOUND;
+    log_cache_storage("[save] CreateCacheStorage ", dir, rc);
+    return rc;
+}
+
+Result nnFsDeleteCacheStorage(int index) {
+    if (index < 0 || index > 0xFFFF) return FS_RC_INVALID_ARG;
+    char dir[SUBSDK_FS_MAX_PATH];
+    s_memset(dir, 0, sizeof(dir));
+    cache_storage_dir((u16)index, dir, sizeof(dir));
+    Result rc = FS_RC_NO_TARGET;
+    if (sd_dir_exists(dir)) {
+        spin_lock(&g_sd_lock);
+        rc = cmif_call_fs(g_sd, 4u /* DeleteDirectoryRecursively */, NULL, 0, NULL, 0, dir, sizeof(dir),
+                          NULL, 0, NULL, 0, NULL, 0, NULL);
+        spin_unlock(&g_sd_lock);
+    }
+    log_cache_storage("[save] DeleteCacheStorage ", dir, rc);
+    return rc;
 }
 
 // --- Storage / FS / File / Dir virtual object handler ---
@@ -1555,6 +1802,18 @@ static bool handle_vobj(VirtObj* vo, u8* m, const ParsedReq* req) {
             write_reply(m, dom, FS_RC_UNSUPPORTED, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
             return true;
         }
+    }
+
+    if (vo->kind == VOBJ_SAVE_READER) { // ISaveDataInfoReader
+        if (req->cmd != 0u || !req->has_b0 || !req->b0.addr) {
+            write_reply(m, dom, req->cmd ? FS_RC_UNSUPPORTED : FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+            return true;
+        }
+        const s64 got = list_cache_storages((SubsdkSaveInfo*)(uintptr_t)req->b0.addr,
+                                            req->b0.size / sizeof(SubsdkSaveInfo), vo->reader_pos);
+        vo->reader_pos += (u64)got;
+        write_reply(m, dom, 0, &got, sizeof(got), 0, INVALID_HANDLE, INVALID_HANDLE);
+        return true;
     }
 
     if (vo->kind == VOBJ_DIR) {
@@ -1918,6 +2177,10 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
         if (!parse_req(snap, s.is_domain, &req))
             return 0;
 
+        if (s.kind == SESS_OTHER) // the real service answers; its clones are not fsp-srv either
+            return (req.type == 5u || req.type == 7u) &&
+                   forward_control_track(regs, h, &s, m, &req, ubuf, usz) ? 1 : 0;
+
         if (s.kind == SESS_SM) {
             if (req.type == 5u || req.type == 7u)
                 return forward_control_track(regs, h, &s, m, &req, ubuf, usz) ? 1 : 0;
@@ -1974,6 +2237,7 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
                 if (R_SUCCEEDED(ipc_rc) && out_h != INVALID_HANDLE && !via_standin) {
                     if (s_strcmp(name, "fsp-srv") == 0) {
                         __atomic_store_n(&g_fsp_via_sm, 1u, __ATOMIC_RELEASE);
+                        sess_forget_others();
                         sess_add(out_h, SESS_FSP_SRV);
                     }
                     else if (s_strcmp(name, "aoc:u") == 0) sess_add(out_h, SESS_AOC);
@@ -1983,6 +2247,8 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
                     else if (g_quirk_force_offline &&
                              (s_strcmp(name, "acc:u0") == 0 || s_strcmp(name, "acc:u1") == 0))
                         sess_add(out_h, SESS_ACC);
+                    else if (__atomic_load_n(&g_fsp_via_sm, __ATOMIC_ACQUIRE) == 0u)
+                        sess_add(out_h, SESS_OTHER); // hid's 200, 203 and 11 are fsp-srv commands too
                 }
                 if (s_strcmp(name, "fsp-srv") == 0 || s_strcmp(name, "aoc:u") == 0 || ipc_rc == 0x1015u ||
                     via_hen || via_standin || subsdk_extra_sac_declares(name) ||
@@ -2287,6 +2553,18 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
                 req.cmd == 28u || req.cmd == 32u || req.cmd == 33u || req.cmd == 35u ||
                 req.cmd == 37u || req.cmd == 59u || req.cmd == 66u || req.cmd == 70u) {
                 write_reply(m, req.is_domain, 0, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+                regs[0] = 0;
+                return 1;
+            }
+            if (req.cmd == 62u && g_sd != INVALID_HANDLE) { // OpenSaveDataInfoReaderOnlyCacheStorage
+                const VirtObj vo = { .kind = VOBJ_SAVE_READER };
+                if (req.is_domain) {
+                    const u32 oid = vobj_alloc_copy(&vo);
+                    write_reply(m, true, oid ? 0 : FS_RC_INVALID_ARG, NULL, 0, oid, INVALID_HANDLE, INVALID_HANDLE);
+                } else {
+                    const Handle vh = vhandle_alloc_copy(&vo);
+                    write_reply(m, false, vh ? 0 : FS_RC_INVALID_ARG, NULL, 0, 0, vh, INVALID_HANDLE);
+                }
                 regs[0] = 0;
                 return 1;
             }
@@ -2881,6 +3159,7 @@ void _init(void) {
     sd_close_session(hen);
 
     if (g_vfs != INVALID_HANDLE) {
+        vfs_ring_init();
         NupVfsActiveGame ag = {};
         if (R_SUCCEEDED(cmif_call(g_vfs, NUPVFS_CMD_GET_ACTIVE, NULL, 0, &ag, sizeof(ag),
                                   false, INVALID_HANDLE, NULL, 0, g_game_root, sizeof(g_game_root), NULL, NULL))) {
@@ -2928,6 +3207,8 @@ void _init(void) {
         lp = s_append_u32(lb, sizeof(lb), lp, g_prog_idx);
         lp = s_append(lb, sizeof(lb), lp, " vfs=");
         lp = s_append_hex(lb, sizeof(lb), lp, g_vfs);
+        lp = s_append(lb, sizeof(lb), lp, " ring=");
+        lp = s_append_u32(lb, sizeof(lb), lp, g_ring_id);
         lp = s_append(lb, sizeof(lb), lp, " sm=");
         lp = s_append_hex(lb, sizeof(lb), lp, g_hen_sm);
         lp = s_append(lb, sizeof(lb), lp, " s0=");

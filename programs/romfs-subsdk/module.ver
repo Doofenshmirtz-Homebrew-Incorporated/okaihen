@@ -1,5 +1,9 @@
-/* A subsdk exports nothing: rtld looks symbols up across all of the
- * game's modules in load order, and subsdk loads before sdk. */
+/* rtld looks symbols up across all of the game's modules in load order, and
+ * subsdk loads before sdk: what is exported here replaces the sdk's function
+ * for the game. Only the cache storage calls main.c answers are. */
 {
+    global:
+        _ZN2nn2fs18CreateCacheStorageEill;
+        _ZN2nn2fs18DeleteCacheStorageEi;
     local: *;
 };

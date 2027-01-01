@@ -62,6 +62,14 @@ rawSvcCloseHandle:
     svc     #0x16
     ret
 
+.global rawSvcCreateTransferMemory
+rawSvcCreateTransferMemory:
+    str     x0, [sp, #-16]!
+    svc     #0x15
+    ldr     x2, [sp], #16
+    str     w1, [x2]
+    ret
+
 .global rawSvcClearEvent
 rawSvcClearEvent:
     svc     #0x12
