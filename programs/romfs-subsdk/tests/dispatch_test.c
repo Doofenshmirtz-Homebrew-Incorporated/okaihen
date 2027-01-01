@@ -21,7 +21,7 @@ __asm__(".macro yield\n.endm"); // main.c's spin hint, which only arm64 has
 const char* __asan_default_options(void) { return "detect_stack_use_after_return=0"; }
 
 enum { H_SM = 0x101fe, H_HID = 0xe01ea, H_FSP = 0xf01e9, H_SD = 0x1001, H_DIR = 0x1002, H_VFS = 0x1003,
-       H_REF = 0x1004, H_NSD = 0x1010 /* and on: one per open */ };
+       H_REF = 0x1004, H_READS = 0x1005, H_NSD = 0x1010 /* and on: one per open */ };
 
 static u8 g_tls[0x200] __attribute__((aligned(16)));
 static char g_dirs[32][0x100]; // the fake SD card: directories only
@@ -63,6 +63,7 @@ enum { NSD_AT = 0x12340 };
 static char g_ref[0x200];
 static int g_nsd_open, g_nsd_reads;
 static u32 g_nsd_used;    // which of its handles were read
+static int g_nsd_cut;     // reads that start or end inside a sector
 static u8 g_nsd_wrong;    // another file took its place
 static Result g_nsd_rc;   // FS's answer
 static Result g_nsd_krc;  // the kernel's
@@ -79,12 +80,28 @@ static void file_request(Handle h, const ParsedReq* r) {
         memcpy(dst, g_ref, got);
     } else {
         g_nsd_reads++;
+        g_nsd_cut += (at | size) % 0x200 != 0;
         g_nsd_used |= 1u << (h - H_NSD);
         if (g_nsd_rc) { write_reply(g_tls, false, g_nsd_rc, NULL, 0, 0, 0, 0); return; }
         for (; got < size && at + got < NSD_AT + 0x40000u; got++)
             dst[got] = at + got < NSD_AT ? 0 : (u8)(rom_byte(at + got - NSD_AT) ^ g_nsd_wrong);
     }
     write_reply(g_tls, false, 0, &got, sizeof(got), 0, 0, 0);
+}
+
+// What the read recorder wrote.
+static u8 g_rec[0x10000];
+static size_t g_rec_size;
+static int g_rec_writes;
+
+static void reads_request(const ParsedReq* r) {
+    const u64 at = rd64(r->raw_in + 8), size = rd64(r->raw_in + 16);
+    assert(r->cmd == 1 && at == g_rec_size && at + size <= sizeof(g_rec));
+    memcpy(g_rec + at, (const void*)(uintptr_t)r->a[0].addr, size);
+    g_rec_size += size;
+    g_rec_writes++;
+    memset(g_tls, 0xCC, 0x100); // as the kernel may: the game's message is gone
+    write_reply(g_tls, false, 0, NULL, 0, 0, 0, 0);
 }
 
 static void sd_request(const ParsedReq* r) {
@@ -94,8 +111,12 @@ static void sd_request(const ParsedReq* r) {
     const int at = dir_find(path);
     const u32 is_dir = 0;
     switch (r->cmd) {
+    case 0: case 1: write_reply(g_tls, false, 0, NULL, 0, 0, 0, 0); return;
     case 8:
-        if (g_ref[0] && !strcmp(path, "/stage/romfs.nsdref")) write_reply(g_tls, false, 0, NULL, 0, 0, H_REF, 0);
+        if (strstr(path, "/reads_")) {
+            assert(!strcmp(path, "/kaihen/logs/reads_0100755017ee0000.bin"));
+            write_reply(g_tls, false, 0, NULL, 0, 0, H_READS, 0);
+        } else if (g_ref[0] && !strcmp(path, "/stage/romfs.nsdref")) write_reply(g_tls, false, 0, NULL, 0, 0, H_REF, 0);
         else if (!strcmp(path, "/games/A [x].nsd")) write_reply(g_tls, false, 0, NULL, 0, 0, H_NSD + g_nsd_open++, 0);
         else write_reply(g_tls, false, FS_RC_NOT_FOUND, NULL, 0, 0, 0, 0);
         return;
@@ -198,6 +219,7 @@ Result rawSvcSendSyncRequest(Handle h) {
     memcpy(name, r.raw_in, 8);
     if (h == H_SM) write_reply(g_tls, false, 0, NULL, 0, 0, !strcmp(name, "hid") ? H_HID : H_FSP, 0);
     else if (h == H_SD) sd_request(&r);
+    else if (h == H_READS) reads_request(&r);
     else if (h == H_DIR) dir_request(&r);
     else if (h == H_REF || (h >= H_NSD && h < H_NSD + 32)) file_request(h, &r);
     else if (h == H_VFS) vfs_request(&r);
@@ -417,6 +439,17 @@ static void test_direct_nsd(void) {
     direct_expect(ROM_SIZE - 1, 1, 1, 0);
     assert(small_read(0x1234, 0x40, &asked) && !asked);
     assert(small_read(ROM_META + 5, 0x40, &asked) && !asked);
+    // Whole sectors, except for the last one of the file.
+    g_nsd_cut = 0;
+    for (u64 off = ROM_META; off < ROM_META + 0x600; off += 0x6D) direct_expect(off, 0x1000 + off % 0x333, 1, 0);
+    memset(g_ra_tags, 0, sizeof(g_ra_tags));
+    for (u32 i = 1; i < 8; i++) assert(small_read(ROM_META + i * 0x4321, 0x40, &asked) && !asked);
+    assert(!g_nsd_cut);
+    direct_expect(ROM_SIZE - 0x1234, 0x1234, 1, 0);
+    // No buffer is free: as it is, to the game's.
+    memset((void*)g_direct.busy, 1, sizeof(g_direct.busy));
+    direct_expect(ROM_META + 0x123, 0x30000, 1, 0);
+    memset((void*)g_direct.busy, 0, sizeof(g_direct.busy));
     // Another slot is another RomFS.
     u8 b;
     assert(!direct_read(2, 0, &b, 1) && !direct_read(0, 0, &b, 1));
@@ -454,6 +487,40 @@ static void test_direct_nsd(void) {
     g_ref[0] = 0;
 }
 
+// Every read once and in order, the game's message untouched, and nothing at all without telemetry.
+static void test_read_recorder(void) {
+    enum { N = 1000 };
+    g_sd = H_SD;
+    g_title_id = 0x0100755017ee0000ull;
+    g_vfs_flags = 0;
+    read_log_init(1, ROM_SIZE);
+    read_log_add(1, 0, 1, 0, 0);
+    assert(g_reads.file == INVALID_HANDLE && !g_rec_writes);
+    g_vfs_flags = NUPVFS_FLAG_TELEMETRY;
+    read_log_init(1, ROM_SIZE);
+    assert(g_reads.file == H_READS && g_rec_size == sizeof(ReadLogHeader));
+    for (u32 i = 0; i < N; i++) {
+        memset(g_tls, (int)i, sizeof(g_tls));
+        read_log_add(1, 0x123456789ull + i, i + 1, i, i + 2);
+        for (size_t k = 0; k < sizeof(g_tls); k++) assert(g_tls[k] == (u8)i);
+    }
+    const ReadLogHeader* h = (const void*)g_rec;
+    assert(!memcmp(h->magic, "SUBREAD1", 8) && h->title_id == g_title_id && h->romfs_size == ROM_SIZE && h->slot == 1);
+    const ReadLogEntry* e = (const void*)(g_rec + sizeof(*h));
+    const u32 n = (u32)((g_rec_size - sizeof(*h)) / sizeof(*e));
+    assert(n + g_reads.used == N && n > N - READ_LOG_ENTRIES && g_rec_writes > 2);
+    for (u32 i = 0; i < n; i++)
+        assert(e[i].off == 0x123456789ull + i && e[i].size == i + 1 && e[i].slot == 1);
+    // While another thread writes, entries wait for it, and only those without room are lost.
+    const int writes = g_rec_writes;
+    g_reads.writing = true;
+    for (u32 i = 0; i < 2 * READ_LOG_ENTRIES; i++) read_log_add(1, i, 1, 0, 0);
+    assert(g_rec_writes == writes && g_reads.used == READ_LOG_ENTRIES);
+    g_reads.writing = false;
+    g_reads.file = INVALID_HANDLE;
+    g_vfs_flags = 0;
+}
+
 static void* run(void* arg) {
     (void)arg;
     test_hid_is_not_fsp();
@@ -462,6 +529,7 @@ static void* run(void* arg) {
     test_small_reads_stay_in_their_file();
     test_transfer_memory_ring();
     test_direct_nsd();
+    test_read_recorder();
     return NULL;
 }
 

@@ -558,7 +558,16 @@ static Result vfs_read_via_slot(Handle vh, u32 bslot, u32 slot, u32 need, u64 of
 // (<root>/romfs.nsdref). The files stay open, so a read is one request to fsp-srv, which writes into
 // the game's buffer. Whatever this can't read, nupvfs does, as for every other game.
 
+//
+// FS takes up to twice as long for a read that starts or ends inside a sector, and almost all do: the
+// .nsd puts the RomFS at any place. Those are read as whole sectors to a buffer and copied. Where the
+// game's own buffer lies makes no difference to FS.
+
 #define SUBSDK_DIRECT_FILES 4u // a session serves one read at a time
+#define SUBSDK_DIRECT_BLK   0x100000u
+#define SUBSDK_SECTOR       0x200u
+
+static u8 g_direct_bufs[SUBSDK_DIRECT_FILES][SUBSDK_DIRECT_BLK] __attribute__((aligned(0x1000)));
 
 static struct {
     volatile u32 slot; // nupvfs's slot of the same RomFS; 0: not in use
@@ -567,6 +576,7 @@ static struct {
     u64    base;
     u64    size;
     Handle files[SUBSDK_DIRECT_FILES];
+    volatile u8 busy[SUBSDK_DIRECT_FILES]; // g_direct_bufs
 } g_direct = {};
 
 static volatile u32 g_direct_reads = 0;
@@ -608,13 +618,35 @@ static Result direct_file_read(Handle file, u64 off, u8* dst, u64 size) {
     return got == size ? 0 : FS_RC_NOT_FOUND;
 }
 
+// A read by way of a buffer, when that is faster and one is free; *done is false otherwise.
+static Result direct_read_sectors(u32 first, u64 at, u8* dst, u64 size, bool* done) {
+    *done = false;
+    const u64 end = g_direct.base + g_direct.size; // the file may end here, inside a sector
+    const u64 lo = at & ~(u64)(SUBSDK_SECTOR - 1u);
+    u64 hi = (at + size + SUBSDK_SECTOR - 1u) & ~(u64)(SUBSDK_SECTOR - 1u);
+    if (hi > end) hi = end;
+    if ((lo == at && hi == at + size) || hi - lo > SUBSDK_DIRECT_BLK) return 0;
+    for (u32 n = 0; n < g_direct.nfiles; n++) {
+        const u32 i = (first + n) % g_direct.nfiles;
+        if (__atomic_exchange_n(&g_direct.busy[i], 1u, __ATOMIC_ACQUIRE)) continue;
+        const Result rc = direct_file_read(g_direct.files[i], lo, g_direct_bufs[i], hi - lo);
+        if (R_SUCCEEDED(rc)) s_memcpy(dst, g_direct_bufs[i] + (at - lo), (size_t)size);
+        __atomic_store_n(&g_direct.busy[i], 0u, __ATOMIC_RELEASE);
+        *done = true;
+        return rc;
+    }
+    return 0;
+}
+
 // All of the range, or false.
 static bool direct_read(u32 slot, u64 off, u8* dst, u64 size) {
     if (!slot || __atomic_load_n(&g_direct.slot, __ATOMIC_ACQUIRE) != slot ||
         off > g_direct.size || size > g_direct.size - off)
         return false;
     const u32 i = __atomic_fetch_add(&g_direct.next, 1u, __ATOMIC_RELAXED) % g_direct.nfiles;
-    const Result rc = direct_file_read(g_direct.files[i], g_direct.base + off, dst, size);
+    bool done;
+    Result rc = direct_read_sectors(i, g_direct.base + off, dst, size, &done);
+    if (!done) rc = direct_file_read(g_direct.files[i], g_direct.base + off, dst, size);
     if (R_SUCCEEDED(rc)) {
         __atomic_fetch_add(&g_direct_reads, 1u, __ATOMIC_RELAXED);
         return true;
@@ -700,8 +732,12 @@ static bool vfs_try_cached_read(u32 slot, u64 total_size, u64 off, u64 want, u8*
         return false;
 
     // File data from the read itself on: small files may lie before it in the same block, and each
-    // costs nupvfs an open.
-    const u64 blk_base = is_meta ? off & ~((u64)blk_sz - 1ull) : off;
+    // costs nupvfs an open. From an .nsd there are no opens, and a read is best started on a sector.
+    u64 blk_base = is_meta ? off & ~((u64)blk_sz - 1ull) : off;
+    if (!is_meta && __atomic_load_n(&g_direct.slot, __ATOMIC_ACQUIRE) == slot) {
+        const u64 in_sector = (g_direct.base + off) & (SUBSDK_SECTOR - 1u);
+        blk_base -= in_sector < off ? in_sector : off;
+    }
     if ((off - blk_base) + want > blk_sz)
         return false; // Straddles two cache blocks: let direct streaming serve it
 
@@ -740,7 +776,7 @@ static bool vfs_try_cached_read(u32 slot, u64 total_size, u64 off, u64 want, u8*
     if (total_size - blk_base < fill)
         fill = total_size - blk_base;
     u8* vbuf = is_meta ? g_meta_bufs[victim] : g_ra_bufs[victim];
-    const u32 need = is_meta ? 0u : (u32)want;
+    const u32 need = is_meta ? 0u : (u32)(off - blk_base + want);
     u64 got = 0;
     Result rc = 0;
     if (direct_read(slot, blk_base, vbuf, fill)) {
@@ -1020,19 +1056,143 @@ static void subsdk_log_init(void) {
 
 static void subsdk_log_line(const char* s) {
     if (g_log_file == INVALID_HANDLE || !s) return;
-    const size_t len = s_strlen(s);
-    if (!len) return;
+    if (!s[0]) return;
     u8* tls = rawGetTls();
     u8 saved_tls[0x100];
     s_memcpy(saved_tls, tls, sizeof(saved_tls));
     spin_lock(&g_sd_lock);
+    // Seconds since power on, the clock of native-boot.log and of crash reports.
+    static char line[640]; // under g_sd_lock
+    const u64 ms = timer_ticks() / timer_per_ms();
+    const u32 frac = (u32)(ms % 1000u);
+    size_t len = 0;
+    while (*s == '\n' && len < 2u) line[len++] = *s++;
+    len = s_append(line, sizeof(line), len, "[");
+    len = s_append_u32(line, sizeof(line), len, (u32)(ms / 1000u));
+    len = s_append(line, sizeof(line), len, frac < 10u ? ".00" : frac < 100u ? ".0" : ".");
+    len = s_append_u32(line, sizeof(line), len, frac);
+    len = s_append(line, sizeof(line), len, "] ");
+    len = s_append(line, sizeof(line), len, s);
     const struct { u32 opt; u32 pad; s64 off; u64 sz; } wr = { 1u /* Flush */, 0u, g_log_off, (u64)len };
     if (R_SUCCEEDED(cmif_call_fs_ex(g_log_file, 1u /* Write */, &wr, sizeof(wr), NULL, 0,
-                                    NULL, 0, NULL, 0, s, len, NULL, 0, 1u /* NonSecure */, NULL))) {
+                                    NULL, 0, NULL, 0, line, len, NULL, 0, 1u /* NonSecure */, NULL))) {
         g_log_off += (s64)len;
     }
     spin_unlock(&g_sd_lock);
     s_memcpy(tls, saved_tls, sizeof(saved_tls));
+}
+
+// --- Read recorder ---
+// With nupvfs's telemetry on, every RomFS read goes to /kaihen/logs/reads_<title ID>.bin, which
+// Load-inator's tools/read_order.py turns into the order the game loads its files in.
+
+typedef struct {
+    u64 off;
+    u32 size;
+    u32 start_us; // since ReadLogHeader.start
+    u32 took_us;
+    u16 slot;
+    u16 thread;   // tells the threads apart, nothing more
+} ReadLogEntry;
+_Static_assert(sizeof(ReadLogEntry) == 24, "read_order.py reads these");
+
+typedef struct {
+    char magic[8]; // "SUBREAD1"
+    u64 title_id;
+    u64 romfs_size;
+    u32 slot;      // the one romfs_size is of
+    u32 entry_size;
+} ReadLogHeader;
+_Static_assert(sizeof(ReadLogHeader) == 32, "read_order.py reads this");
+
+enum { READ_LOG_ENTRIES = 256, READ_LOG_MAX = 8u << 20 };
+
+static struct {
+    Handle file;
+    u32 lock;
+    u32 cur;                // the buffer being filled
+    u32 used;
+    bool writing;           // one thread writes the other buffer
+    u64 start, flushed;     // ticks
+    s64 pos;
+    ReadLogEntry buf[2][READ_LOG_ENTRIES];
+} g_reads = { .file = INVALID_HANDLE };
+
+static Result read_log_write(const void* data, size_t size) {
+    const struct { u32 opt; u32 pad; s64 off; u64 sz; } wr = { 0u, 0u, g_reads.pos, (u64)size };
+    const Result rc = cmif_call_fs_ex(g_reads.file, 1u /* Write */, &wr, sizeof(wr), NULL, 0, NULL, 0,
+                                      NULL, 0, data, size, NULL, 0, 1u /* NonSecure */, NULL);
+    if (R_SUCCEEDED(rc)) g_reads.pos += (s64)size;
+    return rc;
+}
+
+static void read_log_init(u32 slot, u64 romfs_size) {
+    if (!(g_vfs_flags & NUPVFS_FLAG_TELEMETRY) || g_sd == INVALID_HANDLE || !slot) return;
+    char htid[17], path[SUBSDK_FS_MAX_PATH];
+    s_memset(path, 0, sizeof(path));
+    hex64(g_title_id, htid);
+    size_t p = s_append(path, sizeof(path), 0, "/kaihen/logs/reads_");
+    p = s_append(path, sizeof(path), p, htid);
+    s_append(path, sizeof(path), p, ".bin");
+    const struct { u32 opt; u32 pad; s64 sz; } cf = { 0u, 0u, 0ll };
+    const u32 mode = 6u; // Write | Append
+    Handle file = INVALID_HANDLE;
+    spin_lock(&g_sd_lock);
+    cmif_call_fs(g_sd, 1u /* DeleteFile */, NULL, 0, NULL, 0, path, sizeof(path), NULL, 0, NULL, 0, NULL, 0, NULL);
+    cmif_call_fs(g_sd, 0u /* CreateFile */, &cf, sizeof(cf), NULL, 0, path, sizeof(path), NULL, 0, NULL, 0,
+                 NULL, 0, NULL);
+    const Result rc = cmif_call_fs(g_sd, 8u /* OpenFile */, &mode, sizeof(mode), NULL, 0, path, sizeof(path),
+                                   NULL, 0, NULL, 0, NULL, 0, &file);
+    spin_unlock(&g_sd_lock);
+    if (R_FAILED(rc) || file == INVALID_HANDLE) return;
+    static ReadLogHeader h;
+    s_memcpy(h.magic, "SUBREAD1", 8);
+    h.title_id = g_title_id;
+    h.romfs_size = romfs_size;
+    h.slot = slot;
+    h.entry_size = sizeof(ReadLogEntry);
+    g_reads.file = file;
+    g_reads.pos = 0;
+    g_reads.start = g_reads.flushed = timer_ticks();
+    if (R_FAILED(read_log_write(&h, sizeof(h)))) {
+        g_reads.file = INVALID_HANDLE;
+        sd_close_session(file);
+        return;
+    }
+    subsdk_log_line("[reads] recording every RomFS read\n");
+}
+
+// On the game's thread, with its message in the TLS. Never waits for the SD card of another thread:
+// an entry without room is lost.
+static void read_log_add(u32 slot, u64 off, u64 size, u64 t0, u64 t1) {
+    if (__atomic_load_n(&g_reads.file, __ATOMIC_ACQUIRE) == INVALID_HANDLE) return;
+    const u64 per_ms = timer_per_ms();
+    spin_lock(&g_reads.lock);
+    if (g_reads.used < READ_LOG_ENTRIES)
+        g_reads.buf[g_reads.cur][g_reads.used++] = (ReadLogEntry){
+            off, (u32)size, (u32)((t0 - g_reads.start) * 1000u / per_ms), (u32)((t1 - t0) * 1000u / per_ms),
+            (u16)slot, (u16)((uintptr_t)rawGetTls() >> 9) };
+    // Every second as well, as the game is closed without a word.
+    const bool write = !g_reads.writing && g_reads.pos < (s64)READ_LOG_MAX &&
+                       (g_reads.used >= READ_LOG_ENTRIES / 2u || t1 - g_reads.flushed > per_ms * 1000u);
+    const ReadLogEntry* data = g_reads.buf[g_reads.cur];
+    const size_t bytes = g_reads.used * sizeof(ReadLogEntry);
+    if (write) {
+        g_reads.writing = true;
+        g_reads.cur ^= 1u;
+        g_reads.used = 0;
+        g_reads.flushed = t1;
+    }
+    spin_unlock(&g_reads.lock);
+    if (!write) return;
+    u8* tls = rawGetTls();
+    u8 saved_tls[0x100];
+    s_memcpy(saved_tls, tls, sizeof(saved_tls));
+    read_log_write(data, bytes);
+    s_memcpy(tls, saved_tls, sizeof(saved_tls));
+    spin_lock(&g_reads.lock);
+    g_reads.writing = false;
+    spin_unlock(&g_reads.lock);
 }
 
 static char g_save_map[4096]; // SAVE_MAP_PATH's text, read once from init
@@ -1637,7 +1797,9 @@ static bool handle_vobj(VirtObj* vo, u8* m, const ParsedReq* req) {
                 done += got;
                 if (got < chunk) break;
             }
-            __atomic_fetch_add(&g_read_ticks, timer_ticks() - t0, __ATOMIC_RELAXED);
+            const u64 t1 = timer_ticks();
+            __atomic_fetch_add(&g_read_ticks, t1 - t0, __ATOMIC_RELAXED);
+            if (R_SUCCEEDED(rc)) read_log_add(vo->vfs_slot, off, done, t0, t1);
             __atomic_fetch_add(&g_read_bytes, done, __ATOMIC_RELAXED);
             // Failures and the first 4 reads always log; periodic read heartbeats only run when
             // telemetry is explicitly enabled so SD flushes never stall gameplay streaming.
@@ -3344,6 +3506,7 @@ void _init(void) {
             p = s_append(rom, sizeof(rom), p, "/romfs");
             mount_slot_via_vfs(rom, g_prog_idx, &g_active_slot, &g_active_size);
             direct_open(rom, g_active_slot, g_active_size);
+            read_log_init(g_active_slot, g_active_size);
             if (g_prog_idx < 8) {
                 g_romfs_slot[g_prog_idx] = g_active_slot;
                 g_romfs_size[g_prog_idx] = g_active_size;
