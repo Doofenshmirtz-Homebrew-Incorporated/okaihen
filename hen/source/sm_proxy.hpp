@@ -16,7 +16,9 @@
 /// DetachClient itself, and forwards GetServiceHandle as a request that it
 /// builds from the decoded name (sm_request.hpp): the master never receives
 /// the program's bytes. A request that the proxy cannot decode closes that
-/// program's session only.
+/// program's session only. A lookup of "sm:" itself is refused: asking SM
+/// for SM through the one master session hangs that session (verified live
+/// by opushold), and with it every program's later lookups.
 ///
 /// It refuses RegisterService and UnregisterService. A registration through
 /// the master would be FS's, and would outlive the program that made it.
@@ -40,6 +42,7 @@ class SmProxy {
 
     /// Looks a service up on the master session. HEN uses it for its own
     /// clients; programs use proxy sessions. The caller owns *out_handle.
+    /// Refuses "sm:" (it would hang the master) and empty names.
     Result openService(const char* name, Handle* out_handle);
 
     /// Creates a proxy session and the thread that serves it. *out_client is
@@ -69,7 +72,9 @@ class SmProxy {
     /// when the session is to be closed.
     bool respond();
     /// Asks SM for the service on the master session. The session SM returns
-    /// is in *out_handle.
+    /// is in *out_handle. Snapshots the master under lock_ and dispatches
+    /// without it, so a lookup that waits in SM never keeps openSession()
+    /// and the reaper off their own lock.
     Result lookUpService(const SmServiceName& name, Handle* out_handle);
     void reapFinishedSessions();
 

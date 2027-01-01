@@ -75,6 +75,15 @@ inline bool isValidServiceName(const SmServiceName& name) {
     return true;
 }
 
+/// A lookup of SM itself ("sm:") on the master session asks SM for SM and
+/// hangs that session until SM answers, poisoning every later lookup on it
+/// (verified live by opushold: PERMISSIONS.md "sm: through SM"). The proxy
+/// refuses the name instead of forwarding it.
+inline bool isSelfLookupName(const SmServiceName& name) {
+    static constexpr char Self[8] = {'s', 'm', ':', 0, 0, 0, 0, 0};
+    return std::memcmp(name.name, Self, sizeof(Self)) == 0;
+}
+
 namespace detail {
 
 /// The data of a request, after the CMIF header or (TIPC) after the HIPC

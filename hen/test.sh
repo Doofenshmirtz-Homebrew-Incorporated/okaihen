@@ -28,3 +28,4 @@ $cxx $flags build/tests/erpt_decode.o tests/erpt_decode_test.cpp -o build/tests/
 build/tests/erpt_decode
 $cxx $flags -I"$nx/include" tests/exefs_package_test.cpp -o build/tests/exefs_package
 build/tests/exefs_package
+python3 ../tools/check_invariants.py --sm-root ../hen --sm-root ../ro --sm-root ../libkaihen --sm-root ../programs

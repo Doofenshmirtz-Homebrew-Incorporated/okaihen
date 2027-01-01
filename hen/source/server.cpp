@@ -255,9 +255,11 @@ void HenServer::stepBetweenRequests() {
         !reloader_.busy() && !ro_reloader_.busy() &&
         action_status_.phase != HenPluginActionPhase_Waiting;
     game_.setInvertedArmAllowed(allow_inverted);
-    // PM can wait for Loader while an action or game arming holds the gate, so
-    // PM is not asked then.
-    if (!launcher_.busy() && !reloader_.busy() && !game_.holdsLoader()) {
+    // PM shares one loop for pm:shell and pm:dmnt and blocks inside launches
+    // while waiting on Loader or application memory cleanup, so never poll
+    // pm:dmnt while any plugin/donor launch, HEN/RO reload, or game arming
+    // is active.
+    if (!launcher_.busy() && !launchesProcess() && !game_.holdsLoader()) {
         publishApplication();
     }
     if (!launcher_.ownsGate() && layeredfs_.step()) {
@@ -2275,6 +2277,10 @@ void HenServer::stepReloadPlugins() {
         } else if (restarting_plugins_) {
             // No report counts these.
         } else if (R_FAILED(action_status_.result)) {
+            hen::logWrite("hen reload plugin %s: failed (stage %u, result 0x%x)",
+                          reload_plugins_[reload_plugin_next_].name.name,
+                          static_cast<unsigned>(action_status_.stage),
+                          static_cast<unsigned>(action_status_.result));
             reload_status_.plugins_failed++;
         } else {
             reload_status_.plugins_started++;

@@ -61,9 +61,10 @@ void SmProxy::reapFinishedSessions() {
 Result SmProxy::openService(const char* name, Handle* out_handle) {
     if (!name || !name[0] || !out_handle)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
-    LockGuard guard(&lock_);
-    if (master_ == INVALID_HANDLE)
-        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    // A lookup of "sm:" itself would hang the master session (see
+    // isSelfLookupName): refuse it before touching the master.
+    if (ounce::sm::isSelfLookupName(smEncodeName(name)))
+        return UnsupportedCommand;
     return lookUpService(smEncodeName(name), out_handle);
 }
 
@@ -159,7 +160,10 @@ bool SmProxy::respond() {
         rc = 0;
         break;
     case Command::GetServiceHandle:
-        rc = lookUpService(request.name, &handle);
+        // "sm:" would hang the master session: refuse it (and, with it, any
+        // lookup the proxy does not serve) without touching the master.
+        rc = ounce::sm::isSelfLookupName(request.name) ? UnsupportedCommand
+                                                       : lookUpService(request.name, &handle);
         break;
     case Command::RegisterService:
     case Command::UnregisterService:
@@ -175,10 +179,22 @@ bool SmProxy::respond() {
 }
 
 Result SmProxy::lookUpService(const SmServiceName& name, Handle* out_handle) {
-    Service master;
-    serviceCreate(&master, master_);
-    master.own_handle = false;
-    return serviceDispatchIn(&master, static_cast<u32>(Command::GetServiceHandle), name,
+    // Snapshot the master under lock_ and dispatch without it: a lookup that
+    // waits in SM (one for a service that is never registered) must not hold
+    // the lock, or openSession() and reapFinishedSessions() would stall
+    // behind it for as long as SM keeps the master waiting.
+    Handle master;
+    {
+        LockGuard guard(&lock_);
+        master = master_;
+    }
+    if (master == INVALID_HANDLE)
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+
+    Service master_service;
+    serviceCreate(&master_service, master);
+    master_service.own_handle = false;
+    return serviceDispatchIn(&master_service, static_cast<u32>(Command::GetServiceHandle), name,
         .out_handle_attrs = { SfOutHandleAttr_HipcMove },
         .out_handles = out_handle,
     );

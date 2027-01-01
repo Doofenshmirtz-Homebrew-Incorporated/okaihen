@@ -101,6 +101,34 @@ void testGetService() {
     expect(decodeRequest(message).kind == RequestKind::Invalid, "TIPC name of the wrong size");
 }
 
+void testSelfLookupName() {
+    // "sm:" itself: the proxy must refuse it, since asking SM for SM on the
+    // master session hangs the session (opushold verified it live).
+    expect(isSelfLookupName(name("sm:")), "sm: is a self lookup");
+    expect(!isSelfLookupName(name("fsp-srv")), "fsp-srv is not");
+    // Only the exact name: "sm:xyz" is a different service, and trailing bytes
+    // after NUL must not match either.
+    expect(!isSelfLookupName(name("sm:xyz")), "longer name is not a self lookup");
+    expect(!isSelfLookupName(name("")), "empty name is not a self lookup");
+    SmServiceName bad_tail = name("sm:");
+    bad_tail.name[4] = 'x';
+    expect(!isSelfLookupName(bad_tail), "non-zero tail after NUL is not a self lookup");
+
+    // A decoded "sm:" GetServiceHandle request is well formed (the decoder
+    // accepts it), so the refusal has to happen on the proxy side.
+    alignas(16) u8 message[MessageSize];
+    const SmServiceName self = name("sm:");
+    cmifRequest(message, CmifCommandType_Request, 1, &self, sizeof(self));
+    Request r = decodeRequest(message);
+    expect(r.kind == RequestKind::Command && r.command == Command::GetServiceHandle &&
+           isSelfLookupName(r.name), "sm: request decodes for the proxy to refuse");
+
+    tipcRequest(message, 1, &self, sizeof(self));
+    r = decodeRequest(message);
+    expect(r.kind == RequestKind::Command && r.protocol == Protocol::Tipc &&
+           isSelfLookupName(r.name), "TIPC sm: request decodes for the proxy to refuse");
+}
+
 void testRegisterService() {
     alignas(16) u8 message[MessageSize];
     struct {
@@ -291,6 +319,7 @@ void testRandomMessages() {
 
 int main() {
     testGetService();
+    testSelfLookupName();
     testRegisterService();
     testUnregisterService();
     testClientCommands();
