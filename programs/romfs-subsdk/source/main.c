@@ -406,6 +406,8 @@ static volatile u32 g_log_fsp_other = 0; // every other fsp-srv request
 // Set once the game gets fsp-srv from sm: from then on no session is guessed to be fsp-srv by
 // its command ids, which other services' domains share (am: 21 GetDesiredLanguage, 200, 210).
 static volatile u32 g_fsp_via_sm = 0;
+static volatile u32 g_fsp_auto_detected = 0;
+static volatile u32 g_fsp_domain_root = 0;
 static volatile u32 g_sm_tracked = 0;
 volatile u32 g_subsdk_fast_ok = 0;
 volatile u32 g_subsdk_has_vhandles = 0;
@@ -1043,15 +1045,24 @@ static bool standin_never_stood(const char* name) {
     return false;
 }
 
-// Allow SDK probe fallbacks (e.g. bsd:s / bsd:a -> bsd:u, nsd:a -> nsd:u) to
-// see the real 0x1015 instead of immediately handing out a dummy handle.
+// Allow SDK probe fallbacks (e.g. bsd:s / bsd:a -> bsd:u, nsd:a -> nsd:u,
+// mii:e -> mii:u) to see the real 0x1015 instead of immediately handing out a dummy handle.
 static bool standin_other_form_likely(const char* name) {
     size_t stem = 0;
     while (stem < 8 && name[stem] && name[stem] != ':') stem++;
+    // If another form with the same stem is explicitly granted via extra_sac
+    // (e.g. mii:u while the game probes mii:e), never stand in for the probe.
+    for (u32 i = 0; i < g_extra_sac_count; i++) {
+        const char* e = g_extra_sac[i];
+        size_t estem = 0;
+        while (estem < 8 && e[estem] && e[estem] != ':' && e[estem] != '*') estem++;
+        if (estem == stem && stem > 0 && s_strncmp(e, name, stem) == 0 && s_strcmp(e, name) != 0)
+            return true;
+    }
     const char* suffix = name + stem;
     return s_strcmp(suffix, ":a") == 0 || s_strcmp(suffix, ":s") == 0 ||
            s_strcmp(suffix, ":sys") == 0 || s_strcmp(suffix, ":m") == 0 ||
-           s_strcmp(suffix, ":r") == 0;
+           s_strcmp(suffix, ":r") == 0 || s_strcmp(suffix, ":e") == 0;
 }
 
 static const u8* stood_find_magic(const u8* m, const char magic[4]) {
@@ -1227,7 +1238,8 @@ static void sess_add_ex(Handle h, SessKind k, bool is_dom, u32 dom_root) {
             if (k == SESS_SM)
                 __atomic_store_n(&g_sm_tracked, 1u, __ATOMIC_RELEASE);
             if (__atomic_load_n(&g_sm_tracked, __ATOMIC_RELAXED) &&
-                __atomic_load_n(&g_fsp_via_sm, __ATOMIC_RELAXED))
+                __atomic_load_n(&g_fsp_via_sm, __ATOMIC_RELAXED) &&
+                !__atomic_load_n(&g_fsp_auto_detected, __ATOMIC_RELAXED))
                 __atomic_store_n(&g_subsdk_fast_ok, 1u, __ATOMIC_RELEASE);
             spin_unlock(&g_lock); return;
         }
@@ -1241,7 +1253,8 @@ static void sess_add_ex(Handle h, SessKind k, bool is_dom, u32 dom_root) {
         if (k == SESS_SM)
             __atomic_store_n(&g_sm_tracked, 1u, __ATOMIC_RELEASE);
         if (__atomic_load_n(&g_sm_tracked, __ATOMIC_RELAXED) &&
-            __atomic_load_n(&g_fsp_via_sm, __ATOMIC_RELAXED))
+            __atomic_load_n(&g_fsp_via_sm, __ATOMIC_RELAXED) &&
+            !__atomic_load_n(&g_fsp_auto_detected, __ATOMIC_RELAXED))
             __atomic_store_n(&g_subsdk_fast_ok, 1u, __ATOMIC_RELEASE);
     }
     spin_unlock(&g_lock);
@@ -1396,10 +1409,12 @@ static bool parse_req(const u8* m, bool sess_dom, ParsedReq* o) {
     const bool is_ctrl = (o->type == 5u || o->type == 7u);
     if (sess_dom && !is_ctrl) {
         if (aligned + 16 > 0x100) return false;
+        const u8 dcmd = m[aligned];
+        if (dcmd != 1u && dcmd != 2u) return false;
         o->is_domain = true;
-        o->domain_cmd = m[aligned];
+        o->domain_cmd = dcmd;
         o->domain_obj = rd32(m + aligned + 4);
-        if (o->domain_cmd == 2u) return true;
+        if (dcmd == 2u) return (m[aligned + 1] == 0u && rd32(m + aligned + 8) == 0u);
         if (aligned + 32 > 0x100 || rd32(m + aligned + 16) != CMIF_IN_MAGIC) return false;
         o->cmd = rd32(m + aligned + 24);
         o->raw_in = m + aligned + 32;
@@ -1834,6 +1849,8 @@ static bool forward_control_track(u64* regs, Handle h, const TrackedSess* s, u8*
     if (req->cmd == 0u && ral + 20 <= 0x100) {
         const u32 root = rd32(m + ral + 16);
         sess_add_ex(h, s->kind, true, root);
+        if (s->kind == SESS_FSP_SRV && root != 0u)
+            __atomic_store_n(&g_fsp_domain_root, root, __ATOMIC_RELEASE);
     } else if ((req->cmd == 2u || req->cmd == 4u) && nh != INVALID_HANDLE) {
         sess_add_ex(nh, s->kind, s->is_domain, s->domain_root);
     }
@@ -2001,10 +2018,26 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
                 // Only a guess, for an fsp-srv opened before _init: once sm has handed out the real
                 // one, an am domain that sends cmd 210 must not be taken for it.
                 const bool guess_fsp = __atomic_load_n(&g_fsp_via_sm, __ATOMIC_ACQUIRE) == 0u;
-                if (parse_req(snap, true, &probe) && probe.is_domain && probe.domain_cmd == 1u) {
-                    if (guess_fsp && (probe.cmd == 200u || probe.cmd == 201u || probe.cmd == 203u || probe.cmd == 205u ||
-                        probe.cmd == 210u || probe.cmd == 211u || probe.cmd == 212u ||
-                        probe.cmd == 51u || probe.cmd == 52u || probe.cmd == 53u)) {
+                const u32 known_fsp_root = __atomic_load_n(&g_fsp_domain_root, __ATOMIC_ACQUIRE);
+                if (parse_req(snap, true, &probe) && probe.is_domain) {
+                    if ((probe.domain_cmd == 1u || probe.domain_cmd == 2u) && is_vobj(probe.domain_obj)) {
+                        // Unambiguous: sibling fsp-srv domain clone opened before _init()
+                        // (e.g. nn::fs's session pool) accessing one of our virtual objects
+                        // (0x60000000+). Passing it to real fsp-srv triggers 0xF601 / 2011-0301.
+                        __atomic_store_n(&g_fsp_auto_detected, 1u, __ATOMIC_RELEASE);
+                        sess_add_ex(h, SESS_FSP_SRV, true, known_fsp_root);
+                        s.h = h; s.kind = SESS_FSP_SRV; s.is_domain = true; s.domain_root = known_fsp_root;
+                        matched = true;
+                    } else if (probe.domain_cmd == 1u && guess_fsp &&
+                               (probe.cmd == 200u || probe.cmd == 201u || probe.cmd == 203u || probe.cmd == 205u ||
+                                probe.cmd == 210u || probe.cmd == 211u || probe.cmd == 212u ||
+                                probe.cmd == 51u || probe.cmd == 52u || probe.cmd == 53u ||
+                                (known_fsp_root != 0u && probe.domain_obj == known_fsp_root &&
+                                 (probe.cmd == 202u || probe.cmd == 601u || probe.cmd == 612u ||
+                                  is_nand_blocked_fsp_cmd(probe.cmd))))) {
+                        __atomic_store_n(&g_fsp_auto_detected, 1u, __ATOMIC_RELEASE);
+                        if (known_fsp_root == 0u && probe.domain_obj != 0u)
+                            __atomic_store_n(&g_fsp_domain_root, probe.domain_obj, __ATOMIC_RELEASE);
                         sess_add_ex(h, SESS_FSP_SRV, true, probe.domain_obj);
                         s.h = h; s.kind = SESS_FSP_SRV; s.is_domain = true; s.domain_root = probe.domain_obj;
                         matched = true;
@@ -2013,6 +2046,7 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
                     if (guess_fsp && (probe.cmd == 200u || probe.cmd == 201u || probe.cmd == 203u || probe.cmd == 205u ||
                         probe.cmd == 210u || probe.cmd == 211u || probe.cmd == 212u ||
                         probe.cmd == 51u || probe.cmd == 52u || probe.cmd == 53u)) {
+                        __atomic_store_n(&g_fsp_auto_detected, 1u, __ATOMIC_RELEASE);
                         sess_add_ex(h, SESS_FSP_SRV, false, 0u);
                         s.h = h; s.kind = SESS_FSP_SRV; s.is_domain = false; s.domain_root = 0u;
                         matched = true;
@@ -2053,18 +2087,36 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
                 } else {
                     if (__atomic_fetch_add(&g_log_svc_cnt, 1u, __ATOMIC_RELAXED) < 64u) {
                         u32 pcmd = 0xFFFFFFFFu;
-                        u32 pdom = 0;
-                        if (parse_req(snap, true, &probe) && probe.is_domain) { pcmd = probe.cmd; pdom = 1; }
-                        else if (parse_req(snap, false, &probe)) { pcmd = probe.cmd; }
-                        char lb[160]; size_t lp = 0;
+                        u32 pdom = 0, pobj = 0, pin0 = 0;
+                        bool has_in0 = false;
+                        if (parse_req(snap, true, &probe) && probe.is_domain) {
+                            pcmd = probe.cmd; pdom = 1; pobj = probe.domain_obj;
+                            if (probe.domain_cmd == 1u && probe.raw_in_bytes >= 4u) {
+                                pin0 = rd32(probe.raw_in); has_in0 = true;
+                            }
+                        } else if (parse_req(snap, false, &probe)) {
+                            pcmd = probe.cmd;
+                            if (probe.raw_in_bytes >= 4u) {
+                                pin0 = rd32(probe.raw_in); has_in0 = true;
+                            }
+                        }
+                        char lb[200]; size_t lp = 0;
                         lp = s_append(lb, sizeof(lb), lp, "[svc] untracked h=");
                         lp = s_append_hex(lb, sizeof(lb), lp, h);
                         lp = s_append(lb, sizeof(lb), lp, " h0=");
                         lp = s_append_hex(lb, sizeof(lb), lp, h0);
                         lp = s_append(lb, sizeof(lb), lp, " dom=");
                         lp = s_append_u32(lb, sizeof(lb), lp, pdom);
+                        if (pdom) {
+                            lp = s_append(lb, sizeof(lb), lp, " obj=");
+                            lp = s_append_hex(lb, sizeof(lb), lp, pobj);
+                        }
                         lp = s_append(lb, sizeof(lb), lp, " cmd=");
                         lp = s_append_u32(lb, sizeof(lb), lp, pcmd);
+                        if (has_in0 && pcmd == 22u) {
+                            lp = s_append(lb, sizeof(lb), lp, " in0=");
+                            lp = s_append_hex(lb, sizeof(lb), lp, pin0);
+                        }
                         lp = s_append(lb, sizeof(lb), lp, "\n");
                         subsdk_log_line(lb);
                     }
@@ -2133,7 +2185,7 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
                         s_memcpy(m, save_m, 0x100);
                     }
                 }
-                if (ipc_rc == 0x1015u) {
+                if (ipc_rc == 0x1015u && subsdk_hen_proxy_allowed(name)) {
                     const Handle sh = standin_create(name);
                     if (sh != INVALID_HANDLE) {
                         if (req.is_tipc) write_tipc_reply(m, 0, sh);
@@ -2339,7 +2391,8 @@ int subsdkSvcDispatch(u64* regs, u32 svc_num) {
                 write_reply(m, dom, 0, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
                 regs[0] = 0;
                 return 1;
-            case 8u: { // GetAddOnContentListChangedEvent
+            case 8u:  // GetAddOnContentListChangedEvent
+            case 10u: { // GetAddOnContentListChangedEventWithProcessId
                 const Handle eh = vhandle_alloc(VOBJ_EVENT, 0, 0);
                 write_reply(m, dom, eh != INVALID_HANDLE ? 0 : FS_RC_INVALID_ARG,
                             NULL, 0, 0, INVALID_HANDLE, eh);
