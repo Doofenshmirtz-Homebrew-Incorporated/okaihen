@@ -259,7 +259,7 @@ bool LayeredFsController::handoffReady() const {
 }
 
 void LayeredFsController::retireViews() {
-    if (!installation_ || !overlay_process_id_) return;
+    if (!installation_) return;
     const ounce::RetainedMemoryConfig& memory = game_.memoryChannel();
     for (u32 attempt = 0; attempt < ReloadRetireAttempts; attempt++) {
         if (attempt) svcSleepThread(ReloadRetryNs);

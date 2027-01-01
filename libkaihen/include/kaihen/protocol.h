@@ -306,6 +306,9 @@ typedef enum {
     /// hbmenu can never be locked out). Moved from 28 to 40 in protocol v15
     /// so HenHomebrewCommand_AddGameModules keeps upstream ID 28.
     HenHomebrewCommand_SetNextPackage = 40,
+    /// Takes u32 paused (1 = pause, 0 = resume) and toggles the current game
+    /// process activity via am-helper when connected. Auto-resumes on close.
+    HenHomebrewCommand_SetCurrentGameActivity = 41,
     /// Takes HenPluginActionRequest and starts, stops or restarts a plugin.
     /// The reply only says that HEN accepted it: GetPluginActionStatus
     /// follows it. A HEN without it answers KAIHEN_RESULT_UNKNOWN_COMMAND.

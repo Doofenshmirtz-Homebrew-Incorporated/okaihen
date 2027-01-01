@@ -33,4 +33,6 @@ $cxx $flags -I"$nx/include" tests/exefs_package_test.cpp -o build/tests/exefs_pa
 build/tests/exefs_package
 $cxx $flags -I"$nx/include" -I../libkaihen/include tests/policy_meta_test.cpp -o build/tests/policy_meta
 build/tests/policy_meta
+$cxx $flags tests/srepo_relay_test.cpp -o build/tests/srepo_relay
+build/tests/srepo_relay
 python3 ../tools/check_invariants.py --sm-root ../hen --sm-root ../ro --sm-root ../libkaihen --sm-root ../programs

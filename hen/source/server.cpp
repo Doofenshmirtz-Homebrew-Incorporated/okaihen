@@ -2343,6 +2343,7 @@ void HenServer::stepReloadPlugins() {
     }
     reload_status_.phase = HenReloadPhase_Finished;
     writeReloadFile();
+    refreshPluginStatusFile();
     postOverlayToast("kaiHEN Reloaded", "Overlay & plugins restarted",
                      KaihenOverlayToastStyle_Success, 4000);
 }
@@ -2502,4 +2503,26 @@ void HenServer::writeBootPluginStatus() {
     delete[] boot_status_;
     boot_status_ = nullptr;
     boot_status_size_ = 0;
+}
+
+void HenServer::refreshPluginStatusFile() const {
+    auto* buf = new (std::nothrow) char[PluginStatusCapacity];
+    if (!buf) return;
+    size_t pos = 0;
+    for (u32 i = 0; i < process_count_ && pos + 64 < PluginStatusCapacity; i++) {
+        const PluginProcess& p = processes_[i];
+        const char* state = !p.process_id ? "unknown" : p.closing ? "closing" : "running";
+        const int n = std::snprintf(buf + pos, PluginStatusCapacity - pos,
+                                    "%s: %s (pid %llu)\n",
+                                    p.name.name, state,
+                                    static_cast<unsigned long long>(p.process_id));
+        if (n > 0 && pos + static_cast<size_t>(n) < PluginStatusCapacity)
+            pos += static_cast<size_t>(n);
+    }
+    SdWriter writer;
+    if (R_SUCCEEDED(writer.begin(fs_root_, PluginStatusPath, pos)) &&
+        (!pos || R_SUCCEEDED(writer.write(buf, pos)))) {
+        writer.finish();
+    }
+    delete[] buf;
 }

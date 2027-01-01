@@ -186,6 +186,7 @@ class HenServer {
     HenLayeredFsStatus layeredFsStatus() const;
     HenApplicationLaunchStatus launchStatus() const;
     void writeReloadFile() const;
+    void refreshPluginStatusFile() const;
 
     // HEN reloads, in the new HEN
     Result prepareTakeover(const HenReloadBegin& begin);

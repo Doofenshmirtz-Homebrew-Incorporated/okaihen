@@ -221,10 +221,21 @@ void runRecon(u64 own_pid, Result reg_rc, u32 tag) {
     flushRelay();
 }
 
-bool serveSession(u64 own_pid, bool* out_exit) {
+// Tracks a paused target handle per client session so a crashed/disconnected
+// client can never leave an application permanently frozen.
+void resumeTrackedProcess(Handle* tracked) {
+    if (*tracked != INVALID_HANDLE) {
+        (void)svcSetProcessActivity(*tracked, ProcessActivity_Runnable);
+        svcCloseHandle(*tracked);
+        *tracked = INVALID_HANDLE;
+    }
+}
+
+bool serveSession(u64 own_pid, Handle* tracked_paused, bool* out_exit) {
     void* msg = armGetTls();
     const ounce::CmifRequest req = ounce::parseRequest(msg);
     if (req.hipc.meta.type == CmifCommandType_Close) {
+        resumeTrackedProcess(tracked_paused);
         ounce::closeRequestHandles(req);
         return false;
     }
@@ -241,6 +252,7 @@ bool serveSession(u64 own_pid, bool* out_exit) {
     const void* reply_data = nullptr;
     size_t reply_size = 0;
 
+    bool keep_copy0 = false;
     if (req.valid && req.hipc.meta.type == CmifCommandType_Request) {
         switch (req.command_id) {
         case AmHelperCmd_Ping:
@@ -255,9 +267,20 @@ bool serveSession(u64 own_pid, bool* out_exit) {
             if (req.data_size >= sizeof(u32) && req.hipc.meta.num_copy_handles == 1) {
                 u32 paused = 0;
                 std::memcpy(&paused, req.data, sizeof(paused));
+                const Handle proc = req.hipc.data.copy_handles[0];
                 reply_rc = svcSetProcessActivity(
-                    req.hipc.data.copy_handles[0],
-                    paused ? ProcessActivity_Paused : ProcessActivity_Runnable);
+                    proc, paused ? ProcessActivity_Paused : ProcessActivity_Runnable);
+                if (R_SUCCEEDED(reply_rc)) {
+                    if (paused) {
+                        if (*tracked_paused != INVALID_HANDLE)
+                            svcCloseHandle(*tracked_paused);
+                        *tracked_paused = proc;
+                        keep_copy0 = true;
+                    } else if (*tracked_paused != INVALID_HANDLE) {
+                        svcCloseHandle(*tracked_paused);
+                        *tracked_paused = INVALID_HANDLE;
+                    }
+                }
             }
             break;
 
@@ -294,7 +317,14 @@ bool serveSession(u64 own_pid, bool* out_exit) {
         }
     }
 
-    ounce::closeRequestHandles(req);
+    if (!keep_copy0) {
+        ounce::closeRequestHandles(req);
+    } else {
+        for (u32 i = 1; i < req.hipc.meta.num_copy_handles; i++)
+            svcCloseHandle(req.hipc.data.copy_handles[i]);
+        for (u32 i = 0; i < req.hipc.meta.num_move_handles; i++)
+            svcCloseHandle(req.hipc.data.move_handles[i]);
+    }
     ounce::writeReply(msg, reply_rc, reply_size ? reply_data : nullptr, reply_size);
     return true;
 }
@@ -357,6 +387,7 @@ int main(int argc, char** argv) {
     }
 
     Handle sessions[4] = {INVALID_HANDLE, INVALID_HANDLE, INVALID_HANDLE, INVALID_HANDLE};
+    Handle paused_targets[4] = {INVALID_HANDLE, INVALID_HANDLE, INVALID_HANDLE, INVALID_HANDLE};
     bool should_exit = false;
 
     // A KHAM1-launched test instance frees itself after 60 s of IPC silence so
@@ -403,13 +434,15 @@ int main(int argc, char** argv) {
             s32 dummy = 0;
             Result rrc = svcReplyAndReceive(&dummy, &s, 1, INVALID_HANDLE, 0);
             if (R_SUCCEEDED(rrc)) {
-                if (serveSession(own_pid, &should_exit)) {
+                if (serveSession(own_pid, &paused_targets[slot], &should_exit)) {
                     svcReplyAndReceive(&dummy, nullptr, 0, s, 0);
                 } else {
+                    resumeTrackedProcess(&paused_targets[slot]);
                     svcCloseHandle(s);
                     sessions[slot] = INVALID_HANDLE;
                 }
             } else {
+                resumeTrackedProcess(&paused_targets[slot]);
                 svcCloseHandle(s);
                 sessions[slot] = INVALID_HANDLE;
             }
@@ -417,6 +450,7 @@ int main(int argc, char** argv) {
     }
 
     for (s32 i = 0; i < 4; i++) {
+        resumeTrackedProcess(&paused_targets[i]);
         if (sessions[i] != INVALID_HANDLE)
             svcCloseHandle(sessions[i]);
     }
