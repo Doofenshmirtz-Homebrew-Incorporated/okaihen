@@ -149,6 +149,8 @@ class HenServer {
     void removeGameModules(u32 session);
     void publishGameModules();
     void publishApplication();
+    void reapAppNotifies();
+    static void appNotifyThread(void* argument);
     void removeExitedPlugins();
 
     // Plugin actions
@@ -252,6 +254,8 @@ class HenServer {
     static constexpr u64 PublishUnknown = ~static_cast<u64>(0);
     u64 published_program_ = PublishUnknown;
     u64 application_next_poll_ = 0;
+    struct AppNotifyCall;
+    AppNotifyCall* abandoned_app_notifies_ = nullptr;
     HenStatus status_ = {};
     KaihenConfig config_ = {};
     GameArm game_ = {};

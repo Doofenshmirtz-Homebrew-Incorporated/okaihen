@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <new>
@@ -70,6 +71,16 @@ bool hasBuffers(const HipcMetadata& meta) {
 
 } // namespace
 
+struct HenServer::AppNotifyCall {
+    Handle control = INVALID_HANDLE;
+    u64 program_id = 0;
+    bool owns_control = false;
+    Result result = 0;
+    std::atomic<bool> finished{false};
+    Thread thread = {};
+    AppNotifyCall* next = nullptr;
+};
+
 HenServer::HenServer()
     : layeredfs_(game_, sm_proxy_), launcher_(game_, sm_proxy_),
       reloader_(game_, sm_proxy_, layeredfs_, launcher_),
@@ -78,6 +89,7 @@ HenServer::HenServer()
 
 HenServer::~HenServer() {
     auto_erpt_.stop();
+    reapAppNotifies();
     // The installation's SD filesystem and RO session came through the FS
     // root and SM session: release them first.
     layeredfs_.closeInstallation();
@@ -259,6 +271,7 @@ void HenServer::stepBetweenRequests() {
     // while waiting on Loader or application memory cleanup, so never poll
     // pm:dmnt while any plugin/donor launch, HEN/RO reload, or game arming
     // is active.
+    reapAppNotifies();
     if (!launcher_.busy() && !launchesProcess() && !game_.holdsLoader()) {
         publishApplication();
     }
@@ -1050,6 +1063,32 @@ Result HenServer::adoptPlugin(const HenPluginRecord& plugin, Handle control_sess
 /// most every ApplicationPollNs. A plugin that does not know the notice answers
 /// BadInput, and that is ignored. A plugin whose control session closed is
 /// removed.
+void HenServer::appNotifyThread(void* argument) {
+    AppNotifyCall* call = static_cast<AppNotifyCall*>(argument);
+    Service control = {};
+    serviceCreate(&control, call->control);
+    control.own_handle = false;
+    call->result = serviceDispatchIn(&control, HEN_PLUGIN_CONTROL_APPLICATION, call->program_id);
+    call->finished.store(true, std::memory_order_release);
+}
+
+void HenServer::reapAppNotifies() {
+    AppNotifyCall** link = &abandoned_app_notifies_;
+    while (AppNotifyCall* call = *link) {
+        if (!call->finished.load(std::memory_order_acquire)) {
+            link = &call->next;
+            continue;
+        }
+        threadWaitForExit(&call->thread);
+        threadClose(&call->thread);
+        if (call->owns_control) {
+            ounce::closeHandle(&call->control);
+        }
+        *link = call->next;
+        delete call;
+    }
+}
+
 void HenServer::publishApplication() {
     // GameArm lends HEN its pm:dmnt session once it has opened the game monitor.
     if (!serviceIsActive(pmdmntGetServiceSession())) {
@@ -1074,17 +1113,61 @@ void HenServer::publishApplication() {
     }
     published_program_ = program_id;
 
+    // Notify each plugin with a bounded 250 ms timeout on a helper thread so
+    // one hung plugin can never freeze HEN's main IPC loop.
+    constexpr u64 AppNotifyTimeoutNs = 250000000ULL;
+    constexpr u64 AppNotifyPollNs = 1000000ULL;
+    constexpr size_t AppNotifyStack = 0x4000;
+    constexpr int AppNotifyPrio = 0x2C;
+
     // Down from the end, so that removing a plugin leaves the rest in place.
     for (u32 index = plugin_count_; index > 0; index--) {
-        if (plugins_[index - 1].control_session == INVALID_HANDLE) {
+        const Handle ctrl = plugins_[index - 1].control_session;
+        if (ctrl == INVALID_HANDLE) {
             continue;
         }
-        Service control = {};
-        serviceCreate(&control, plugins_[index - 1].control_session);
-        control.own_handle = false;
-        const Result rc = serviceDispatchIn(&control, HEN_PLUGIN_CONTROL_APPLICATION, program_id);
-        if (rc == KERNELRESULT(ConnectionClosed)) {
-            removePlugin(index - 1);
+        AppNotifyCall* call = new (std::nothrow) AppNotifyCall;
+        if (!call) {
+            continue;
+        }
+        call->control = ctrl;
+        call->program_id = program_id;
+        Result trc = threadCreate(&call->thread, appNotifyThread, call, nullptr,
+                                  AppNotifyStack, AppNotifyPrio, -2);
+        if (R_SUCCEEDED(trc)) {
+            trc = threadStart(&call->thread);
+            if (R_FAILED(trc)) {
+                threadClose(&call->thread);
+            }
+        }
+        if (R_FAILED(trc)) {
+            delete call;
+            continue;
+        }
+
+        const u64 deadline = armGetSystemTick() + armNsToTicks(AppNotifyTimeoutNs);
+        while (!call->finished.load(std::memory_order_acquire) &&
+               armGetSystemTick() < deadline) {
+            svcSleepThread(AppNotifyPollNs);
+        }
+
+        if (call->finished.load(std::memory_order_acquire)) {
+            threadWaitForExit(&call->thread);
+            threadClose(&call->thread);
+            const Result rc = call->result;
+            delete call;
+            if (rc == KERNELRESULT(ConnectionClosed)) {
+                removePlugin(index - 1);
+            }
+        } else {
+            // Detach the hung plugin's control session so HEN never closes or
+            // reuses the handle slot while the thread is still blocked in IPC.
+            call->owns_control = true;
+            plugins_[index - 1].control_session = INVALID_HANDLE;
+            call->next = abandoned_app_notifies_;
+            abandoned_app_notifies_ = call;
+            hen::logWrite("publishApplication: plugin '%s' hung on APPLICATION notice (>250ms); detached control session",
+                          plugins_[index - 1].name.name);
         }
     }
 }
