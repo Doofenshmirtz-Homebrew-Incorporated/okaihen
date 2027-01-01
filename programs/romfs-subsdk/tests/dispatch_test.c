@@ -20,7 +20,8 @@ __asm__(".macro yield\n.endm"); // main.c's spin hint, which only arm64 has
 // Keep ASan from moving locals off the low stack main() sets up.
 const char* __asan_default_options(void) { return "detect_stack_use_after_return=0"; }
 
-enum { H_SM = 0x101fe, H_HID = 0xe01ea, H_FSP = 0xf01e9, H_SD = 0x1001, H_DIR = 0x1002, H_VFS = 0x1003 };
+enum { H_SM = 0x101fe, H_HID = 0xe01ea, H_FSP = 0xf01e9, H_SD = 0x1001, H_DIR = 0x1002, H_VFS = 0x1003,
+       H_REF = 0x1004, H_NSD = 0x1010 /* and on: one per open */ };
 
 static u8 g_tls[0x200] __attribute__((aligned(16)));
 static char g_dirs[32][0x100]; // the fake SD card: directories only
@@ -57,6 +58,35 @@ static void dir_make(const char* path) {
         if (!g_dirs[i][0]) snprintf(g_dirs[i], sizeof(g_dirs[i]), "%s", path);
 }
 
+// The .nsd with nupvfs's RomFS at NSD_AT, and what Load-inator wrote about it.
+enum { NSD_AT = 0x12340 };
+static char g_ref[0x200];
+static int g_nsd_open, g_nsd_reads;
+static u32 g_nsd_used;    // which of its handles were read
+static u8 g_nsd_wrong;    // another file took its place
+static Result g_nsd_rc;   // FS's answer
+static Result g_nsd_krc;  // the kernel's
+static u8 rom_byte(u64 n);
+
+static void file_request(Handle h, const ParsedReq* r) {
+    if (r->cmd != 0) { write_reply(g_tls, false, FS_RC_UNSUPPORTED, NULL, 0, 0, 0, 0); return; }
+    const u64 at = rd64(r->raw_in + 8), size = rd64(r->raw_in + 16);
+    u8* dst = (u8*)(uintptr_t)r->b0.addr;
+    u64 got = 0;
+    assert(r->b0.size >= size);
+    if (h == H_REF) {
+        got = strlen(g_ref) < size ? strlen(g_ref) : size;
+        memcpy(dst, g_ref, got);
+    } else {
+        g_nsd_reads++;
+        g_nsd_used |= 1u << (h - H_NSD);
+        if (g_nsd_rc) { write_reply(g_tls, false, g_nsd_rc, NULL, 0, 0, 0, 0); return; }
+        for (; got < size && at + got < NSD_AT + 0x40000u; got++)
+            dst[got] = at + got < NSD_AT ? 0 : (u8)(rom_byte(at + got - NSD_AT) ^ g_nsd_wrong);
+    }
+    write_reply(g_tls, false, 0, &got, sizeof(got), 0, 0, 0);
+}
+
 static void sd_request(const ParsedReq* r) {
     char path[0x100] = {};
     if (r->num_x) snprintf(path, sizeof(path), "%s", (const char*)(uintptr_t)r->x[0].addr);
@@ -64,6 +94,11 @@ static void sd_request(const ParsedReq* r) {
     const int at = dir_find(path);
     const u32 is_dir = 0;
     switch (r->cmd) {
+    case 8:
+        if (g_ref[0] && !strcmp(path, "/stage/romfs.nsdref")) write_reply(g_tls, false, 0, NULL, 0, 0, H_REF, 0);
+        else if (!strcmp(path, "/games/A [x].nsd")) write_reply(g_tls, false, 0, NULL, 0, 0, H_NSD + g_nsd_open++, 0);
+        else write_reply(g_tls, false, FS_RC_NOT_FOUND, NULL, 0, 0, 0, 0);
+        return;
     case 2: dir_make(path); write_reply(g_tls, false, 0, NULL, 0, 0, 0, 0); return;
     case 4:
         for (int i = 0; i < 32; i++)
@@ -155,12 +190,16 @@ static void vfs_request(const ParsedReq* r) {
 
 Result rawSvcSendSyncRequest(Handle h) {
     ParsedReq r;
+    const bool closing = (rd32(g_tls) & 0xFFFFu) == 2u;
+    if (h >= H_NSD && h < H_NSD + 32 && closing) g_nsd_open--;
     if (!parse_req(g_tls, false, &r)) { memset(g_tls, 0, 0x100); return 0; }
+    if (h >= H_NSD && h < H_NSD + 32 && g_nsd_krc) return g_nsd_krc;
     char name[9] = {};
     memcpy(name, r.raw_in, 8);
     if (h == H_SM) write_reply(g_tls, false, 0, NULL, 0, 0, !strcmp(name, "hid") ? H_HID : H_FSP, 0);
     else if (h == H_SD) sd_request(&r);
     else if (h == H_DIR) dir_request(&r);
+    else if (h == H_REF || (h >= H_NSD && h < H_NSD + 32)) file_request(h, &r);
     else if (h == H_VFS) vfs_request(&r);
     else write_reply(g_tls, false, 0, NULL, 0, 0, 0, 0);
     return 0;
@@ -340,6 +379,81 @@ static void test_transfer_memory_ring(void) {
     g_ring_id = 0;
 }
 
+static void direct_try(const char* ref) {
+    memset(&g_direct, 0, sizeof(g_direct));
+    memset(g_ra_tags, 0, sizeof(g_ra_tags));
+    memset(g_meta_tags, 0, sizeof(g_meta_tags));
+    g_nsd_open = 0;
+    snprintf(g_ref, sizeof(g_ref), "%s", ref);
+    direct_open("/stage/romfs", 1, ROM_SIZE);
+}
+
+static void direct_expect(u64 off, u64 size, int from_nsd, int from_vfs) {
+    static u8 out[0x30000];
+    const int nsd = g_nsd_reads, vfs = g_vfs_reads;
+    u64 got = 0;
+    memset(out, 0xEE, sizeof(out));
+    assert(vfs_read_chunk(1, off, out, size, &got) == 0 && got == size);
+    for (u64 i = 0; i < size; i++) assert(out[i] == rom_byte(off + i));
+    assert(g_nsd_reads - nsd == from_nsd && (g_vfs_reads > vfs) == (from_vfs > 0));
+}
+
+// An .nsd that holds the RomFS as it is: read there, and from nupvfs when that fails.
+static void test_direct_nsd(void) {
+    static const char good[] = "path=/games/A [x].nsd\noffset=0x12340\nsize=0x40000\n";
+    bool asked = false;
+    g_sd = H_SD;
+    g_vfs = g_vfs_pool[0] = H_VFS;
+    g_vfs_pool_count = 1;
+    g_ring_id = 0;
+    g_vfs_old = false;
+    g_romfs_meta_end[1] = ROM_META;
+
+    direct_try(good);
+    assert(g_direct.slot == 1 && g_nsd_open == (int)SUBSDK_DIRECT_FILES);
+    g_nsd_used = 0;
+    for (int i = 0; i < 4; i++) direct_expect(ROM_META + 0x123, 0x30000, 1, 0);
+    assert(g_nsd_used == 0xFu);
+    direct_expect(ROM_SIZE - 1, 1, 1, 0);
+    assert(small_read(0x1234, 0x40, &asked) && !asked);
+    assert(small_read(ROM_META + 5, 0x40, &asked) && !asked);
+    // Another slot is another RomFS.
+    u8 b;
+    assert(!direct_read(2, 0, &b, 1) && !direct_read(0, 0, &b, 1));
+    assert(!direct_read(1, ROM_SIZE, &b, 1) && !direct_read(1, ~0ull, &b, 2));
+
+    // A buffer the kernel won't lend: nupvfs, for this read only.
+    g_nsd_krc = 0xd401;
+    direct_expect(0x8000, 0x1000, 0, 1);
+    g_nsd_krc = 0;
+    direct_expect(0x8000, 0x1000, 1, 0);
+    // FS can't read the file: nupvfs from then on.
+    g_nsd_rc = FS_RC_NOT_FOUND;
+    direct_expect(0x8000, 0x1000, 1, 1);
+    g_nsd_rc = 0;
+    direct_expect(0x8000, 0x1000, 0, 1);
+
+    // Another file at that path, and its handles are closed again.
+    g_nsd_wrong = 1;
+    direct_try(good);
+    assert(!g_direct.slot && g_nsd_open == 0);
+    g_nsd_wrong = 0;
+    static const char* const bad[] = {
+        "", "path=games/A [x].nsd\noffset=0x12340\nsize=0x40000\n", "path=/games/A [x].nsd\nsize=0x40000\n",
+        "path=/games/A [x].nsd\noffset=0x12340\nsize=0x3ffff\n",
+        "path=/games/A [x].nsd\noffset=0x12340z\nsize=0x40000\n",
+        "path=/games/A [x].nsd\noffset=0x12341\nsize=0x40000\n", // ends past the file
+        "path=/games/A [x].nsd\noffset=0xffffffffffffffff\nsize=0x40000\n",
+        "path=/games/gone.nsd\noffset=0x12340\nsize=0x40000\n",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        direct_try(bad[i]);
+        assert(!g_direct.slot && g_nsd_open == 0);
+        direct_expect(0x8000, 0x1000, 0, 1);
+    }
+    g_ref[0] = 0;
+}
+
 static void* run(void* arg) {
     (void)arg;
     test_hid_is_not_fsp();
@@ -347,6 +461,7 @@ static void* run(void* arg) {
     test_cache_storage();
     test_small_reads_stay_in_their_file();
     test_transfer_memory_ring();
+    test_direct_nsd();
     return NULL;
 }
 

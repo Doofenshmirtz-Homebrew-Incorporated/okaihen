@@ -552,7 +552,85 @@ static Result vfs_read_via_slot(Handle vh, u32 bslot, u32 slot, u32 need, u64 of
     return 0;
 }
 
+// --- The game's RomFS straight from its .nsd ---
+//
+// Load-inator names the place when the RomFS lies in the .nsd as it is and no mod goes over it
+// (<root>/romfs.nsdref). The files stay open, so a read is one request to fsp-srv, which writes into
+// the game's buffer. Whatever this can't read, nupvfs does, as for every other game.
+
+#define SUBSDK_DIRECT_FILES 4u // a session serves one read at a time
+
+static struct {
+    volatile u32 slot; // nupvfs's slot of the same RomFS; 0: not in use
+    u32    nfiles;
+    u32    next;
+    u64    base;
+    u64    size;
+    Handle files[SUBSDK_DIRECT_FILES];
+} g_direct = {};
+
+static volatile u32 g_direct_reads = 0;
+static volatile u32 g_direct_missed = 0;
+static volatile u64 g_read_ticks = 0; // of the game's RomFS reads, whoever served them
+static volatile u64 g_read_bytes = 0;
+
+static u64 timer_ticks(void) {
+#ifdef __aarch64__
+    u64 t;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t));
+    return t;
+#else
+    return 0;
+#endif
+}
+
+static u64 timer_per_ms(void) {
+#ifdef __aarch64__
+    u64 f;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    return f >= 1000u ? f / 1000u : 1u;
+#else
+    return 1;
+#endif
+}
+
+static Result cmif_call_fs_ex(Handle session, u32 cmd, const void* in_data, size_t in_sz,
+                              void* out_data, size_t out_sz, const void* x0, size_t x0_sz,
+                              const void* x1, size_t x1_sz, const void* a_buf, size_t a_sz,
+                              void* b_buf, size_t b_sz, u32 ab_mode, Handle* out_move_h);
+
+static Result direct_file_read(Handle file, u64 off, u8* dst, u64 size) {
+    const struct { u32 opt; u32 pad; s64 off; u64 sz; } rd = { 0u, 0u, (s64)off, size };
+    u64 got = 0;
+    const Result rc = cmif_call_fs_ex(file, 0u /* Read */, &rd, sizeof(rd), &got, sizeof(got),
+                                      NULL, 0, NULL, 0, NULL, 0, dst, (size_t)size, 1u /* NonSecure */, NULL);
+    if (R_FAILED(rc)) return rc;
+    return got == size ? 0 : FS_RC_NOT_FOUND;
+}
+
+// All of the range, or false.
+static bool direct_read(u32 slot, u64 off, u8* dst, u64 size) {
+    if (!slot || __atomic_load_n(&g_direct.slot, __ATOMIC_ACQUIRE) != slot ||
+        off > g_direct.size || size > g_direct.size - off)
+        return false;
+    const u32 i = __atomic_fetch_add(&g_direct.next, 1u, __ATOMIC_RELAXED) % g_direct.nfiles;
+    const Result rc = direct_file_read(g_direct.files[i], g_direct.base + off, dst, size);
+    if (R_SUCCEEDED(rc)) {
+        __atomic_fetch_add(&g_direct_reads, 1u, __ATOMIC_RELAXED);
+        return true;
+    }
+    __atomic_fetch_add(&g_direct_missed, 1u, __ATOMIC_RELAXED);
+    // The kernel refuses some of the game's buffers, and only those. An error of FS's is for good.
+    if ((rc & 0x1FFu) == 2u)
+        __atomic_store_n(&g_direct.slot, 0u, __ATOMIC_RELEASE);
+    return false;
+}
+
 static Result vfs_read_chunk(u32 slot, u64 off, u8* dst, u64 chunk, u64* out_got) {
+    if (direct_read(slot, off, dst, chunk)) {
+        *out_got = chunk;
+        return 0;
+    }
     // Fast path: when a shared TransferMemory ring is attached and the read fits in one
     // 128 KiB slot, avoid per-IPC HipcMapAlias page remapping altogether.
     if (g_ring_id != 0 && chunk <= SUBSDK_BOUNCE_BLK) {
@@ -664,18 +742,22 @@ static bool vfs_try_cached_read(u32 slot, u64 total_size, u64 off, u64 want, u8*
     u8* vbuf = is_meta ? g_meta_bufs[victim] : g_ra_bufs[victim];
     const u32 need = is_meta ? 0u : (u32)want;
     u64 got = 0;
-    u32 pidx = 0xFFFFFFFFu;
-    const Handle vh = vfs_pool_acquire(&pidx);
-    Result rc;
-    if (g_ring_id != 0 && fill <= SUBSDK_BOUNCE_BLK) {
-        const u32 bslot = pidx < SUBSDK_VFS_POOL ? pidx : 0u;
-        rc = vfs_read_via_slot(vh, bslot, slot, need, blk_base, fill, vbuf, &got);
+    Result rc = 0;
+    if (direct_read(slot, blk_base, vbuf, fill)) {
+        got = fill;
     } else {
-        const NupVfsReadReq rreq = { slot, need, blk_base, fill };
-        rc = cmif_call(vh, NUPVFS_CMD_READ_ROMFS, &rreq, sizeof(rreq), &got, sizeof(got),
-                       false, INVALID_HANDLE, NULL, 0, vbuf, (size_t)fill, NULL, NULL);
+        u32 pidx = 0xFFFFFFFFu;
+        const Handle vh = vfs_pool_acquire(&pidx);
+        if (g_ring_id != 0 && fill <= SUBSDK_BOUNCE_BLK) {
+            const u32 bslot = pidx < SUBSDK_VFS_POOL ? pidx : 0u;
+            rc = vfs_read_via_slot(vh, bslot, slot, need, blk_base, fill, vbuf, &got);
+        } else {
+            const NupVfsReadReq rreq = { slot, need, blk_base, fill };
+            rc = cmif_call(vh, NUPVFS_CMD_READ_ROMFS, &rreq, sizeof(rreq), &got, sizeof(got),
+                           false, INVALID_HANDLE, NULL, 0, vbuf, (size_t)fill, NULL, NULL);
+        }
+        vfs_pool_release(pidx);
     }
-    vfs_pool_release(pidx);
 
     bool ok = false;
     spin_lock(&g_cache_lock);
@@ -1539,6 +1621,7 @@ static bool handle_vobj(VirtObj* vo, u8* m, const ParsedReq* req) {
             const u64 sz  = rd64(req->raw_in + 8);
             const u64 want = sz < req->b0.size ? sz : req->b0.size;
             u8* dst = (u8*)(uintptr_t)req->b0.addr;
+            const u64 t0 = timer_ticks();
             u64 done = 0;
             Result rc = 0;
             if (want > 0 && off < vo->total_size && want <= vo->total_size - off &&
@@ -1554,12 +1637,14 @@ static bool handle_vobj(VirtObj* vo, u8* m, const ParsedReq* req) {
                 done += got;
                 if (got < chunk) break;
             }
+            __atomic_fetch_add(&g_read_ticks, timer_ticks() - t0, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_read_bytes, done, __ATOMIC_RELAXED);
             // Failures and the first 4 reads always log; periodic read heartbeats only run when
             // telemetry is explicitly enabled so SD flushes never stall gameplay streaming.
             const u32 nread = __atomic_fetch_add(&g_log_vfs_reads, 1u, __ATOMIC_RELAXED);
             if (R_FAILED(rc) || nread < 4u ||
                 ((g_vfs_flags & NUPVFS_FLAG_TELEMETRY) && (nread & 1023u) == 0u)) {
-                char lb[160]; size_t lp = 0;
+                char lb[256]; size_t lp = 0;
                 lp = s_append(lb, sizeof(lb), lp, "[vfs] read n=");
                 lp = s_append_u32(lb, sizeof(lb), lp, nread);
                 lp = s_append(lb, sizeof(lb), lp, " slot=");
@@ -1570,6 +1655,14 @@ static bool handle_vobj(VirtObj* vo, u8* m, const ParsedReq* req) {
                 lp = s_append_hex(lb, sizeof(lb), lp, want);
                 lp = s_append(lb, sizeof(lb), lp, " rc=");
                 lp = s_append_hex(lb, sizeof(lb), lp, rc);
+                lp = s_append(lb, sizeof(lb), lp, " total_kib=");
+                lp = s_append_u32(lb, sizeof(lb), lp, (u32)(g_read_bytes >> 10));
+                lp = s_append(lb, sizeof(lb), lp, " ms=");
+                lp = s_append_u32(lb, sizeof(lb), lp, (u32)(g_read_ticks / timer_per_ms()));
+                lp = s_append(lb, sizeof(lb), lp, " direct=");
+                lp = s_append_u32(lb, sizeof(lb), lp, g_direct_reads);
+                lp = s_append(lb, sizeof(lb), lp, " missed=");
+                lp = s_append_u32(lb, sizeof(lb), lp, g_direct_missed);
                 lp = s_append(lb, sizeof(lb), lp, "\n");
                 subsdk_log_line(lb);
             }
@@ -2942,6 +3035,83 @@ static size_t sd_read_text(const char* path, char* out, size_t cap) {
     return (size_t)got;
 }
 
+// "<key>=0x<hex>" on a line of text, as Load-inator writes it.
+static bool ref_hex(const char* text, const char* key, u64* out) {
+    const size_t klen = s_strlen(key);
+    for (const char* p = text; *p;) {
+        if (s_strncmp(p, key, klen) == 0) {
+            u64 v = 0;
+            u32 n = 0;
+            for (p += klen; hex_nibble(*p) >= 0 && n < 16u; p++, n++)
+                v = (v << 4) | (u64)hex_nibble(*p);
+            *out = v;
+            return n > 0 && (*p == '\n' || *p == '\0');
+        }
+        while (*p && *p != '\n') p++;
+        if (*p) p++;
+    }
+    return false;
+}
+
+// Opens the .nsd that <rom_dir>.nsdref names for the RomFS that nupvfs has in slot. Only when it starts
+// with the header nupvfs reads there: another file may have taken the place.
+static void direct_open(const char* rom_dir, u32 slot, u64 size) {
+    if (g_sd == INVALID_HANDLE || !slot || slot > 16u || size < 80u) return;
+    char path[SUBSDK_FS_MAX_PATH];
+    s_memset(path, 0, sizeof(path));
+    s_append(path, sizeof(path), s_append(path, sizeof(path), 0, rom_dir), ".nsdref");
+    static char text[0x400];
+    if (!sd_read_text(path, text, sizeof(text)) || s_strncmp(text, "path=/", 6) != 0) return;
+    u64 base = 0, ref_size = 0;
+    if (!ref_hex(text, "offset=0x", &base) || !ref_hex(text, "size=0x", &ref_size) || ref_size != size ||
+        base > 0x7FFFFFFFFFFFFFFFull - size)
+        return;
+    size_t n = 0;
+    s_memset(path, 0, sizeof(path));
+    while (text[5 + n] && text[5 + n] != '\n') {
+        if (n + 1u >= sizeof(path)) return;
+        path[n] = text[5 + n];
+        n++;
+    }
+
+    const u32 mode = 1u; // Read
+    u32 nfiles = 0;
+    for (; nfiles < SUBSDK_DIRECT_FILES; nfiles++) {
+        Handle fh = INVALID_HANDLE;
+        spin_lock(&g_sd_lock);
+        const Result rc = cmif_call_fs(g_sd, 8u /* OpenFile */, &mode, sizeof(mode), NULL, 0,
+                                       path, sizeof(path), NULL, 0, NULL, 0, NULL, 0, &fh);
+        spin_unlock(&g_sd_lock);
+        if (R_FAILED(rc) || fh == INVALID_HANDLE) break;
+        g_direct.files[nfiles] = fh;
+    }
+    u8 want[80] = {}, have[80] = {}, last = 0;
+    u64 got = 0;
+    const bool same = nfiles && R_SUCCEEDED(vfs_read_chunk(slot, 0ull, want, sizeof(want), &got)) &&
+                      got == sizeof(want) &&
+                      R_SUCCEEDED(direct_file_read(g_direct.files[0], base, have, sizeof(have))) &&
+                      R_SUCCEEDED(direct_file_read(g_direct.files[0], base + size - 1u, &last, 1u));
+    u32 diff = same ? 0u : 1u;
+    for (u32 i = 0; i < sizeof(want); i++)
+        diff |= (u32)(want[i] ^ have[i]);
+    if (diff) {
+        for (u32 i = 0; i < nfiles; i++)
+            sd_close_session(g_direct.files[i]);
+    } else {
+        g_direct.nfiles = nfiles;
+        g_direct.base = base;
+        g_direct.size = size;
+        __atomic_store_n(&g_direct.slot, slot, __ATOMIC_RELEASE);
+    }
+    char lb[128]; size_t lp = 0;
+    lp = s_append(lb, sizeof(lb), lp, diff ? "[direct] not used: files=" : "[direct] RomFS from the .nsd: files=");
+    lp = s_append_u32(lb, sizeof(lb), lp, nfiles);
+    lp = s_append(lb, sizeof(lb), lp, " at=");
+    lp = s_append_hex(lb, sizeof(lb), lp, base);
+    lp = s_append(lb, sizeof(lb), lp, "\n");
+    subsdk_log_line(lb);
+}
+
 static void load_quirks(void) {
     // Built-in default matching nupQuirksDefaultForceOffline()
     g_quirk_force_offline = (g_title_id == 0x0100a7c01b792000ull);
@@ -3173,6 +3343,7 @@ void _init(void) {
             p = s_append(rom, sizeof(rom), p, g_game_root);
             p = s_append(rom, sizeof(rom), p, "/romfs");
             mount_slot_via_vfs(rom, g_prog_idx, &g_active_slot, &g_active_size);
+            direct_open(rom, g_active_slot, g_active_size);
             if (g_prog_idx < 8) {
                 g_romfs_slot[g_prog_idx] = g_active_slot;
                 g_romfs_size[g_prog_idx] = g_active_size;
