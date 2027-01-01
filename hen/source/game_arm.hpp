@@ -201,6 +201,7 @@ class GameArm {
     Result last_restore_result_ = 0;
     u32 gate_failure_step_ = 0;
     bool next_package_set_ = false;
+    u32 next_package_min_sysres_ = 0;
     char next_package_path_[HEN_NEXT_PACKAGE_PATH_SIZE] = {};
     bool auto_arm_pending_ = false;
     bool auto_armed_ = false;

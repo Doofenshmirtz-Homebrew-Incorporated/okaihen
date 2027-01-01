@@ -448,7 +448,8 @@ typedef struct {
 /// One-shot override package request for HenHomebrewCommand_SetNextPackage.
 typedef struct {
     u8 auto_arm;                              ///< Non-zero to auto-arm without holding R.
-    u8 reserved[3];
+    u8 min_sysres_2mib;                       ///< Optional unsigned META system_resource_size floor in 2 MiB units (0 = default).
+    u8 reserved[2];
     char path[HEN_NEXT_PACKAGE_PATH_SIZE];    ///< NUL-terminated "@Sdcard:/..." path.
 } HenNextPackage;
 

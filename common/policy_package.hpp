@@ -1,7 +1,57 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
-#include <switch.h>
+#include <cstring>
+extern "C" {
+#include <switch/types.h>
+#include <switch/result.h>
+}
+
+namespace ounce {
+
+constexpr u32 MinNativeSysResSize = 0x6000000u;  // 96 MiB (retail-proven Sw2 cap)
+constexpr u32 MaxNativeSysResSize = 0x1fe00000u; // HOS SystemResourceSizeMax (510 MiB)
+constexpr u32 MinMainStackSize    = 0x100000u;   // 1 MiB
+
+/// Decodes HenNextPackage::min_sysres_2mib (0 = default, 1..255 = N * 2 MiB,
+/// clamped to MaxNativeSysResSize).
+inline u32 decodeMinSysRes2MiB(u8 units_2mib, u32 default_bytes) {
+    if (units_2mib == 0u) return default_bytes;
+    const u64 bytes = static_cast<u64>(units_2mib) * 0x200000ull;
+    return bytes > MaxNativeSysResSize ? MaxNativeSysResSize : static_cast<u32>(bytes);
+}
+
+/// Raises unsigned META header resource fields (system_resource_size +0x14,
+/// main_thread_stack_size +0x1C) while leaving ACI0 and RSA-signed ACID intact.
+inline void boostUnsignedMetaHeader(u8* meta, u32 size,
+                                    u32 min_sysres = MinNativeSysResSize) {
+    if (!meta || size < 0x80 || std::memcmp(meta, "META", 4) != 0)
+        return;
+    const u8 flags0 = meta[0x0c];
+    const bool is64 = (flags0 & 1u) != 0;
+    const u8 as_type = (flags0 >> 1) & 7u;
+    // Loader only permits non-zero system_resource_size on 64-bit 39/42-bit AS.
+    if (is64 && (as_type == 3u || as_type == 4u)) {
+        u32 sysres = 0;
+        std::memcpy(&sysres, meta + 0x14, sizeof(sysres));
+        if (sysres < min_sysres)
+            sysres = min_sysres;
+        if (sysres > MaxNativeSysResSize) {
+            sysres = MaxNativeSysResSize;
+        } else {
+            sysres = (sysres + 0x1fffffu) & ~0x1fffffu;
+        }
+        std::memcpy(meta + 0x14, &sysres, sizeof(sysres));
+    }
+    u32 stack = 0;
+    std::memcpy(&stack, meta + 0x1c, sizeof(stack));
+    if (stack < MinMainStackSize) {
+        stack = MinMainStackSize;
+        std::memcpy(meta + 0x1c, &stack, sizeof(stack));
+    }
+}
+
+} // namespace ounce
 
 struct SignedPolicy {
     static constexpr size_t Capacity = 0x2000;

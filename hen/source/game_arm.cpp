@@ -387,6 +387,7 @@ Result GameArm::setNextPackage(const HenNextPackage& next_package) {
     }
     std::memset(next_package_path_, 0, sizeof(next_package_path_));
     std::memcpy(next_package_path_, next_package.path, length);
+    next_package_min_sysres_ = ounce::decodeMinSysRes2MiB(next_package.min_sysres_2mib, 0u);
     next_package_set_ = true;
     if (next_package.auto_arm) {
         auto_arm_pending_ = true;
@@ -396,6 +397,7 @@ Result GameArm::setNextPackage(const HenNextPackage& next_package) {
 
 void GameArm::clearNextPackage() {
     next_package_set_ = false;
+    next_package_min_sysres_ = 0;
     std::memset(next_package_path_, 0, sizeof(next_package_path_));
 }
 
@@ -1096,9 +1098,11 @@ void GameArm::cacheBoostedPolicy() {
         return;
     u32 sysres = 0;
     std::memcpy(&sysres, policy.bytes + 0x14, sizeof(sysres));
-    const u32 min_sysres = ounce::game::isSwitch1Application(active_title_)
+    u32 min_sysres = ounce::game::isSwitch1Application(active_title_)
         ? 0x4000000u   // 64 MiB for Switch 1 donors (enables VAM)
         : 0x6000000u;  // 96 MiB for Switch 2 donors
+    if (next_package_min_sysres_ > min_sysres)
+        min_sysres = next_package_min_sysres_;
     if (sysres >= min_sysres)
         return;
     const ounce::game::PolicyPackageFile file_path(active_title_);
