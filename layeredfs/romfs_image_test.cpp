@@ -683,6 +683,46 @@ void testReplacingView(const std::vector<std::size_t>& part_sizes,
     checkPacks(view.ranges, game.size(), view.size);
 }
 
+void testSliceInContainer() {
+    const std::vector<std::uint8_t> romfs = buildFlatRomfs({
+        {"alpha.bin", content("A", 97)},
+        {"beta.bin", content("B", 131)},
+    }, 3);
+    const std::uint64_t prefix = 0x4200;
+    std::vector<std::uint8_t> container(prefix + romfs.size() + 64, 0x55);
+    std::memcpy(container.data() + prefix, romfs.data(), romfs.size());
+
+    RomfsImageLayout layout = {};
+    assert(!LayeredFs::setRomfsImageSlice(&layout, prefix, 0));
+    assert(LayeredFs::setRomfsImageSlice(&layout, prefix, romfs.size()));
+    assert(layout.base_offset == prefix && layout.size == romfs.size());
+
+    // Read through readRomfsImage and verify it slices at prefix.
+    std::vector<std::uint8_t> got(romfs.size());
+    auto readPart = [](void* ctx, std::size_t part, std::uint64_t off,
+                       void* out, std::size_t sz) -> int {
+        assert(part == 0);
+        const auto& buf = *static_cast<const std::vector<std::uint8_t>*>(ctx);
+        if (off > buf.size() || sz > buf.size() - off) return 1;
+        std::memcpy(out, buf.data() + off, sz);
+        return 0;
+    };
+    assert(LayeredFs::readRomfsImage(layout, readPart, &container, 0,
+                                     got.data(), got.size()) == 0);
+    assert(got == romfs);
+
+    // Base range naming must offset file_offset by base_offset.
+    RomfsImageNames names = {};
+    assert(LayeredFs::formatRomfsImageNames(layout, "/games/Store.nsd", &names));
+    OverlayRangeSpec out[4] = {};
+    const std::size_t n = LayeredFs::nameRomfsImageRanges(
+        nullptr, 0, layout, names, 1, RomfsImageRole::Base, out, 4);
+    assert(n == 1);
+    assert(out[0].offset == 0 && out[0].size == romfs.size());
+    assert(out[0].file_offset == prefix);
+    assert(std::strcmp(out[0].directory, "/games/Store.nsd") == 0);
+}
+
 } // namespace
 
 int main() {
@@ -691,6 +731,7 @@ int main() {
     testHeaderFits();
     testOverlayRanges();
     testBaseRanges();
+    testSliceInContainer();
     for (const std::vector<std::size_t>& part_sizes :
          {std::vector<std::size_t>{}, std::vector<std::size_t>{0x60},
           std::vector<std::size_t>{0x51, 0x3f, 1, 0x80}}) {

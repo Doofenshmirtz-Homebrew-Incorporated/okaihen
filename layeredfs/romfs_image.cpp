@@ -47,7 +47,7 @@ struct RangeWriter {
             OverlayRangeSpec range = {};
             range.offset = view_offset;
             range.size = static_cast<std::size_t>(size);
-            range.file_offset = image_offset;
+            range.file_offset = layout.base_offset + image_offset;
             range.directory = names.path;
             add(range);
             return true;
@@ -55,7 +55,7 @@ struct RangeWriter {
         while (size) {
             std::size_t part = 0;
             std::uint64_t part_offset = 0;
-            locatePart(layout, image_offset, &part, &part_offset);
+            locatePart(layout, layout.base_offset + image_offset, &part, &part_offset);
             const std::uint64_t available =
                 layout.part_sizes[part] - part_offset;
             const std::uint64_t count_here = size < available ? size
@@ -85,6 +85,17 @@ bool setRomfsImageFile(RomfsImageLayout* layout, std::uint64_t size) {
     if (!layout || !size || size > MaximumImageSize) return false;
     *layout = {};
     layout->size = size;
+    return true;
+}
+
+bool setRomfsImageSlice(RomfsImageLayout* layout, std::uint64_t file_offset,
+                        std::uint64_t image_size) {
+    if (!layout || !image_size || file_offset > MaximumImageSize ||
+        image_size > MaximumImageSize - file_offset)
+        return false;
+    *layout = {};
+    layout->base_offset = file_offset;
+    layout->size = image_size;
     return true;
 }
 
@@ -135,13 +146,13 @@ int readRomfsImage(const RomfsImageLayout& layout,
         size > layout.size - offset)
         return 1;
     if (!layout.part_count)
-        return size ? read_part(context, 0, offset, output, size) : 0;
+        return size ? read_part(context, 0, layout.base_offset + offset, output, size) : 0;
 
     auto* bytes = static_cast<std::uint8_t*>(output);
     while (size) {
         std::size_t part = 0;
         std::uint64_t part_offset = 0;
-        locatePart(layout, offset, &part, &part_offset);
+        locatePart(layout, layout.base_offset + offset, &part, &part_offset);
         const std::uint64_t available = layout.part_sizes[part] - part_offset;
         const std::size_t count = size < available
             ? size : static_cast<std::size_t>(available);

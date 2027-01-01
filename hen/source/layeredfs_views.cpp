@@ -68,16 +68,121 @@ LayeredFs::SdTreeScanResult LayeredFsInstallation::scanLooseFiles(
     return scanLayeredFsLooseFiles(&sd_, program_id, catalog);
 }
 
+/// Parses a tiny key=value /kaihen/contents/<id>/romfs.nsdref file pointing
+/// directly at an uncompressed RomFS byte slice inside a store-only .nsd file:
+///   path=/games/Example.nsd
+///   offset=0x40000
+///   size=0x12340000
+///   replace=1
+bool parseNsdRef(const char* text, size_t len, char (&out_path)[256],
+                 u64* out_offset, u64* out_size, bool* out_replace) {
+    out_path[0] = '\0';
+    *out_offset = 0;
+    *out_size = 0;
+    *out_replace = false;
+    bool has_path = false, has_off = false, has_sz = false;
+    size_t pos = 0;
+    while (pos < len) {
+        size_t end = pos;
+        while (end < len && text[end] != '\n' && text[end] != '\r') end++;
+        const char* line = text + pos;
+        const size_t llen = end - pos;
+        pos = end;
+        while (pos < len && (text[pos] == '\n' || text[pos] == '\r')) pos++;
+        if (llen == 0 || line[0] == '#') continue;
+
+        auto parseU64 = [](const char* s, size_t n, u64* v) -> bool {
+            if (n == 0) return false;
+            u64 base = 10, i = 0;
+            if (n > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+                base = 16;
+                i = 2;
+            }
+            if (i == n) return false;
+            u64 acc = 0;
+            for (; i < n; i++) {
+                u64 d = 0;
+                const char c = s[i];
+                if (c >= '0' && c <= '9') d = static_cast<u64>(c - '0');
+                else if (base == 16 && c >= 'a' && c <= 'f') d = static_cast<u64>(10 + c - 'a');
+                else if (base == 16 && c >= 'A' && c <= 'F') d = static_cast<u64>(10 + c - 'A');
+                else return false;
+                if (acc > (UINT64_MAX - d) / base) return false;
+                acc = acc * base + d;
+            }
+            *v = acc;
+            return true;
+        };
+
+        if (llen > 5 && __builtin_memcmp(line, "path=", 5) == 0) {
+            const size_t plen = llen - 5;
+            if (plen < 2 || plen >= sizeof(out_path) || line[5] != '/')
+                return false;
+            for (size_t i = 0; i + 1 < plen; i++) {
+                if (line[5 + i] == '.' && line[5 + i + 1] == '.')
+                    return false;
+            }
+            __builtin_memcpy(out_path, line + 5, plen);
+            out_path[plen] = '\0';
+            has_path = true;
+        } else if (llen > 7 && __builtin_memcmp(line, "offset=", 7) == 0) {
+            has_off = parseU64(line + 7, llen - 7, out_offset);
+            if (!has_off) return false;
+        } else if (llen > 5 && __builtin_memcmp(line, "size=", 5) == 0) {
+            has_sz = parseU64(line + 5, llen - 5, out_size);
+            if (!has_sz) return false;
+        } else if (llen > 8 && __builtin_memcmp(line, "replace=", 8) == 0) {
+            *out_replace = (llen == 9 && line[8] == '1');
+        }
+    }
+    return has_path && has_off && has_sz && *out_size > 0;
+}
+
 bool LayeredFsInstallation::describeRomfsImage(
     u64 program_id, LayeredFs::RomfsImageLayout* layout) {
     char path[LayeredFs::SdTreePathCapacity] = {};
     FsDirEntryType type = FsDirEntryType_Dir;
-    if (!layout || !forwarding_active_ || !serviceIsActive(&sd_.s) ||
-        !formatLayeredFsRomfsImagePath(program_id, path) ||
-        R_FAILED(fsFsGetEntryType(&sd_, path, &type)))
+    if (!layout || !forwarding_active_ || !serviceIsActive(&sd_.s))
         return false;
 
     *layout = {};
+
+    // First check for an optional store-only .nsd RomFS slice descriptor (zero-IPC fsp-srv mount).
+    if (formatLayeredFsRomfsNsdRefPath(program_id, path) &&
+        R_SUCCEEDED(fsFsGetEntryType(&sd_, path, &type)) &&
+        type == FsDirEntryType_File) {
+        FsFile ref = {};
+        if (R_SUCCEEDED(fsFsOpenFile(&sd_, path, FsOpenMode_Read, &ref))) {
+            char buf[512] = {};
+            u64 got = 0;
+            const Result rrc = fsFileRead(&ref, 0, buf, sizeof(buf) - 1, FsReadOption_None, &got);
+            fsFileClose(&ref);
+            char target[256] = {};
+            u64 off = 0, sz = 0;
+            bool rep = false;
+            if (R_SUCCEEDED(rrc) && got > 0 && parseNsdRef(buf, static_cast<size_t>(got), target, &off, &sz, &rep)) {
+                FsFile backing = {};
+                s64 backing_sz = 0;
+                if (R_SUCCEEDED(fsFsOpenFile(&sd_, target, FsOpenMode_Read, &backing))) {
+                    const Result src = fsFileGetSize(&backing, &backing_sz);
+                    fsFileClose(&backing);
+                    if (R_SUCCEEDED(src) && backing_sz > 0 &&
+                        off <= static_cast<u64>(backing_sz) &&
+                        sz <= static_cast<u64>(backing_sz) - off &&
+                        LayeredFs::setRomfsImageSlice(layout, off, sz)) {
+                        __builtin_memcpy(layout->custom_path, target, sizeof(layout->custom_path));
+                        layout->custom_replaces = rep;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!formatLayeredFsRomfsImagePath(program_id, path) ||
+        R_FAILED(fsFsGetEntryType(&sd_, path, &type)))
+        return false;
+
     const bool in_parts = type == FsDirEntryType_Dir;
     // A folder's parts end at the first name that is not there.
     const size_t limit = in_parts ? LayeredFs::MaxRomfsImageParts : 1;
@@ -101,10 +206,15 @@ bool LayeredFsInstallation::describeRomfsImage(
 Result LayeredFsInstallation::openRomfsImagePart(
     u64 program_id, const LayeredFs::RomfsImageLayout& layout, size_t part,
     FsFile* file) {
+    if (!forwarding_active_ || !serviceIsActive(&sd_.s) || !file)
+        return InvalidState;
+    if (layout.custom_path[0] != '\0') {
+        if (part != 0) return InvalidState;
+        return fsFsOpenFile(&sd_, layout.custom_path, FsOpenMode_Read, file);
+    }
     char path[LayeredFs::SdTreePathCapacity] = {};
     const bool in_parts = layout.part_count != 0;
-    if (!forwarding_active_ || !serviceIsActive(&sd_.s) || !file ||
-        part >= (in_parts ? layout.part_count : 1) ||
+    if (part >= (in_parts ? layout.part_count : 1) ||
         !formatRomfsImagePartPath(program_id, in_parts, part, path))
         return InvalidState;
     return fsFsOpenFile(&sd_, path, FsOpenMode_Read, file);
@@ -113,10 +223,30 @@ Result LayeredFsInstallation::openRomfsImagePart(
 bool LayeredFsInstallation::romfsImageReplaces(u64 program_id) {
     char path[LayeredFs::SdTreePathCapacity] = {};
     FsDirEntryType type = FsDirEntryType_Dir;
-    return forwarding_active_ && serviceIsActive(&sd_.s) &&
-           formatLayeredFsRomfsReplacePath(program_id, path) &&
-           R_SUCCEEDED(fsFsGetEntryType(&sd_, path, &type)) &&
-           type == FsDirEntryType_File;
+    if (!forwarding_active_ || !serviceIsActive(&sd_.s))
+        return false;
+    if (formatLayeredFsRomfsReplacePath(program_id, path) &&
+        R_SUCCEEDED(fsFsGetEntryType(&sd_, path, &type)) &&
+        type == FsDirEntryType_File)
+        return true;
+    if (formatLayeredFsRomfsNsdRefPath(program_id, path) &&
+        R_SUCCEEDED(fsFsGetEntryType(&sd_, path, &type)) &&
+        type == FsDirEntryType_File) {
+        FsFile ref = {};
+        if (R_SUCCEEDED(fsFsOpenFile(&sd_, path, FsOpenMode_Read, &ref))) {
+            char buf[512] = {};
+            u64 got = 0;
+            const Result rrc = fsFileRead(&ref, 0, buf, sizeof(buf) - 1, FsReadOption_None, &got);
+            fsFileClose(&ref);
+            char target[256] = {};
+            u64 off = 0, sz = 0;
+            bool rep = false;
+            if (R_SUCCEEDED(rrc) && got > 0 &&
+                parseNsdRef(buf, static_cast<size_t>(got), target, &off, &sz, &rep))
+                return rep;
+        }
+    }
+    return false;
 }
 
 Result LayeredFsInstallation::writeMetadataCache(const char* sd_path,

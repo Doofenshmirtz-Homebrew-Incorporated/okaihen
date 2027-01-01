@@ -19,12 +19,26 @@ struct RomfsImageLayout {
     /// Zero for an image in one file.
     std::size_t part_count = 0;
     std::uint64_t part_sizes[MaxRomfsImageParts] = {};
-    /// The image's size: the file's, or the sum of the parts'.
+    /// The image's size: the file's, or the sum of the parts' minus base_offset.
     std::uint64_t size = 0;
+    /// Byte offset inside the backing file (or joined parts) where the RomFS
+    /// starts — zero for raw romfs.bin, non-zero for an uncompressed RomFS
+    /// section embedded inside a store-only .nsd container.
+    std::uint64_t base_offset = 0;
+    /// Optional custom SD path (e.g. "/games/Game.nsd") from romfs.nsdref;
+    /// empty for standard /kaihen/contents/<id>/romfs.bin.
+    char custom_path[256] = {};
+    /// True when romfs.nsdref requested Base replacement (replace=1).
+    bool custom_replaces = false;
 };
 
 /// Makes layout an image in one file of that size. False for an empty file.
 bool setRomfsImageFile(RomfsImageLayout* layout, std::uint64_t size);
+
+/// Makes layout a slice [file_offset, file_offset + image_size) inside a
+/// single backing file (e.g. a store-only .nsd's RomFS section).
+bool setRomfsImageSlice(RomfsImageLayout* layout, std::uint64_t file_offset,
+                        std::uint64_t image_size);
 
 /// Appends a part to an image in parts. False for an empty part, for one
 /// more than MaxRomfsImageParts, and when the image's size would overflow

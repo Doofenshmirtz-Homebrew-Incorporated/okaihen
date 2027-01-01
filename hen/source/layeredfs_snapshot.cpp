@@ -449,9 +449,17 @@ Result buildLayeredFsSnapshot(LayeredFsInstallation& installation,
     if (R_SUCCEEDED(result) &&
         !formatLayeredFsRomfsRoot(program_id, sources.romfs_root))
         result = InvalidInput;
-    if (R_SUCCEEDED(result) && image_layout &&
-        !formatLayeredFsRomfsImagePath(program_id, sources.image_path))
-        result = InvalidInput;
+    if (R_SUCCEEDED(result) && image_layout) {
+        if (image_layout->custom_path[0] != '\0') {
+            const size_t n = std::strlen(image_layout->custom_path);
+            if (n + 1 > sizeof(sources.image_path))
+                result = InvalidInput;
+            else
+                std::memcpy(sources.image_path, image_layout->custom_path, n + 1);
+        } else if (!formatLayeredFsRomfsImagePath(program_id, sources.image_path)) {
+            result = InvalidInput;
+        }
+    }
     if (R_SUCCEEDED(result) && image_layout)
         result = checkRomfsImage(installation, program_id, *image_layout);
     if (R_SUCCEEDED(result) && image_layout && !replaces)

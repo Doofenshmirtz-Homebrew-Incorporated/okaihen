@@ -68,3 +68,8 @@ bool formatLayeredFsRomfsImagePath(
 /// contents are not read.
 bool formatLayeredFsRomfsReplacePath(
     u64 program_id, char (&output)[LayeredFs::SdTreePathCapacity]);
+
+/// Formats the path of an optional store-only .nsd RomFS slice descriptor,
+/// "/kaihen/contents/<id>/romfs.nsdref" (keys: path=, offset=, size=, replace=).
+bool formatLayeredFsRomfsNsdRefPath(
+    u64 program_id, char (&output)[LayeredFs::SdTreePathCapacity]);
